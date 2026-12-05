@@ -10,8 +10,8 @@ use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Stroke, Transform};
 const TEXT: [u8; 4] = [244, 247, 253, 255];
 const SECONDARY: [u8; 4] = [190, 204, 224, 255];
 const BORDER: [u8; 4] = [117, 139, 173, 174];
-const SURFACE: [u8; 4] = [15, 23, 38, 229];
-const ROW: [u8; 4] = [127, 149, 187, 30];
+const SURFACE: [u8; 4] = [15, 23, 38, 197];
+const ROW: [u8; 4] = [127, 149, 187, 25];
 const CONTROL: [u8; 4] = [133, 158, 198, 50];
 const CONTROL_HOVER: [u8; 4] = [161, 185, 225, 96];
 const SHARED: [u8; 4] = [255, 207, 135, 255];
@@ -49,9 +49,16 @@ pub(super) struct Row {
 }
 
 impl Row {
-    fn age_label(&self) -> String {
-        // Digit count is bounded by the lifetime of a visible row.
-        self.age.map(|s| format!("{s}s ago")).unwrap_or_default()
+    pub(super) fn age_label(&self) -> String {
+        self.age.map_or_else(String::new, |seconds| {
+            let (value, unit) = match seconds {
+                0..=59 => (seconds, "s"),
+                60..=3599 => (seconds / 60, "m"),
+                3600..=86399 => (seconds / 3600, "h"),
+                _ => (seconds / 86400, "d"),
+            };
+            format!("{value}{unit} ago")
+        })
     }
 
     fn identity(&self) -> String {
@@ -130,6 +137,24 @@ fn rounded(
             );
         }
     }
+}
+
+/// Measure the visible line with the same font and advances used by `line`.
+fn right_line(
+    pixmap: &mut Pixmap,
+    label: &str,
+    right: i32,
+    y: i32,
+    max_width: i32,
+    size: i32,
+    rgba: [u8; 4],
+) -> i32 {
+    let width = (HudTextWeight::Regular.width(label, size as f32).ceil() as i32).min(max_width);
+    let x = right - width;
+    if width > 0 {
+        line(pixmap, label, x, y, width, size, rgba);
+    }
+    x
 }
 
 fn text(
@@ -309,7 +334,15 @@ impl List {
                 rounded(pixmap, r, s(7), ROW, None);
             }
             fill(pixmap, s(12), y + s(8), s(3), s(30), row.accent());
-            let age_x = w - s(86);
+            let age_x = right_line(
+                pixmap,
+                &row.age_label(),
+                w - s(21),
+                y + s(7),
+                s(65),
+                s(11),
+                SECONDARY,
+            );
             text(
                 pixmap,
                 HudTextWeight::Semibold,
@@ -319,15 +352,6 @@ impl List {
                 age_x - s(27),
                 s(13),
                 TEXT,
-            );
-            line(
-                pixmap,
-                &row.age_label(),
-                age_x,
-                y + s(7),
-                s(65),
-                s(11),
-                SECONDARY,
             );
             let route = if row.shared { " · Shared input" } else { "" };
             let detail = if row.state == State::Ended || row.action.is_empty() {
@@ -362,8 +386,9 @@ impl List {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Card {
-    pub scale: u32,
-    pub row: Row,
+    scale: u32,
+    row: Row,
+    opacity: u8,
 }
 
 impl Card {
@@ -372,19 +397,27 @@ impl Card {
         work: ActivityRect,
         scale: u32,
         row: Row,
+        cursor_opacity: u8,
     ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
         let width = s(310).min(work.width as i32);
-        let height = s(160);
+        let height = s(if row.detail.is_empty() && !row.shared {
+            113
+        } else {
+            134
+        });
+        // Use the cursor's fade clock with a shallower fade for small status text.
+        let opacity = 255 - (255 - cursor_opacity) / 2;
         if width < s(120) || height > work.height as i32 {
             return None;
         }
-        let below = label.y + label.height as i32 + s(5);
+        // The name lives in the tag. Touch its edge when placement has room.
+        let below = label.y + label.height as i32 - s(1);
         let bottom = work.y + work.height as i32;
         let y = if below + height <= bottom {
             below
         } else {
-            label.y - height - s(5)
+            label.y - height + s(1)
         };
         Some((
             rect(
@@ -393,7 +426,11 @@ impl Card {
                 width,
                 height,
             )?,
-            Self { scale, row },
+            Self {
+                scale,
+                row,
+                opacity,
+            },
         ))
     }
 
@@ -405,30 +442,15 @@ impl Card {
             pixmap,
             rect(0, 0, w, h).unwrap(),
             s(11),
-            if row.state == State::Inactive {
-                [21, 31, 48, 212]
-            } else {
-                SURFACE
-            },
+            SURFACE,
             Some(BORDER),
         );
-        fill(pixmap, s(13), s(12), s(3), s(28), row.accent());
-        let right = w - s(84);
-        text(
-            pixmap,
-            HudTextWeight::Semibold,
-            &row.name,
-            s(23),
-            s(8),
-            right - s(29),
-            s(15),
-            TEXT,
-        );
-        line(
+        fill(pixmap, s(13), s(9), s(3), s(14), row.accent);
+        let right = right_line(
             pixmap,
             &row.age_label(),
-            right,
-            s(11),
+            w - s(14),
+            s(10),
             s(68),
             s(11),
             SECONDARY,
@@ -437,8 +459,17 @@ impl Card {
             || row.state.label().to_owned(),
             |pid| format!("{} · Pi {pid}", row.state.label()),
         );
-        line(pixmap, &summary, s(23), s(27), w - s(46), s(11), SECONDARY);
-        fill(pixmap, s(13), s(46), w - s(26), 1, BORDER);
+        text(
+            pixmap,
+            HudTextWeight::Semibold,
+            &summary,
+            s(23),
+            s(8),
+            right - s(30),
+            s(13),
+            TEXT,
+        );
+        fill(pixmap, s(13), s(28), w - s(26), 1, BORDER);
         let fallback = |is_empty, label| if is_empty { label } else { "" };
         for (i, (heading, value, empty)) in [
             ("Intent", row.intent.as_str(), "Not set"),
@@ -449,7 +480,7 @@ impl Card {
         .into_iter()
         .enumerate()
         {
-            let y = s(55 + i as i32 * 19);
+            let y = s(36 + i as i32 * 18);
             line(pixmap, heading, s(14), y, s(62), s(11), SECONDARY);
             line(
                 pixmap,
@@ -466,20 +497,26 @@ impl Card {
             );
         }
         if !row.detail.is_empty() {
-            if let Some(r) = rect(s(10), s(131), w - s(20), s(20)) {
+            if let Some(r) = rect(s(10), s(108), w - s(20), s(18)) {
                 rounded(pixmap, r, s(5), ROW, None);
             }
-            line(pixmap, &row.detail, s(15), s(134), w - s(30), s(11), TEXT);
+            line(pixmap, &row.detail, s(15), s(110), w - s(30), s(11), TEXT);
         } else if row.shared {
             line(
                 pixmap,
                 "Shared input",
                 s(14),
-                s(134),
+                s(110),
                 w - s(28),
                 s(11),
                 SHARED,
             );
+        }
+        // Fade the already-composited card as a single premultiplied surface.
+        if card.opacity != 255 {
+            for channel in pixmap.data_mut() {
+                *channel = ((u16::from(*channel) * u16::from(card.opacity) + 127) / 255) as u8;
+            }
         }
     }
 }

@@ -32,6 +32,16 @@ use windows::Win32::UI::Shell::GetScaleFactorForMonitor;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("Cua.ProtectedDesktopActivity");
+
+#[derive(Clone, Copy)]
+enum HudLayer {
+    List,
+    Card,
+    Cursor,
+}
+
+// This order is shared by the HWND stack and the offscreen production-paint proof.
+const HUD_STACK: [HudLayer; 3] = [HudLayer::List, HudLayer::Card, HudLayer::Cursor];
 mod interaction;
 mod list;
 mod paint;
@@ -431,27 +441,27 @@ impl Renderer {
                 .is_some_and(interaction::Gate::try_interact);
         }
         let mut enabled = true;
-        if let Some(panel) = &self.panel {
-            if interact {
-                enabled &= interaction::set_input(panel.hwnd, true);
-            }
-            panel.show(None);
-        }
-        // Cards never obscure the CUA hotspot. Keep all cursor HWNDs above the list and cards.
-        for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
-            if let Some(card) = &mark.card {
-                if interact {
-                    enabled &= interaction::set_input(card.hwnd, true);
+        for layer in HUD_STACK {
+            match layer {
+                HudLayer::List => {
+                    if let Some(panel) = &self.panel {
+                        enabled &= show_control(panel, interact);
+                    }
                 }
-                card.show(None);
-            }
-        }
-        for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
-            if let Some(hud) = &mark.hud {
-                if interact {
-                    enabled &= interaction::set_input(hud.hwnd, true);
+                HudLayer::Card => {
+                    for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
+                        if let Some(card) = &mark.card {
+                            enabled &= show_control(card, interact);
+                        }
+                    }
                 }
-                hud.show(None);
+                HudLayer::Cursor => {
+                    for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
+                        if let Some(hud) = &mark.hud {
+                            enabled &= show_control(hud, interact);
+                        }
+                    }
+                }
             }
         }
         if !active_surfaces || !enabled {
@@ -459,6 +469,12 @@ impl Renderer {
         }
         self.input_enabled = interact && active_surfaces && enabled;
     }
+}
+
+fn show_control<T: PartialEq>(hud: &Hud<T>, interactive: bool) -> bool {
+    let enabled = !interactive || interaction::set_input(hud.hwnd, true);
+    hud.show(None);
+    enabled
 }
 
 fn disable<T>(slot: &mut Option<Hud<T>>) -> bool {
@@ -915,7 +931,7 @@ impl PersistentMark {
             .then(|| {
                 let display = monitor(position, MONITOR_DEFAULTTONEAREST)?;
                 let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, glyph.scale))?;
-                Card::layout(label, display.work, glyph.scale, card_row)
+                Card::layout(label, display.work, glyph.scale, card_row, opacity)
             })
             .flatten();
         Hud::update_class(
@@ -1270,19 +1286,21 @@ mod visual_proof {
             "Explorer",
         );
         let drift = sample("Drift", 8349, State::Ended, 7, "Completed", "", "");
+        assert_eq!(atlas.age_label(), "4s ago");
+        assert_eq!(cairn.age_label(), "2m ago");
         for (scheme, background, document, rule, ink) in [
             (
                 "light",
                 [221, 231, 244, 255],
                 [246, 249, 253, 255],
-                [204, 217, 234, 255],
+                [126, 151, 185, 255],
                 [37, 58, 84, 255],
             ),
             (
                 "dark",
                 [27, 38, 57, 255],
                 [42, 57, 80, 255],
-                [66, 85, 114, 255],
+                [108, 136, 176, 255],
                 [216, 229, 248, 255],
             ),
         ] {
@@ -1290,8 +1308,19 @@ mod visual_proof {
                 let mut desk = Pixmap::new(1_200, 815).unwrap();
                 desk.fill(color(background));
                 fill(&mut desk, 16, 43, 1168, 756, document);
-                for y in (90..780).step_by(23) {
+                // A synthetic document with real ink and rules tests translucency
+                // against busy content without capturing anyone's desktop.
+                for (i, y) in (90..780).step_by(23).enumerate() {
                     fill(&mut desk, 41, y, 1085 - y % 100, 1, rule);
+                    if i % 3 == 1 {
+                        for (x, label) in [
+                            (44, "Workspace  /  Quarterly notes"),
+                            (373, "Build log  ·  16 tasks complete"),
+                            (718, "Selection  ·  Windows artifacts"),
+                        ] {
+                            line(&mut desk, label, x, y + 3, 300, 11, ink);
+                        }
+                    }
                 }
                 line(
                     &mut desk,
@@ -1302,9 +1331,12 @@ mod visual_proof {
                     20,
                     ink,
                 );
-                let mut paint_surface = |bounds: ActivityRect, f: &dyn Fn(&mut Pixmap)| {
+                let raster = |bounds: ActivityRect, f: &dyn Fn(&mut Pixmap)| {
                     let mut surface = Pixmap::new(bounds.width, bounds.height).unwrap();
                     f(&mut surface);
+                    (bounds, surface)
+                };
+                let composite = |desk: &mut Pixmap, (bounds, surface): &(ActivityRect, Pixmap)| {
                     desk.draw_pixmap(
                         bounds.x,
                         bounds.y,
@@ -1313,7 +1345,6 @@ mod visual_proof {
                         Transform::identity(),
                         None,
                     );
-                    surface
                 };
                 let rows = vec![atlas.clone(), beacon.clone(), cairn.clone(), drift.clone()];
                 let expanded = List {
@@ -1329,9 +1360,9 @@ mod visual_proof {
                 };
                 let width = List::width(scale, 1150);
                 let list_bounds = rect(1170 - width, 108, width, expanded.height()).unwrap();
-                let list = paint_surface(list_bounds, &|pixmap| List::paint(pixmap, &expanded));
-                assert_eq!(list.pixel(0, 0).unwrap().alpha(), 0);
-                assert!(list.pixel(7, 42).unwrap().alpha() < 255);
+                let list = raster(list_bounds, &|pixmap| List::paint(pixmap, &expanded));
+                assert_eq!(list.1.pixel(0, 0).unwrap().alpha(), 0);
+                assert!((191..=216).contains(&list.1.pixel(7, 42).unwrap().alpha()));
                 let collapsed = List {
                     scale,
                     collapsed: true,
@@ -1340,16 +1371,26 @@ mod visual_proof {
                     rows: Vec::new(),
                     ..expanded
                 };
-                let drag_bounds = rect(list_bounds.x - 26, 640, width, collapsed.height()).unwrap();
-                paint_surface(drag_bounds, &|pixmap| List::paint(pixmap, &collapsed));
+                let drag_bounds = rect(list_bounds.x - 12, 640, width, collapsed.height()).unwrap();
+                let drag = raster(drag_bounds, &|pixmap| List::paint(pixmap, &collapsed));
                 let work = rect(16, 43, 1168, 756).unwrap();
                 let area = CursorArea {
                     bounds: work,
                     scale,
                 };
+                let mut cards: Vec<(ActivityRect, Pixmap)> = Vec::new();
+                let mut cursors = Vec::new();
                 for (pos, row, open, hover, opacity, detail) in [
                     ((80, 160), atlas.clone(), true, false, 255, ""),
-                    ((432, 138), beacon.clone(), false, true, 255, ""),
+                    // Put one peer on top of Atlas's card to exercise the stack.
+                    (
+                        (if scale == 150 { 427 } else { 321 }, 265),
+                        beacon.clone(),
+                        false,
+                        true,
+                        255,
+                        "",
+                    ),
                     (
                         (104, 454),
                         cairn.clone(),
@@ -1372,12 +1413,63 @@ mod visual_proof {
                     let (x, y, w) = glyph.label;
                     if open {
                         let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, scale)).unwrap();
-                        let (card, content) = Card::layout(label, work, scale, row).unwrap();
+                        let (card, content) =
+                            Card::layout(label, work, scale, row.clone(), opacity).unwrap();
                         assert!(work.contains(card));
-                        paint_surface(card, &|pixmap| Card::paint(pixmap, &content));
+                        let painted = raster(card, &|pixmap| Card::paint(pixmap, &content));
+                        if opacity == 255 {
+                            assert!((191..=216).contains(
+                                &painted
+                                    .1
+                                    .pixel(card.width - 4, card.height / 2)
+                                    .unwrap()
+                                    .alpha()
+                            ));
+                        } else {
+                            let (_, full) = Card::layout(label, work, scale, row, 255).unwrap();
+                            let original = raster(card, &|pixmap| Card::paint(pixmap, &full));
+                            assert!(
+                                card.height < cards[0].0.height,
+                                "No reserved footer on the inactive card"
+                            );
+                            for (actual, base) in painted.1.data().iter().zip(original.1.data()) {
+                                assert_eq!(*actual, ((u16::from(*base) * 204 + 127) / 255) as u8);
+                            }
+                        }
+                        cards.push(painted);
                     }
-                    paint_surface(bounds, &|pixmap| CursorGlyph::paint(pixmap, &glyph));
+                    cursors.push(raster(bounds, &|pixmap| CursorGlyph::paint(pixmap, &glyph)));
                 }
+                for layer in HUD_STACK {
+                    match layer {
+                        HudLayer::List => {
+                            composite(&mut desk, &list);
+                            composite(&mut desk, &drag);
+                        }
+                        HudLayer::Card => cards
+                            .iter()
+                            .for_each(|surface| composite(&mut desk, surface)),
+                        HudLayer::Cursor => cursors
+                            .iter()
+                            .for_each(|surface| composite(&mut desk, surface)),
+                    }
+                }
+                let (peer, peer_pixels) = &cursors[1];
+                let atlas_card = cards[0].0;
+                let ((sample_x, sample_y), cursor_pixel) = (0..peer.height)
+                    .flat_map(|y| (0..peer.width).map(move |x| (x, y)))
+                    .find_map(|(x, y)| {
+                        let at = (peer.x + x as i32, peer.y + y as i32);
+                        let pixel = peer_pixels.pixel(x, y)?;
+                        (pixel.alpha() == 255 && paint::contains(atlas_card, at))
+                            .then_some((at, pixel))
+                    })
+                    .expect("Opaque peer cursor pixels overlap the other agent's card");
+                assert_eq!(
+                    desk.pixel(sample_x as u32, sample_y as u32),
+                    Some(cursor_pixel),
+                    "The cursor paints above the other agent's card"
+                );
                 line(
                     &mut desk,
                     "Expanded list · toggle hover",
