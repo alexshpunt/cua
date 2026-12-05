@@ -4,26 +4,26 @@
 //! Owner-thread presentation for the elected desktop worker.
 
 use super::{
-    Action, Agent, Delivery, Location, PersistentCursor, RestingPoint, Window, INACTIVE_MS,
+    private_pipe::Cache, Action, Agent, Delivery, Kind, Location, PersistentCursor, PrivateDetails,
+    RestingPoint, Window, INACTIVE_MS,
 };
 use crate::activity::native::{
     create_protected_hud, exact_window_frame, flush_capture_exclusion, register_protected_hud_class,
 };
 use crate::overlay::{WinSurface, WinZOrderEnforcer};
-use cua_driver_contract::activity_label_is_valid;
 use cursor_overlay::activity::{paint_hud_tag, paint_hud_text, ActivityRect, HudTextWeight};
 use cursor_overlay::{
     paint_compiled_theme_with_tint, session_fill_rgba, CursorVisualState, ReducedMotion,
     ZOrderEnforcer,
 };
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITOR_FROM_FLAGS,
+    GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITOR_FROM_FLAGS,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -32,14 +32,17 @@ use windows::Win32::UI::Shell::GetScaleFactorForMonitor;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("Cua.ProtectedDesktopActivity");
-const RECENT_LIMIT: usize = 5;
-const AGENT_ROW_HEIGHT: i32 = 62;
+mod interaction;
+mod list;
+mod paint;
+mod placement;
+pub(crate) use interaction::is_control;
+use list::ListPlace;
+use paint::{Card, Feedback, List, Row, State};
+use placement::Placement;
 const TEXT: [u8; 4] = [237, 243, 251, 255];
 const MUTED: [u8; 4] = [165, 181, 203, 255];
-const SHARED: [u8; 4] = [255, 202, 119, 255];
 const BACKGROUND: [u8; 4] = [20, 27, 39, 250];
-const ROW: [u8; 4] = [29, 39, 55, 255];
-const FRAME: [u8; 4] = [63, 80, 104, 255];
 
 /// Win32 window and its premultiplied alpha surface. Both stay on the worker thread.
 struct Hud<T> {
@@ -64,6 +67,16 @@ impl<T: PartialEq> Hud<T> {
         bounds: ActivityRect,
         content: T,
         paint: impl FnOnce(&mut Pixmap, &T),
+    ) {
+        Self::update_class(slot, bounds, content, paint, CLASS);
+    }
+
+    fn update_class(
+        slot: &mut Option<Self>,
+        bounds: ActivityRect,
+        content: T,
+        paint: impl FnOnce(&mut Pixmap, &T),
+        class: PCWSTR,
     ) {
         if slot.as_ref().is_some_and(|hud| {
             (hud.bounds.width, hud.bounds.height) != (bounds.width, bounds.height)
@@ -97,7 +110,7 @@ impl<T: PartialEq> Hud<T> {
         }) else {
             return;
         };
-        let Some(hwnd) = create_protected_hud(CLASS, bounds) else {
+        let Some(hwnd) = create_protected_hud(class, bounds) else {
             return;
         };
         let mut hud = Self {
@@ -145,71 +158,167 @@ struct Cues {
     point: Option<Hud<PointMark>>,
 }
 
-#[derive(Default)]
 pub(super) struct Renderer {
-    panel: Option<Hud<Panel>>,
+    panel: Option<Hud<List>>,
     cues: HashMap<String, Cues>,
-    applications: HashMap<String, Option<String>>,
     cursors: HashMap<String, PersistentMark>,
+    // Native surfaces above must drop before their exclusive gate.
+    gate: Option<interaction::Gate>,
+    folder: PathBuf,
+    placement: ListPlace,
     animating: bool,
     motion_checked_at: u64,
     reduce_motion: bool,
+    last_render_at: u64,
+    last_pointer: Option<(i32, i32)>,
+    input_enabled: bool,
+    suppressing: bool,
 }
 
 impl Renderer {
-    pub(super) fn new() -> Option<Self> {
+    pub(super) fn new(folder: &Path, session: u32) -> Option<Self> {
         let old =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if old.0.is_null() {
             return None;
         }
         register_protected_hud_class(CLASS);
-        Some(Self::default())
+        interaction::register();
+        let gate = if std::env::var("CUA_DESKTOP_ACTIVITY_INTERACTIVE").as_deref() == Ok("1") {
+            interaction::Gate::open(session)
+        } else {
+            None
+        };
+        Some(Self {
+            panel: None,
+            cues: HashMap::new(),
+            cursors: HashMap::new(),
+            gate,
+            folder: folder.to_path_buf(),
+            placement: ListPlace::load(folder),
+            animating: false,
+            motion_checked_at: 0,
+            reduce_motion: false,
+            last_render_at: 0,
+            last_pointer: None,
+            input_enabled: false,
+            suppressing: false,
+        })
     }
 
     pub(super) fn animating(&self) -> bool {
-        self.animating
+        // Poll native messages and pending suppression quickly, but paint idle lists more slowly.
+        self.animating || self.gate.is_some()
     }
 
-    pub(super) fn render(&mut self, rows: &[Agent], panel: bool, now: u64) {
-        unsafe {
-            let mut message = MSG::default();
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
+    fn suppress(&mut self) {
+        self.placement.cancel();
+        let mut confirmed = disable(&mut self.panel);
+        for mark in self.cursors.values_mut() {
+            mark.pressed = false;
+            confirmed &= disable(&mut mark.hud);
+        }
+        if confirmed {
+            if let Some(gate) = &mut self.gate {
+                gate.release();
+            }
+        } else {
+            // No acknowledgement until a later pass proves every surface passive.
+            self.suppressing = true;
+        }
+    }
+
+    pub(super) fn render(
+        &mut self,
+        rows: &[Agent],
+        coordinated: bool,
+        now: u64,
+        private: Option<&Cache>,
+    ) {
+        let controls = coordinated && self.gate.is_some();
+        let mut interact = controls
+            && !self.suppressing
+            && self
+                .gate
+                .as_mut()
+                .is_some_and(interaction::Gate::try_interact);
+        if !interact {
+            self.suppressing = false;
+            self.suppress();
+        }
+        let events = interaction::poll();
+        if self.suppressing {
+            return;
+        }
+        let pointer = controls.then(interaction::pointer).flatten();
+        let pointer_changed = self.last_pointer != pointer;
+        self.last_pointer = pointer;
+        let pending_interaction = !events.presses.is_empty() || events.topology_changed;
+        if events.topology_changed {
+            interact = false;
+            self.suppress();
+        }
+        if interact {
+            for press in events.presses {
+                if let Some(panel) = self.panel.as_ref().filter(|panel| panel.hwnd == press.hwnd) {
+                    self.placement.press(press, panel.bounds, &panel.content);
+                } else {
+                    for mark in self.cursors.values_mut() {
+                        mark.press(press);
+                    }
+                }
             }
         }
-        let mut used_applications = HashSet::new();
-        let layout = (panel && !rows.is_empty())
+        if self.input_enabled == interact
+            && !self.animating
+            && !pointer_changed
+            && !pending_interaction
+            && !self.placement.gesture_active()
+            && now.saturating_sub(self.last_render_at) < 70
+        {
+            return;
+        }
+        self.last_render_at = now;
+        self.input_enabled = interact;
+        let mut list_rows = rows
+            .iter()
+            .filter(|row| row.panel)
+            .map(|row| row_content(row, now, private.and_then(|cache| cache.sample(row))))
+            .collect::<Vec<_>>();
+        list_rows.sort_by_key(|row| {
+            (
+                match row.state {
+                    State::Working => 0,
+                    State::Inactive => 1,
+                    State::Ended => 2,
+                },
+                !row.shared,
+                row.name.to_lowercase(),
+            )
+        });
+        let hover = interact
+            .then_some(pointer)
+            .flatten()
+            .zip(self.panel.as_ref())
+            .map(|(position, panel)| (position, panel.hwnd, panel.bounds));
+        let layout = (!list_rows.is_empty())
             .then(|| {
-                Panel::layout(rows, now, |action| {
-                    let window = action
-                        .window
-                        .as_ref()
-                        .filter(|_| window_frame(action).is_some())?;
-                    used_applications.insert(window.identity.as_str());
-                    let name = self
-                        .applications
-                        .entry(window.identity.clone())
-                        .or_insert_with(|| {
-                            crate::win32::process_name(window.pid)
-                                .filter(|name| activity_label_is_valid(name, 64))
-                        });
-                    Some(match name.as_deref() {
-                        Some(application) => application.to_owned(),
-                        None => format!("Window {}", window.window_id),
-                    })
-                })
+                self.placement
+                    .layout(list_rows, controls, hover, &self.folder)
             })
             .flatten();
-        self.applications
-            .retain(|identity, _| used_applications.contains(identity.as_str()));
         if let Some((bounds, panel)) = layout {
-            Hud::update(&mut self.panel, bounds, panel, Panel::paint);
+            Hud::update_class(
+                &mut self.panel,
+                bounds,
+                panel,
+                List::paint,
+                interaction::CLASS,
+            );
         } else {
+            self.placement.cancel();
             self.panel = None;
         }
-
         let mut used = HashSet::new();
         let mut outline_counts: HashMap<u64, i32> = HashMap::new();
         let mut anchored = Vec::new();
@@ -262,7 +371,16 @@ impl Renderer {
                 continue;
             };
             let mark = self.cursors.entry(row.id.clone()).or_default();
-            if mark.update(row, cursor, point, now, self.reduce_motion) {
+            if mark.update(
+                row,
+                cursor,
+                point,
+                now,
+                self.reduce_motion,
+                private.and_then(|cache| cache.sample(row)),
+                controls,
+                interact.then_some(pointer).flatten(),
+            ) {
                 self.animating |= mark.animating;
                 resting.insert(row.id.as_str());
             }
@@ -272,14 +390,15 @@ impl Renderer {
         // New protected HWNDs stay hidden until the compositor commits exclusion.
         let pending = self.panel.as_ref().is_some_and(Hud::pending)
             || self.cues.values().any(Cues::pending)
-            || self
-                .cursors
-                .values()
-                .any(|mark| mark.hud.as_ref().is_some_and(Hud::pending));
+            || self.cursors.values().any(|mark| {
+                mark.hud.as_ref().is_some_and(Hud::pending)
+                    || mark.card.as_ref().is_some_and(Hud::pending)
+            });
         if pending && !flush_capture_exclusion() {
             self.cues.clear();
             self.cursors.clear();
             self.panel = None;
+            self.suppress();
             return;
         }
         for (id, action, frame) in anchored {
@@ -297,16 +416,118 @@ impl Renderer {
                 point.show(target);
             }
         }
+        let active_surfaces =
+            self.panel.is_some() || self.cursors.values().any(|mark| mark.hud.is_some());
         if let Some(panel) = &self.panel {
+            if interact {
+                interaction::set_input(panel.hwnd, true);
+            }
             panel.show(None);
         }
-        // Reassert above normal and competing topmost windows even when the point
-        // is unchanged. The cursor never becomes the foreground window.
-        for mark in self.cursors.values() {
+        // Cards never obscure the CUA hotspot. Keep all cursor HWNDs above the list and cards.
+        for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
+            if let Some(card) = &mark.card {
+                card.show(None);
+            }
+        }
+        for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
             if let Some(hud) = &mark.hud {
+                if interact {
+                    interaction::set_input(hud.hwnd, true);
+                }
                 hud.show(None);
             }
         }
+        if !active_surfaces {
+            self.suppress();
+        }
+    }
+}
+
+fn disable<T>(slot: &mut Option<Hud<T>>) -> bool {
+    let Some(hud) = slot else {
+        return true;
+    };
+    if interaction::set_input(hud.hwnd, false) {
+        return true;
+    }
+    if unsafe { !IsWindowVisible(hud.hwnd).as_bool() } {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn row_content(agent: &Agent, now: u64, private: Option<&PrivateDetails>) -> Row {
+    use cua_driver_contract::DesktopActivityReceipt as Receipt;
+    let display = agent
+        .cursor
+        .as_ref()
+        .and_then(|cursor| cursor.display.as_ref());
+    let last = agent.recent.first();
+    let age = agent
+        .cursor
+        .as_ref()
+        .map(|cursor| cursor.activity_age(now).0)
+        .or_else(|| last.map(|event| now.saturating_sub(event.at_ms)));
+    let state = if !agent.active {
+        State::Ended
+    } else if age.is_some_and(|age| age >= INACTIVE_MS) {
+        State::Inactive
+    } else {
+        State::Working
+    };
+    let shared = agent
+        .action
+        .as_ref()
+        .is_some_and(|a| a.delivery == Delivery::Shared);
+    let action = agent
+        .action
+        .as_ref()
+        .map(|a| a.kind.label().to_owned())
+        .or_else(|| {
+            (!agent.active)
+                .then(|| last.map(|r| r.outcome.label().to_owned()))
+                .flatten()
+        })
+        .unwrap_or_default();
+    let action = private
+        .and_then(|data| data.last_action)
+        .map_or(action, |last| {
+            let status = match last.receipt {
+                Receipt::Delivered => "Delivered",
+                Receipt::Refused => "Refused",
+                Receipt::Unknown => "Unknown",
+                Receipt::Verified => "Verified",
+                Receipt::Observed => "Observed",
+                Receipt::Listed => "Listed",
+            };
+            format!("{} · {status}", Kind::from(last.kind).label())
+        });
+    let window = private
+        .and_then(|data| data.caption.as_ref())
+        .map(|caption| match (&caption.title, &caption.app) {
+            (Some(title), Some(app)) if title != app => format!("{title} · {app}"),
+            (Some(title), _) | (_, Some(title)) => title.clone(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    let detail = private
+        .and_then(|data| data.typed.as_ref())
+        .filter(|typed| now < typed.until)
+        .map_or_else(String::new, |typed| typed.text.clone());
+    Row {
+        name: display.map_or_else(|| agent.label.clone(), |display| display.name.clone()),
+        pid: display.map(|display| display.pi_pid),
+        intent: agent.intent.clone(),
+        window,
+        action,
+        detail,
+        age: age.map(|age| age / 1_000),
+        state,
+        accent: session_fill_rgba(&agent.id),
+        shared,
     }
 }
 
@@ -374,18 +595,21 @@ struct Monitor {
     work: ActivityRect,
     screen: ActivityRect,
     scale: u32,
+    name: String,
 }
 
 fn monitor((x, y): (i32, i32), fallback: MONITOR_FROM_FLAGS) -> Option<Monitor> {
     let handle = unsafe { MonitorFromPoint(POINT { x, y }, fallback) };
+    monitor_info(handle)
+}
+
+fn monitor_info(handle: HMONITOR) -> Option<Monitor> {
     if handle.0.is_null() {
         return None;
     }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(handle, &mut info) }.as_bool() {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) }.as_bool() {
         return None;
     }
     let scale = unsafe { GetScaleFactorForMonitor(handle) }
@@ -395,9 +619,16 @@ fn monitor((x, y): (i32, i32), fallback: MONITOR_FROM_FLAGS) -> Option<Monitor> 
         rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
     };
     Some(Monitor {
-        work: convert(info.rcWork)?,
-        screen: convert(info.rcMonitor)?,
+        work: convert(info.monitorInfo.rcWork)?,
+        screen: convert(info.monitorInfo.rcMonitor)?,
         scale,
+        name: String::from_utf16_lossy(
+            &info.szDevice[..info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len())],
+        ),
     })
 }
 
@@ -550,6 +781,9 @@ const INACTIVE_OPACITY: u8 = 153;
 #[derive(Default)]
 struct PersistentMark {
     hud: Option<Hud<CursorGlyph>>,
+    card: Option<Hud<Card>>,
+    expanded: bool,
+    pressed: bool,
     generation: u64,
     from: (i32, i32),
     to: (i32, i32),
@@ -558,6 +792,16 @@ struct PersistentMark {
 }
 
 impl PersistentMark {
+    fn press(&mut self, press: interaction::Press) {
+        if press.down {
+            self.pressed = self.hud.as_ref().is_some_and(|hud| hud.hwnd == press.hwnd);
+        } else if std::mem::take(&mut self.pressed)
+            && self.hud.as_ref().is_some_and(|hud| hud.hwnd == press.hwnd)
+        {
+            self.expanded = !self.expanded;
+        }
+    }
+
     fn position(&self, now: u64) -> (i32, i32) {
         let t = (now.saturating_sub(self.since) as f64 / GLIDE_MS as f64).min(1.0);
         let t = 1.0 - (1.0 - t).powi(3);
@@ -573,13 +817,21 @@ impl PersistentMark {
         point: RestingPoint,
         now: u64,
         reduced: bool,
+        private: Option<&PrivateDetails>,
+        controls: bool,
+        pointer: Option<(i32, i32)>,
     ) -> bool {
         let Some(destination_monitor) = monitor(point.position(), MONITOR_DEFAULTTONEAREST) else {
             return false;
         };
         let (destination, destination_area) = place_cursor(point, destination_monitor);
-        if self.generation != cursor.generation || reduced {
+        if self.generation != cursor.generation {
             self.generation = cursor.generation;
+            self.expanded = false;
+            self.pressed = false;
+            self.from = destination;
+            self.to = destination;
+        } else if reduced {
             self.from = destination;
             self.to = destination;
         } else if self.to != destination {
@@ -613,32 +865,54 @@ impl PersistentMark {
             255
         };
         self.animating = position != self.to || (inactive && fade < FADE_MS);
-        let name = cursor
-            .display
+        if self.pressed && !interaction::button_down() {
+            self.pressed = false;
+        }
+        let card_row = row_content(row, now, private);
+        let expanded = self.expanded || !controls;
+        let detail = if !expanded && !card_row.detail.is_empty() {
+            card_row.detail.clone()
+        } else if inactive {
+            "Inactive".to_owned()
+        } else {
+            String::new()
+        };
+        let hovered = self
+            .hud
             .as_ref()
-            .map_or_else(|| row.label.as_str(), |display| display.name.as_str());
-        let seconds = age / 1_000;
-        let elapsed = if seconds < 60 {
-            format!("{seconds}s")
-        } else {
-            format!("{}m", seconds / 60)
-        };
-        let state = if inactive {
-            format!("Inactive · {elapsed}")
-        } else {
-            format!("{elapsed} ago")
-        };
+            .zip(pointer)
+            .is_some_and(|(hud, at)| interaction::hovered(hud.hwnd, at));
         let Some((bounds, glyph)) = CursorGlyph::layout_on(
             position,
-            name,
-            state,
-            session_fill_rgba(&row.id),
+            &card_row.name,
+            detail,
+            card_row.accent,
             opacity,
+            controls.then_some((expanded, hovered)),
             area,
         ) else {
             return false;
         };
-        Hud::update(&mut self.hud, bounds, glyph, CursorGlyph::paint);
+        let (x, y, w) = glyph.label;
+        let card_layout = expanded
+            .then(|| {
+                let display = monitor(position, MONITOR_DEFAULTTONEAREST)?;
+                let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, glyph.scale))?;
+                Card::layout(label, display.work, glyph.scale, card_row)
+            })
+            .flatten();
+        Hud::update_class(
+            &mut self.hud,
+            bounds,
+            glyph,
+            CursorGlyph::paint,
+            interaction::CLASS,
+        );
+        if let Some((bounds, card)) = card_layout.filter(|_| self.hud.is_some()) {
+            Hud::update(&mut self.card, bounds, card, Card::paint);
+        } else {
+            self.card = None;
+        }
         self.hud.is_some()
     }
 }
@@ -655,6 +929,7 @@ struct CursorGlyph {
     scale: u32,
     color: [u8; 4],
     opacity: u8,
+    control: Option<(bool, bool)>,
 }
 
 impl CursorGlyph {
@@ -664,6 +939,7 @@ impl CursorGlyph {
         detail: String,
         color: [u8; 4],
         opacity: u8,
+        control: Option<(bool, bool)>,
         CursorArea {
             bounds: screen,
             scale,
@@ -676,16 +952,21 @@ impl CursorGlyph {
         let flip_y = bottom - y < s(42);
         let gap = s(23);
         let edge = s(5);
-        let detail_width = HudTextWeight::Regular.width(&detail, s(11) as f32).ceil() as i32 + s(1);
+        let detail_width = if detail.is_empty() {
+            0
+        } else {
+            (HudTextWeight::Regular.width(&detail, s(11) as f32).ceil() as i32 + s(8)).min(s(115))
+        };
+        let control_width = if control.is_some() { s(14) } else { 0 };
         let name_width = (HudTextWeight::Semibold.width(name, s(13) as f32).ceil() as i32 + s(1))
             .clamp(s(11), s(132));
-        let padding = s(8) * 2 + s(7);
+        let padding = s(8) * 2 + control_width;
         let desired = padding + name_width + detail_width;
         let room_right = right - x - gap - edge;
         let room_left = x - screen.x - gap - edge;
         let use_right = room_right >= desired || (room_left < desired && room_right >= room_left);
         let label_w = desired.min(if use_right { room_right } else { room_left });
-        let name_width = name_width.min(label_w - padding - detail_width);
+        let name_width = name_width.min(label_w - padding);
         if name_width < s(10) {
             return None;
         }
@@ -726,6 +1007,7 @@ impl CursorGlyph {
                 scale,
                 color,
                 opacity,
+                control,
             },
         ))
     }
@@ -736,7 +1018,8 @@ impl CursorGlyph {
         let opacity = f32::from(glyph.opacity) / 255.0;
         let [r, g, b, _] = glyph.color;
         // A paler fill keeps the dark text readable as the tag and glyph fade together.
-        let tint = 38 + (65.0 * (1.0 - opacity)).round() as u16;
+        let hovered = glyph.control.is_some_and(|(_, hovered)| hovered);
+        let tint = if hovered { 65 } else { 42 } + (50.0 * (1.0 - opacity)).round() as u16;
         if let Some(bounds) = Rect::from_xywh(x as f32, y as f32, w as f32, s(24) as f32) {
             paint_hud_tag(
                 pixmap,
@@ -769,10 +1052,20 @@ impl CursorGlyph {
             &glyph.detail,
             detail_x,
             y + s(6),
-            x + w - s(8) - detail_x,
+            x + w - s(if glyph.control.is_some() { 22 } else { 8 }) - detail_x,
             s(11),
             [35, 40, 57, 245],
         );
+        if let Some((expanded, _)) = glyph.control {
+            paint::chevron(
+                pixmap,
+                x + w - s(11),
+                y + s(12),
+                s(4),
+                expanded,
+                [14, 18, 30, 250],
+            );
+        }
         let heading = match (glyph.flip_x, glyph.flip_y) {
             (false, false) => 1.0,
             (true, false) => 3.0,
@@ -794,257 +1087,6 @@ impl CursorGlyph {
             f32::from(glyph.opacity) / 255.0,
             Some(glyph.color),
         );
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct PanelAgent {
-    name: String,
-    purpose: String,
-    route: String,
-    status: &'static str,
-    color: [u8; 4],
-    shared: bool,
-}
-
-#[derive(PartialEq, Eq)]
-struct Panel {
-    scale: u32,
-    active: Vec<PanelAgent>,
-    hidden: usize,
-    shared: usize,
-    unknown: usize,
-    recent: Vec<(String, String)>,
-}
-
-impl Panel {
-    fn layout<'a>(
-        rows: &'a [Agent],
-        now: u64,
-        mut target_name: impl FnMut(&'a Action) -> Option<String>,
-    ) -> Option<(ActivityRect, Self)> {
-        let Monitor { work, scale, .. } = monitor((0, 0), MONITOR_DEFAULTTOPRIMARY)?;
-        let s = |n| scaled(n, scale);
-        let width = s(456).min(work.width as i32 - s(24));
-        let height_limit = work.height as i32 - s(24);
-        let mut active = rows.iter().filter(|agent| agent.active).collect::<Vec<_>>();
-        let shared = active
-            .iter()
-            .filter(|a| {
-                a.action
-                    .as_ref()
-                    .is_some_and(|action| matches!(action.delivery, Delivery::Shared))
-            })
-            .count();
-        let unknown = active
-            .iter()
-            .filter(|a| {
-                a.action
-                    .as_ref()
-                    .is_some_and(|action| matches!(action.delivery, Delivery::Unknown))
-            })
-            .count();
-        active.sort_by_key(|&a| {
-            (
-                !a.action
-                    .as_ref()
-                    .is_some_and(|action| matches!(action.delivery, Delivery::Shared)),
-                a.action.is_none(),
-                a.label.as_str(),
-                a.id.as_str(),
-            )
-        });
-        let reserve = if rows.iter().any(|a| !a.recent.is_empty()) {
-            s(67)
-        } else {
-            0
-        };
-        let max_agents = ((height_limit - s(78) - reserve).max(0) / s(AGENT_ROW_HEIGHT)) as usize;
-        let hidden = active.len().saturating_sub(max_agents);
-        let active = active
-            .into_iter()
-            .take(max_agents)
-            .map(|agent| {
-                let (status, route, shared) = agent.action.as_ref().map_or(
-                    ("Between actions", String::new(), false),
-                    |action| {
-                        let location = match action.location {
-                            Location::Desktop => target_name(action)
-                                .unwrap_or_else(|| "Desktop · target unknown".to_owned()),
-                            other => other.label().to_owned(),
-                        };
-                        (
-                            action.kind.label(),
-                            format!("{}  ·  {}", action.delivery.label(), location),
-                            matches!(action.delivery, Delivery::Shared),
-                        )
-                    },
-                );
-                let (status, route) = agent.cursor.as_ref().map_or((status, route.clone()), |c| {
-                    let age = now.saturating_sub(c.last_activity_ms);
-                    let age_text = format!("{}s since activity", age / 1_000);
-                    (
-                        if age >= INACTIVE_MS {
-                            "Inactive"
-                        } else {
-                            status
-                        },
-                        if route.is_empty() || age >= INACTIVE_MS {
-                            age_text
-                        } else {
-                            format!("{route}  ·  {age_text}")
-                        },
-                    )
-                });
-                PanelAgent {
-                    name: agent.label.clone(),
-                    purpose: agent.intent.clone(),
-                    route,
-                    status,
-                    color: session_fill_rgba(&agent.id),
-                    shared,
-                }
-            })
-            .collect::<Vec<_>>();
-        let active_height =
-            s(58) + active.len() as i32 * s(AGENT_ROW_HEIGHT) + if hidden > 0 { s(19) } else { 0 };
-        let max_recent = ((height_limit - active_height - s(25)).max(0) / s(21)) as usize;
-        let mut recent = rows
-            .iter()
-            .flat_map(|a| a.recent.iter().map(|entry| (&a.label, entry)))
-            .collect::<Vec<_>>();
-        recent.sort_by_key(|&(name, entry)| (Reverse(entry.at_ms), name.as_str()));
-        let recent = recent
-            .into_iter()
-            .take(max_recent.min(RECENT_LIMIT))
-            .map(|(name, entry)| {
-                let shared = if entry.shared { " · Shared input" } else { "" };
-                (
-                    name.clone(),
-                    format!(
-                        "{} · {}{}",
-                        entry.kind.label(),
-                        entry.outcome.label(),
-                        shared
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
-        let height = active_height
-            + if recent.is_empty() {
-                0
-            } else {
-                s(25) + recent.len() as i32 * s(21)
-            };
-        let bounds = rect(
-            work.x + work.width as i32 - width - s(12),
-            work.y + work.height as i32 - height - s(12),
-            width,
-            height,
-        )?;
-        Some((
-            bounds,
-            Self {
-                scale,
-                active,
-                hidden,
-                shared,
-                unknown,
-                recent,
-            },
-        ))
-    }
-
-    fn paint(pixmap: &mut Pixmap, panel: &Self) {
-        let s = |n| scaled(n, panel.scale);
-        let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
-        pixmap.fill(color(FRAME));
-        fill(pixmap, 1, 1, w - 2, h - 2, BACKGROUND);
-        line(
-            pixmap,
-            "Computer activity",
-            s(14),
-            s(8),
-            w - s(28),
-            s(19),
-            TEXT,
-        );
-        let shared = match panel.shared {
-            0 => "No shared input observed".to_owned(),
-            1 => "1 agent using shared input".to_owned(),
-            n => format!("{n} agents using shared input"),
-        };
-        let summary = if panel.unknown == 0 {
-            shared
-        } else {
-            format!("{shared}  ·  {} unknown", panel.unknown)
-        };
-        line(
-            pixmap,
-            &summary,
-            s(14),
-            s(35),
-            w - s(28),
-            s(13),
-            if panel.shared > 0 { SHARED } else { MUTED },
-        );
-        let mut y = s(55);
-        let split = (w / 3).max(s(24));
-        for a in &panel.active {
-            fill(pixmap, s(8), y, w - s(16), s(AGENT_ROW_HEIGHT - 4), ROW);
-            fill(pixmap, s(8), y, s(3), s(AGENT_ROW_HEIGHT - 4), a.color);
-            line(pixmap, &a.name, s(16), y + s(3), split - s(22), s(14), TEXT);
-            line(
-                pixmap,
-                a.status,
-                split,
-                y + s(3),
-                w - split - s(14),
-                s(14),
-                if a.shared { SHARED } else { TEXT },
-            );
-            line(
-                pixmap,
-                &a.purpose,
-                s(16),
-                y + s(37),
-                w - s(32),
-                s(12),
-                MUTED,
-            );
-            line(
-                pixmap,
-                &a.route,
-                split,
-                y + s(20),
-                w - split - s(14),
-                s(12),
-                MUTED,
-            );
-            y += s(AGENT_ROW_HEIGHT);
-        }
-        if panel.hidden > 0 {
-            line(
-                pixmap,
-                &format!("+{} more active", panel.hidden),
-                s(14),
-                y,
-                w - s(28),
-                s(12),
-                MUTED,
-            );
-            y += s(19);
-        }
-        if !panel.recent.is_empty() {
-            fill(pixmap, s(14), y + s(3), w - s(28), 1, FRAME);
-            line(pixmap, "Recent", s(14), y + s(8), w - s(28), s(14), TEXT);
-            y += s(25);
-            for (name, detail) in &panel.recent {
-                line(pixmap, name, s(14), y, split - s(20), s(12), MUTED);
-                line(pixmap, detail, split, y, w - split - s(14), s(12), TEXT);
-                y += s(21);
-            }
-        }
     }
 }
 
@@ -1102,6 +1144,7 @@ mod visual_proof {
                     "Inactive · 2m".into(),
                     session_fill_rgba(name),
                     INACTIVE_OPACITY,
+                    None,
                     CursorArea {
                         bounds: screen,
                         scale,
@@ -1141,6 +1184,7 @@ mod visual_proof {
                 work,
                 screen,
                 scale: 150,
+                name: String::new(),
             };
             let (position, area) = place_cursor(point, display);
             assert_eq!(position, expected);
@@ -1150,11 +1194,198 @@ mod visual_proof {
                 "4s ago".into(),
                 [90, 160, 223, 255],
                 255,
+                None,
                 area,
             )
             .unwrap();
             assert!(region.contains(bounds));
             assert_eq!((bounds.x + glyph.tip.0, bounds.y + glyph.tip.1), expected);
+        }
+    }
+
+    #[test]
+    fn protected_hud_paint_proof() {
+        let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build-evidence");
+        let sample = |name: &str, pid, state, age, action: &str, title: &str, app: &str| Row {
+            name: name.into(),
+            pid: Some(pid),
+            state,
+            age: Some(age),
+            intent: "Check the desktop fixture".into(),
+            window: format!("{title} · {app}"),
+            action: action.into(),
+            detail: String::new(),
+            accent: session_fill_rgba(name),
+            shared: name == "Atlas",
+        };
+        let atlas = sample(
+            "Atlas",
+            8241,
+            State::Working,
+            4,
+            "Clicking · Delivered",
+            "Quarterly draft",
+            "Notepad",
+        );
+        let beacon = sample(
+            "Beacon",
+            8290,
+            State::Working,
+            12,
+            "Reading · Observed",
+            "Inbox",
+            "Outlook",
+        );
+        let cairn = sample(
+            "Cairn",
+            8313,
+            State::Inactive,
+            122,
+            "Waiting · Verified",
+            "Fixtures",
+            "Explorer",
+        );
+        let drift = sample("Drift", 8349, State::Ended, 7, "Completed", "", "");
+        for (scheme, background, document, rule, ink) in [
+            (
+                "light",
+                [221, 231, 244, 255],
+                [246, 249, 253, 255],
+                [204, 217, 234, 255],
+                [37, 58, 84, 255],
+            ),
+            (
+                "dark",
+                [27, 38, 57, 255],
+                [42, 57, 80, 255],
+                [66, 85, 114, 255],
+                [216, 229, 248, 255],
+            ),
+        ] {
+            for scale in [100, 150] {
+                let mut desk = Pixmap::new(1_200, 815).unwrap();
+                desk.fill(color(background));
+                fill(&mut desk, 16, 43, 1168, 756, document);
+                for y in (90..780).step_by(23) {
+                    fill(&mut desk, 41, y, 1085 - y % 100, 1, rule);
+                }
+                line(
+                    &mut desk,
+                    &format!("Production HUD · {scheme} desktop · {scale}% DPI"),
+                    17,
+                    10,
+                    1120,
+                    20,
+                    ink,
+                );
+                let mut paint_surface = |bounds: ActivityRect, f: &dyn Fn(&mut Pixmap)| {
+                    let mut surface = Pixmap::new(bounds.width, bounds.height).unwrap();
+                    f(&mut surface);
+                    desk.draw_pixmap(
+                        bounds.x,
+                        bounds.y,
+                        surface.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                    surface
+                };
+                let rows = vec![atlas.clone(), beacon.clone(), cairn.clone(), drift.clone()];
+                let expanded = List {
+                    scale,
+                    collapsed: false,
+                    feedback: Feedback::Toggle,
+                    controls: true,
+                    rows,
+                    hidden: 0,
+                    working: 2,
+                    inactive: 1,
+                    ended: 1,
+                };
+                let width = List::width(scale, 1150);
+                let list_bounds = rect(1170 - width, 108, width, expanded.height()).unwrap();
+                let list = paint_surface(list_bounds, &|pixmap| List::paint(pixmap, &expanded));
+                assert_eq!(list.pixel(0, 0).unwrap().alpha(), 0);
+                assert!(list.pixel(7, 42).unwrap().alpha() < 255);
+                let collapsed = List {
+                    scale,
+                    collapsed: true,
+                    feedback: Feedback::Drag,
+                    controls: true,
+                    rows: Vec::new(),
+                    ..expanded
+                };
+                let drag_bounds = rect(list_bounds.x - 26, 640, width, collapsed.height()).unwrap();
+                paint_surface(drag_bounds, &|pixmap| List::paint(pixmap, &collapsed));
+                let work = rect(16, 43, 1168, 756).unwrap();
+                let area = CursorArea {
+                    bounds: work,
+                    scale,
+                };
+                for (pos, row, open, hover, opacity, detail) in [
+                    ((80, 160), atlas.clone(), true, false, 255, ""),
+                    ((432, 138), beacon.clone(), false, true, 255, ""),
+                    (
+                        (104, 495),
+                        cairn.clone(),
+                        true,
+                        false,
+                        INACTIVE_OPACITY,
+                        "Inactive",
+                    ),
+                ] {
+                    let (bounds, glyph) = CursorGlyph::layout_on(
+                        pos,
+                        &row.name,
+                        detail.into(),
+                        row.accent,
+                        opacity,
+                        Some((open, hover)),
+                        area,
+                    )
+                    .unwrap();
+                    let (x, y, w) = glyph.label;
+                    if open {
+                        let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, scale)).unwrap();
+                        let (card, content) = Card::layout(label, work, scale, row).unwrap();
+                        assert!(work.contains(card));
+                        paint_surface(card, &|pixmap| Card::paint(pixmap, &content));
+                    }
+                    paint_surface(bounds, &|pixmap| CursorGlyph::paint(pixmap, &glyph));
+                }
+                line(
+                    &mut desk,
+                    "Expanded list · toggle hover",
+                    list_bounds.x,
+                    79,
+                    width,
+                    12,
+                    ink,
+                );
+                line(
+                    &mut desk,
+                    "Collapsed list · dragging",
+                    drag_bounds.x,
+                    611,
+                    width,
+                    12,
+                    ink,
+                );
+                // The fork Windows workflow already uploads this directory.
+                // Outside that workflow the test only paints and checks in memory.
+                if evidence.is_dir() {
+                    let path = evidence.join(format!("desktop-activity-{scheme}-{scale}.png"));
+                    image::save_buffer(
+                        path,
+                        desk.data(),
+                        desk.width(),
+                        desk.height(),
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                }
+            }
         }
     }
 
@@ -1201,6 +1432,7 @@ mod visual_proof {
                         detail.into(),
                         session_fill_rgba(name),
                         opacity,
+                        None,
                         CursorArea {
                             bounds: screen,
                             scale,

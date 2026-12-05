@@ -259,6 +259,7 @@ impl DesktopLane {
         Ok(DesktopCall(Some(DesktopLease(Arc::new(HeldLane {
             state: self.state.clone(),
             gen,
+            _platform_guard: OnceLock::new(),
             _guard: guard,
         })))))
     }
@@ -272,6 +273,8 @@ impl DesktopLane {
 struct HeldLane {
     state: Arc<Mutex<LaneState>>,
     gen: u64,
+    // Dropped with the last desktop lease, including those held by late workers.
+    _platform_guard: OnceLock<Box<dyn Send + Sync>>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -1480,7 +1483,13 @@ pub struct ToolRegistry {
     /// belongs to; set by a platform whose windows can be hosted by another
     /// process.
     window_identity_resolver: Option<WindowIdentityResolver>,
+    desktop_input_guard: Option<fn() -> DesktopInputGuardFuture>,
 }
+
+/// Platform hold to acquire before a shared-desktop action invokes its first native operation.
+pub type DesktopInputGuardFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Box<dyn Send + Sync>>, ToolResult>> + Send>,
+>;
 
 /// Call arguments (carrying an `element_token`) -> the `(pid, window_id)` of
 /// the live snapshot that token names, or `None` when it is stale or unknown.
@@ -1574,6 +1583,7 @@ impl ToolRegistry {
             protected_resource_ownership,
             token_window_resolver: None,
             window_identity_resolver: None,
+            desktop_input_guard: None,
         }
     }
 
@@ -1587,6 +1597,11 @@ impl ToolRegistry {
     /// a manifest app grant matches the app rather than its shared host.
     pub fn set_window_identity_resolver(&mut self, resolver: WindowIdentityResolver) {
         self.window_identity_resolver = Some(resolver);
+    }
+
+    /// Install platform coordination for shared-desktop input, before any native hit test.
+    pub fn set_desktop_input_guard(&mut self, guard: fn() -> DesktopInputGuardFuture) {
+        self.desktop_input_guard = Some(guard);
     }
 
     /// The `(pid, window_id)` a live `element_token` in `args` names.
@@ -2692,7 +2707,12 @@ impl ToolRegistry {
         let pending_history = self
             .history
             .as_ref()
-            .filter(|_| resolved_name != crate::desktop_activity::TOOL)
+            .filter(|_| {
+                !matches!(
+                    resolved_name,
+                    crate::desktop_activity::TOOL | "present_agent_activity" | "set_agent_visuals"
+                )
+            })
             .and_then(|history| {
                 history.begin_action(resolved_name, &public_args, runtime_session.as_deref())
             });
@@ -2749,6 +2769,23 @@ impl ToolRegistry {
                 crate::ui_tree_revision::check(resolved_name, expected, &args).err()
             })
         });
+        let lane_refusal =
+            if let (None, Some(DesktopCall(Some(DesktopLease(held)))), Some(suppress)) = (
+                &lane_refusal,
+                &input_admission.desktop,
+                self.desktop_input_guard,
+            ) {
+                match suppress().await {
+                    Ok(Some(guard)) => {
+                        let _ = held._platform_guard.set(guard);
+                        None
+                    }
+                    Ok(None) => None,
+                    Err(refusal) => Some(refusal),
+                }
+            } else {
+                lane_refusal
+            };
         let pending_turn = should_record
             .then(|| {
                 // Use the same trusted identities the recording owner was minted from.

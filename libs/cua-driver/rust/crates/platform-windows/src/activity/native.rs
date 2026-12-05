@@ -88,7 +88,7 @@ fn native_rect(rect: RECT) -> Option<ActivityRect> {
 }
 
 /// Recheck identity and exact geometry each rendered frame. A moved/resized source expires its event.
-fn source_valid(source: &ActivitySource) -> bool {
+pub(crate) fn source_valid(source: &ActivitySource) -> bool {
     match source {
         ActivitySource::Window {
             window_id,
@@ -110,10 +110,25 @@ fn source_valid(source: &ActivitySource) -> bool {
     }
 }
 
+/// Validate a previously observed window identity, including minimized windows.
+pub(crate) fn same_window(window_id: u64, pid: u32, identity: &str) -> bool {
+    let Some((property, expected)) = identity_property(identity, pid) else {
+        return false;
+    };
+    let property: Vec<u16> = property.encode_utf16().chain(Some(0)).collect();
+    let hwnd = HWND(window_id as *mut _);
+    let mut owner = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        owner == pid && GetPropW(hwnd, PCWSTR(property.as_ptr())).0 as usize == expected
+    }
+}
+
 /// Return current physical frame bounds only while the exact window lifetime remains visible.
 pub(crate) fn exact_window_frame(window_id: u64, pid: u32, identity: &str) -> Option<ActivityRect> {
-    let (property, expected) = identity_property(identity, pid)?;
-    let property: Vec<u16> = property.encode_utf16().chain(Some(0)).collect();
+    if !same_window(window_id, pid, identity) {
+        return None;
+    }
     unsafe {
         let hwnd = HWND(window_id as *mut _);
         if !IsWindow(Some(hwnd)).as_bool()
@@ -121,11 +136,6 @@ pub(crate) fn exact_window_frame(window_id: u64, pid: u32, identity: &str) -> Op
             || IsIconic(hwnd).as_bool()
             || crate::uia::windows_enum::window_is_cloaked(hwnd)
         {
-            return None;
-        }
-        let mut owner = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut owner));
-        if owner != pid || GetPropW(hwnd, PCWSTR(property.as_ptr())).0 as usize != expected {
             return None;
         }
         let mut rect = RECT::default();
@@ -142,6 +152,13 @@ pub(crate) fn exact_window_frame(window_id: u64, pid: u32, identity: &str) -> Op
 
 /// Register a hidden, non-interactive HUD window class in this process.
 pub(crate) fn register_protected_hud_class(class: PCWSTR) {
+    register_hud_class(class, procedure);
+}
+
+pub(crate) fn register_hud_class(
+    class: PCWSTR,
+    procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) {
     unsafe {
         let Ok(instance) = GetModuleHandleW(PCWSTR::null()) else {
             return;

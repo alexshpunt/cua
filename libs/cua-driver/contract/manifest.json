@@ -80,6 +80,48 @@
             "minLength": 1,
             "type": "string"
           },
+          "last_action": {
+            "additionalProperties": false,
+            "description": "Final normalized adapter receipt, not a record of action arguments.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "read",
+                  "wait",
+                  "click",
+                  "drag",
+                  "scroll",
+                  "move_pointer",
+                  "type",
+                  "key",
+                  "open",
+                  "manage",
+                  "browser",
+                  "clipboard",
+                  "files",
+                  "record",
+                  "other"
+                ],
+                "type": "string"
+              },
+              "receipt": {
+                "enum": [
+                  "delivered",
+                  "refused",
+                  "unknown",
+                  "verified",
+                  "observed",
+                  "listed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "receipt"
+            ],
+            "type": "object"
+          },
           "location": {
             "description": "Desktop, browser, or separate desktop.",
             "enum": [
@@ -103,7 +145,8 @@
               "end",
               "action_start",
               "action_end",
-              "status_update"
+              "status_update",
+              "clear_status"
             ],
             "type": "string"
           },
@@ -164,6 +207,52 @@
               "window_id",
               "pid",
               "identity"
+            ],
+            "type": "object"
+          },
+          "window_caption": {
+            "additionalProperties": false,
+            "description": "Already observed title and app for one exact window. Memory-only.",
+            "properties": {
+              "app": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "target": {
+                "additionalProperties": false,
+                "description": "Exact native target lifetime for a desktop action.",
+                "properties": {
+                  "identity": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "pid": {
+                    "maximum": 4294967295,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "window_id": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "window_id",
+                  "pid",
+                  "identity"
+                ],
+                "type": "object"
+              },
+              "title": {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "target"
             ],
             "type": "object"
           }
@@ -5421,6 +5510,12 @@
             "description": "Name of the operation that ran, in lowercase letters and underscores, such as click or type_text. It selects the card label and whether the pointer, keyboard or scroll_drag setting applies.",
             "maxLength": 64,
             "type": "string"
+          },
+          "desktop_generation": {
+            "description": "Exact persistent desktop generation that owns the transient detail. Never opens a standalone card.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
           },
           "generation": {
             "description": "Monotonically increasing publication number within the session. A generation not newer than the latest accepted one is reported as stale.",

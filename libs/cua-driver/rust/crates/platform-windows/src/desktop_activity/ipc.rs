@@ -25,6 +25,8 @@ const DESKTOP_REFRESH_MS: u64 = 70;
 #[derive(Deserialize, Serialize)]
 struct Snapshot {
     seen: u64,
+    #[serde(default)]
+    hit_protocol: u8,
     rows: Vec<Agent>,
 }
 
@@ -70,6 +72,7 @@ impl Publications {
 }
 struct Publisher {
     id: String,
+    session: u32,
     folder: PathBuf,
     path: PathBuf,
     staging: PathBuf,
@@ -85,7 +88,7 @@ fn now() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn folder() -> Option<PathBuf> {
+pub(super) fn interactive_session() -> Option<u32> {
     let desktop = crate::diagnostics::desktop_state();
     let session = desktop.session_id.filter(|id| *id != 0)?;
     if !desktop
@@ -111,6 +114,10 @@ fn folder() -> Option<PathBuf> {
     if !String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("WinSta0") {
         return None;
     }
+    Some(session)
+}
+
+fn folder(session: u32) -> Option<PathBuf> {
     Some(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("Cua")
@@ -123,7 +130,8 @@ fn init() -> Option<Publisher> {
     if !cua_driver_core::desktop_activity::enabled() {
         return None;
     }
-    let folder = folder()?;
+    let session = interactive_session()?;
+    let folder = folder(session)?;
     fs::create_dir_all(&folder).ok()?;
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).ok()?;
@@ -141,6 +149,7 @@ fn init() -> Option<Publisher> {
         path: folder.join(format!("{id}.json")),
         staging: folder.join(format!("{id}.tmp")),
         id,
+        session,
         folder,
         publications: Mutex::default(),
         visible_here: AtomicBool::new(false),
@@ -183,17 +192,18 @@ impl Publisher {
             let _ = fs::remove_file(&self.path);
             return Ok(());
         }
-        let data = serde_json::to_vec(&Snapshot { seen, rows })?;
+        let data = serde_json::to_vec(&Snapshot { seen, rows, hit_protocol: 1 })?;
         let mut file = File::create(&self.staging)?;
         file.write_all(&data)?;
         drop(file);
         fs::rename(&self.staging, &self.path)
     }
 
-    fn rows(&self, now: u64) -> Vec<Agent> {
+    fn rows(&self, now: u64) -> (Vec<Agent>, bool) {
         let mut rows = Vec::new();
+        let mut coordinated = true;
         let Ok(files) = fs::read_dir(&self.folder) else {
-            return rows;
+            return (rows, false);
         };
         for file in files.flatten() {
             let path = file.path();
@@ -218,6 +228,9 @@ impl Publisher {
                 }
                 continue;
             }
+            if observed.saturating_sub(snapshot.seen) < STALE_MS && snapshot.hit_protocol != 1 {
+                coordinated = false;
+            }
             for mut row in snapshot.rows.into_iter().take(2 * MAX_LOCAL) {
                 expire(&mut row, snapshot.seen, observed);
                 if row.active || !row.recent.is_empty() {
@@ -227,10 +240,20 @@ impl Publisher {
         }
         rows.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
         rows.truncate(MAX_ROWS);
-        rows
+        (rows, coordinated)
     }
 
-    fn run(&self, rx: mpsc::Receiver<()>) {
+    fn lookup(&self, expected: &private_pipe::Reference) -> Option<PrivateDetails> {
+        if cua_driver_core::human_stop::stopped() { return None; }
+        let state = self.publications.lock().ok()?;
+        let now = now();
+        let owner = state.sessions.values().find(|owner| private_pipe::current(&owner.row, now, expected))?;
+        let mut sample = owner.private.clone();
+        if sample.typed.as_ref().is_some_and(|typed| now >= typed.until) { sample.typed = None; }
+        Some(sample)
+    }
+
+    fn run(&'static self, rx: mpsc::Receiver<()>) {
         let mut renderer: Option<super::native::Renderer> = None;
         let mut lease: Option<File> = None;
         let mut last_publish = 0;
@@ -239,6 +262,8 @@ impl Publisher {
         let mut last_scan = 0;
         let mut last_geometry = 0;
         let mut rows = Vec::new();
+        let mut coordinated = false;
+        let mut private = private_pipe::Cache::start(self.session, &self.id, move |expected| self.lookup(expected));
         loop {
             let interval = if renderer
                 .as_ref()
@@ -285,6 +310,7 @@ impl Publisher {
                 renderer = None;
                 lease = None;
                 rows.clear();
+                if let Some(cache) = &mut private { cache.clear(); }
                 last_scan = 0;
                 continue;
             }
@@ -298,7 +324,7 @@ impl Publisher {
                     .open(self.folder.join("renderer.lock"))
                 {
                     if file.try_lock().is_ok() {
-                        renderer = super::native::Renderer::new();
+                        renderer = super::native::Renderer::new(&self.folder, self.session);
                         if renderer.is_some() {
                             lease = Some(file);
                         }
@@ -307,10 +333,11 @@ impl Publisher {
             }
             if let Some(renderer) = &mut renderer {
                 if now.saturating_sub(last_scan) >= DESKTOP_REFRESH_MS {
-                    rows = self.rows(now);
+                    (rows, coordinated) = self.rows(now);
+                    if let Some(cache) = &mut private { cache.refresh(now, &rows); }
                     last_scan = now;
                 }
-                renderer.render(&rows, rows.iter().any(|row| row.panel), now);
+                renderer.render(&rows, coordinated, now, private.as_ref());
             }
         }
         // Drop every native surface before another process can acquire the lease.
@@ -325,7 +352,7 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
         Update::Begin {
             generation: Some(_),
             ..
-        } | Update::StatusUpdate { .. }
+        } | Update::StatusUpdate { .. } | Update::ClearStatus { .. }
     ) && !cua_driver_core::desktop_activity::persistent_cursor_enabled()
     {
         return Err("persistent_cursor_unavailable");
@@ -351,7 +378,7 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
     }
     let synchronous = matches!(
         update,
-        Update::Begin { .. } | Update::End { .. } | Update::Configure { .. }
+        Update::Begin { .. } | Update::End { .. } | Update::Configure { .. } | Update::ClearStatus { .. }
     );
     let changed = state
         .sessions
@@ -366,6 +393,57 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
         let _ = publisher.wake.try_send(());
     }
     Ok(changed)
+}
+
+/// Route action details to the same persistent card. An explicitly scoped
+/// request never falls back to a standalone card when its generation is gone.
+pub(crate) fn present_transient(
+    owner: &str, key: &str, generation: Option<u64>,
+    event: &cursor_overlay::activity::ActivityEvent,
+) -> Option<&'static str> {
+    use cursor_overlay::activity::{ActivityKind, ActivitySource, TTL_MS};
+    let publisher = PUBLISHER.get().and_then(Option::as_ref)?;
+    let mut state = publisher.publications.lock().ok()?;
+    let session = state.sessions.get_mut(owner)?;
+    let cursor = session.row.cursor.as_ref().filter(|_| session.row.active && session.row.point)?;
+    if generation.is_some_and(|generation| generation != cursor.generation) { return Some("stale"); }
+    // Older adapters do not tag the transient request; suppress the extra card
+    // but do not assign an uncorrelated private payload to this generation.
+    if generation.is_none() { return Some("disabled"); }
+    if event.generation <= session.transient_sequence { return Some("stale"); }
+    session.transient_sequence = event.generation;
+    let now = now();
+    session.expire_anchor(now);
+    let status = if event.kind == ActivityKind::Clear {
+        session.clear_typed();
+        "cleared"
+    } else {
+        let typed = event.typed_text.as_deref().filter(|text| {
+            event.kind == ActivityKind::Action && event.outcome.as_deref() == Some("delivered")
+                && cua_driver_contract::activity_label_is_valid(text, 200)
+                && crate::activity::event_allowed(&crate::activity::settings(key), event)
+                && event.source.as_ref().is_some_and(|source| matches!(source, ActivitySource::Window { .. })
+                    && crate::activity::native::source_valid(source))
+        });
+        if let Some(text) = typed {
+            session.private.typed = Some(TypedCue { until: now.saturating_add(TTL_MS.into()), text: text.to_owned() });
+            session.revise_private();
+            "queued"
+        } else {
+            "disabled"
+        }
+    };
+    drop(state);
+    let _ = publisher.wake.try_send(());
+    Some(status)
+}
+
+pub(crate) fn clear_transient(owner: &str) {
+    let Some(publisher) = PUBLISHER.get().and_then(Option::as_ref) else { return; };
+    if let Ok(mut state) = publisher.publications.lock() {
+        if let Some(session) = state.sessions.get_mut(owner) { session.clear_typed(); }
+    }
+    let _ = publisher.wake.try_send(());
 }
 
 pub(crate) fn end(owner: &str) {

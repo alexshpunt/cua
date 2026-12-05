@@ -123,8 +123,9 @@ fn passthrough(window: HWND) -> bool {
     let ex = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
     let click_through = ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TRANSPARENT.0 != 0;
     click_through
-        || crate::win32::window_owner_pid(window.0 as usize as u64)
-            == Some(unsafe { GetCurrentProcessId() })
+        || (!crate::desktop_activity::is_interactive_hud(window)
+            && crate::win32::window_owner_pid(window.0 as usize as u64)
+                == Some(unsafe { GetCurrentProcessId() }))
 }
 
 fn contains(window: HWND, x: i32, y: i32) -> bool {
