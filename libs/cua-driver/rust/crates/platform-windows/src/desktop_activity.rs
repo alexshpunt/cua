@@ -100,9 +100,15 @@ pub(super) struct PersistentCursor {
     pub(super) display: Option<DisplayIdentity>,
     pub(super) pointer: Option<(i32, i32)>,
     pub(super) window: Option<Window>,
+    // Published with the window identity so it survives renderer lease handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_point: Option<(i32, i32)>,
 }
 
 impl PersistentCursor {
+    fn resting_point(&self) -> Option<(i32, i32)> {
+        self.pointer.or(self.window_point)
+    }
     pub(super) fn activity_age(&self, now: u64) -> (u64, bool) {
         let age = now.saturating_sub(self.last_activity_ms);
         (age, age >= INACTIVE_MS)
@@ -200,11 +206,39 @@ impl Session {
             if now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS {
                 cursor.pointer = None;
                 cursor.window = None;
+                cursor.window_point = None;
                 for pending in self.pending.values_mut() {
                     pending.point = None;
                 }
             }
         }
+    }
+
+    fn refresh_window_point(
+        &mut self,
+        now: u64,
+        resolve: impl FnOnce(&Window) -> Option<(i32, i32)>,
+    ) -> bool {
+        let Some(cursor) = &mut self.row.cursor else {
+            return false;
+        };
+        if !self.row.active
+            || !self.row.point
+            || cursor.pointer.is_some()
+            || now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS
+        {
+            return false;
+        }
+        let Some(point) = cursor.window.as_ref().and_then(resolve) else {
+            // The window can be minimized, destroyed or replaced. Keep its last
+            // verified desktop point; no new window inherits the old binding.
+            return false;
+        };
+        if cursor.window_point == Some(point) {
+            return false;
+        }
+        cursor.window_point = Some(point);
+        true
     }
 
     fn touch(&mut self, now: u64) {
@@ -254,6 +288,7 @@ impl Session {
                         display: None,
                         pointer: None,
                         window: None,
+                        window_point: None,
                     });
                 } else if self.latest_generation != 0 {
                     return Ok(false);
@@ -705,6 +740,38 @@ mod tests {
         let cursor = session.project(45).cursor.unwrap();
         assert_eq!(cursor.pointer, Some((-15, 123)));
         assert_eq!(cursor.window.unwrap().window_id, 101);
+    }
+
+    #[test]
+    fn published_anchor_follows_a_valid_window_then_outlives_its_lost_geometry() {
+        let mut session = persistent();
+        assert_eq!(session.apply(status(1, 1, 100), 4), Ok(true));
+        assert!(session.refresh_window_point(4, |window| {
+            assert_eq!(window.window_id, 100);
+            Some((120, 45))
+        }));
+        assert!(session.refresh_window_point(5, |_| Some((170, 45))));
+        assert!(!session.refresh_window_point(6, |_| None));
+        let snapshot = serde_json::to_string(&session.project(6)).unwrap();
+        let other_renderer: Agent = serde_json::from_str(&snapshot).unwrap();
+        let cursor = other_renderer.cursor.unwrap();
+        assert_eq!(cursor.resting_point(), Some((170, 45)));
+        assert_eq!(cursor.last_activity_ms, 3);
+
+        assert!(!session.refresh_window_point(EXPIRE_MS + 3, |_| Some((500, 300))));
+        assert!(session.project(EXPIRE_MS + 3).cursor.is_none());
+        assert_eq!(
+            session.apply(start(10, DesktopActivityLocation::Desktop), EXPIRE_MS + 4),
+            Ok(true)
+        );
+        assert_eq!(
+            session
+                .project(EXPIRE_MS + 4)
+                .cursor
+                .unwrap()
+                .resting_point(),
+            None
+        );
     }
 
     #[test]

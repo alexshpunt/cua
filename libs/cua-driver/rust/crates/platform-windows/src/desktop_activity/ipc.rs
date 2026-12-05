@@ -20,6 +20,7 @@ const MAX_LOCAL: usize = 16;
 const MAX_ROWS: usize = 128;
 const MAX_BYTES: u64 = 128 * 1024;
 const HEARTBEAT_MS: u64 = 500;
+const DESKTOP_REFRESH_MS: u64 = 70;
 
 #[derive(Deserialize, Serialize)]
 struct Snapshot {
@@ -46,6 +47,14 @@ impl Publications {
             .filter(|row| row.active || !row.recent.is_empty())
             .chain(self.retired.iter().cloned())
             .collect()
+    }
+
+    fn refresh_window_points(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for session in self.sessions.values_mut() {
+            changed |= session.refresh_window_point(now, super::native::window_center);
+        }
+        changed
     }
 
     fn retire(&mut self, owner: &str, now: u64) {
@@ -228,6 +237,7 @@ impl Publisher {
         let mut dirty = false;
         let mut last_lease_attempt = 0;
         let mut last_scan = 0;
+        let mut last_geometry = 0;
         let mut rows = Vec::new();
         loop {
             let interval = if renderer
@@ -236,7 +246,7 @@ impl Publisher {
             {
                 16
             } else if self.visible_here.load(Ordering::Relaxed) {
-                70
+                DESKTOP_REFRESH_MS
             } else {
                 HEARTBEAT_MS
             };
@@ -247,6 +257,14 @@ impl Publisher {
             };
             let now = now();
             dirty |= wake;
+            if self.visible_here.load(Ordering::Relaxed)
+                && now.saturating_sub(last_geometry) >= DESKTOP_REFRESH_MS
+            {
+                if let Ok(mut state) = self.publications.lock() {
+                    dirty |= state.refresh_window_points(now);
+                }
+                last_geometry = now;
+            }
             if (dirty && now.saturating_sub(last_publish) >= 50)
                 || now.saturating_sub(last_publish) >= HEARTBEAT_MS
             {
@@ -288,7 +306,7 @@ impl Publisher {
                 }
             }
             if let Some(renderer) = &mut renderer {
-                if now.saturating_sub(last_scan) >= 70 {
+                if now.saturating_sub(last_scan) >= DESKTOP_REFRESH_MS {
                     rows = self.rows(now);
                     last_scan = now;
                 }

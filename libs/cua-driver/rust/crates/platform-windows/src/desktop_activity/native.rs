@@ -3,7 +3,7 @@
 
 //! Owner-thread presentation for the elected desktop worker.
 
-use super::{Action, Agent, Delivery, Location, PersistentCursor, INACTIVE_MS};
+use super::{Action, Agent, Delivery, Location, PersistentCursor, Window, INACTIVE_MS};
 use crate::activity::native::{
     create_protected_hud, exact_window_frame, flush_capture_exclusion, register_protected_hud_class,
 };
@@ -20,7 +20,8 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITOR_FROM_FLAGS,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -251,21 +252,20 @@ impl Renderer {
             self.motion_checked_at = now;
             self.reduce_motion = reduce_motion_requested();
         }
-        let mut resting = Vec::new();
+        let mut resting = HashSet::new();
         self.animating = false;
         for row in rows.iter().filter(|row| row.active && row.point) {
             let Some(cursor) = &row.cursor else { continue };
-            let Some(anchor) = anchor(cursor) else {
+            let Some(point) = cursor.resting_point() else {
                 continue;
             };
             let mark = self.cursors.entry(row.id.clone()).or_default();
-            if mark.update(row, cursor, anchor, now, self.reduce_motion) {
+            if mark.update(row, cursor, point, now, self.reduce_motion) {
                 self.animating |= mark.animating;
-                resting.push((row.id.as_str(), cursor, anchor));
+                resting.insert(row.id.as_str());
             }
         }
-        self.cursors
-            .retain(|id, _| resting.iter().any(|(key, _, _)| id == key));
+        self.cursors.retain(|id, _| resting.contains(id.as_str()));
 
         // New protected HWNDs stay hidden until the compositor commits exclusion.
         let pending = self.panel.as_ref().is_some_and(Hud::pending)
@@ -295,15 +295,15 @@ impl Renderer {
                 point.show(target);
             }
         }
-        for (id, cursor, expected) in resting {
-            if expected.window_frame.is_some() && anchor(cursor) != Some(expected) {
-                self.cursors.remove(id);
-            } else if let Some(hud) = &self.cursors[id].hud {
-                hud.show(None);
-            }
-        }
         if let Some(panel) = &self.panel {
             panel.show(None);
+        }
+        // Reassert above normal and competing topmost windows even when the point
+        // is unchanged. The cursor never becomes the foreground window.
+        for mark in self.cursors.values() {
+            if let Some(hud) = &mark.hud {
+                hud.show(None);
+            }
         }
     }
 }
@@ -374,17 +374,8 @@ struct Monitor {
     scale: u32,
 }
 
-fn monitor(point: POINT, primary_fallback: bool) -> Option<Monitor> {
-    let handle = unsafe {
-        MonitorFromPoint(
-            point,
-            if primary_fallback {
-                MONITOR_DEFAULTTOPRIMARY
-            } else {
-                MONITOR_DEFAULTTONULL
-            },
-        )
-    };
+fn monitor((x, y): (i32, i32), fallback: MONITOR_FROM_FLAGS) -> Option<Monitor> {
+    let handle = unsafe { MonitorFromPoint(POINT { x, y }, fallback) };
     if handle.0.is_null() {
         return None;
     }
@@ -426,7 +417,7 @@ impl PointMark {
         action: &'static str,
         color: [u8; 4],
     ) -> Option<(ActivityRect, Self)> {
-        let Monitor { screen, scale, .. } = monitor(POINT { x, y }, false)?;
+        let Monitor { screen, scale, .. } = monitor((x, y), MONITOR_DEFAULTTONULL)?;
         let s = |n| scaled(n, scale);
         let right = screen.x + screen.width as i32;
         let bottom = screen.y + screen.height as i32;
@@ -505,41 +496,23 @@ fn reduce_motion_requested() -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Anchor {
-    point: (i32, i32),
-    window_frame: Option<ActivityRect>,
+pub(super) fn window_center(window: &Window) -> Option<(i32, i32)> {
+    let hwnd = HWND(window.window_id as *mut _);
+    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        return None;
+    }
+    let frame = exact_window_frame(window.window_id, window.pid, &window.identity)?;
+    Some((
+        frame.x + frame.width as i32 / 2,
+        frame.y + frame.height as i32 / 2,
+    ))
 }
 
-fn anchor(cursor: &PersistentCursor) -> Option<Anchor> {
-    let anchor = if let Some(point) = cursor.pointer {
-        Anchor {
-            point,
-            window_frame: None,
-        }
-    } else {
-        let w = cursor.window.as_ref()?;
-        let hwnd = HWND(w.window_id as *mut _);
-        if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
-            return None;
-        }
-        let frame = exact_window_frame(w.window_id, w.pid, &w.identity)?;
-        Anchor {
-            point: (
-                frame.x + frame.width as i32 / 2,
-                frame.y + frame.height as i32 / 2,
-            ),
-            window_frame: Some(frame),
-        }
-    };
-    monitor(
-        POINT {
-            x: anchor.point.0,
-            y: anchor.point.1,
-        },
-        false,
-    )?;
-    Some(anchor)
+fn clamp_to_work_area((x, y): (i32, i32), work: ActivityRect) -> (i32, i32) {
+    (
+        x.clamp(work.x, work.x + work.width as i32 - 1),
+        y.clamp(work.y, work.y + work.height as i32 - 1),
+    )
 }
 
 const GLIDE_MS: u64 = 160;
@@ -569,33 +542,35 @@ impl PersistentMark {
         &mut self,
         row: &Agent,
         cursor: &PersistentCursor,
-        anchor: Anchor,
+        point: (i32, i32),
         now: u64,
         reduced: bool,
     ) -> bool {
+        let Some(destination_monitor) = monitor(point, MONITOR_DEFAULTTONEAREST) else {
+            return false;
+        };
+        let destination = clamp_to_work_area(point, destination_monitor.work);
         if self.generation != cursor.generation || reduced {
             self.generation = cursor.generation;
-            self.from = anchor.point;
-            self.to = anchor.point;
-        } else if self.to != anchor.point {
+            self.from = destination;
+            self.to = destination;
+        } else if self.to != destination {
             self.from = self.position(now);
-            self.to = anchor.point;
+            self.to = destination;
             self.since = now;
         }
         let mut position = self.position(now);
-        // Missing monitor space is not a new destination. Do not glide through it.
-        if monitor(
-            POINT {
-                x: position.0,
-                y: position.1,
-            },
-            false,
-        )
-        .is_none()
-        {
+        let display = if position == destination {
+            destination_monitor
+        } else if let Some(display) = monitor(position, MONITOR_DEFAULTTONULL) {
+            display
+        } else {
+            // Missing monitor space is not a new destination. Do not glide through it.
             self.from = self.to;
             position = self.to;
-        }
+            destination_monitor
+        };
+        position = clamp_to_work_area(position, display.work);
         let (age, inactive) = cursor.activity_age(now);
         let fade = if reduced {
             FADE_MS
@@ -623,9 +598,14 @@ impl PersistentMark {
         } else {
             format!("{elapsed} ago")
         };
-        let Some((bounds, glyph)) =
-            CursorGlyph::layout(position, name, state, session_fill_rgba(&row.id), opacity)
-        else {
+        let Some((bounds, glyph)) = CursorGlyph::layout_on(
+            position,
+            name,
+            state,
+            session_fill_rgba(&row.id),
+            opacity,
+            display,
+        ) else {
             return false;
         };
         Hud::update(&mut self.hud, bounds, glyph, CursorGlyph::paint);
@@ -648,24 +628,17 @@ struct CursorGlyph {
 }
 
 impl CursorGlyph {
-    fn layout(
-        (x, y): (i32, i32),
-        name: &str,
-        detail: String,
-        color: [u8; 4],
-        opacity: u8,
-    ) -> Option<(ActivityRect, Self)> {
-        let monitor = monitor(POINT { x, y }, false)?;
-        Self::layout_on((x, y), name, detail, color, opacity, monitor)
-    }
-
     fn layout_on(
         (x, y): (i32, i32),
         name: &str,
         detail: String,
         color: [u8; 4],
         opacity: u8,
-        Monitor { screen, scale, .. }: Monitor,
+        Monitor {
+            work: screen,
+            scale,
+            ..
+        }: Monitor,
     ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
         let right = screen.x + screen.width as i32;
@@ -821,7 +794,7 @@ impl Panel {
         now: u64,
         mut target_name: impl FnMut(&'a Action) -> Option<String>,
     ) -> Option<(ActivityRect, Self)> {
-        let Monitor { work, scale, .. } = monitor(POINT { x: 0, y: 0 }, true)?;
+        let Monitor { work, scale, .. } = monitor((0, 0), MONITOR_DEFAULTTOPRIMARY)?;
         let s = |n| scaled(n, scale);
         let width = s(456).min(work.width as i32 - s(24));
         let height_limit = work.height as i32 - s(24);
@@ -1123,6 +1096,32 @@ mod visual_proof {
                 assert!(tag_y >= 0 && tag_y + scaled(24, scale) <= bounds.height as i32);
                 assert_eq!(tag_y < glyph.tip.1, above);
             }
+        }
+    }
+
+    #[test]
+    fn points_from_removed_displays_or_reserved_space_fit_the_work_area() {
+        let screen = rect(-840, -320, 840, 620).unwrap();
+        let work = rect(-816, -305, 800, 570).unwrap();
+        assert_eq!(clamp_to_work_area((-300, 289), work), (-300, 264));
+        assert_eq!(clamp_to_work_area((2560, -670), work), (-17, -305));
+        for (x, y) in [(-300, 289), (2560, -670), (-1000, 440)] {
+            let position = clamp_to_work_area((x, y), work);
+            let (bounds, glyph) = CursorGlyph::layout_on(
+                position,
+                "Agent",
+                "4s ago".into(),
+                [90, 160, 223, 255],
+                255,
+                Monitor {
+                    work,
+                    screen,
+                    scale: 150,
+                },
+            )
+            .unwrap();
+            assert!(work.contains(bounds));
+            assert_eq!((bounds.x + glyph.tip.0, bounds.y + glyph.tip.1), position);
         }
     }
 
