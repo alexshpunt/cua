@@ -2744,23 +2744,24 @@ impl ToolRegistry {
             None
         };
         // Other agents' driver processes on this desktop wait for the same action to finish.
-        let shared_input =
-            if requires_shared_input_lock(tool.def().read_only) && lane_refusal.is_none() {
-                match crate::input_lock::acquire().await {
-                    Ok(turn) => turn,
-                    Err(_) if crate::human_stop::stopped() => return crate::human_stop::refusal(),
-                    Err(message) => return ToolResult::error(message.clone()).with_structured(
-                        serde_json::json!({
-                            "status": "refused",
-                            "effect": "refused",
-                            "code": crate::input_lock::BUSY_CODE,
-                            "refusal": { "code": crate::input_lock::BUSY_CODE, "message": message },
-                        }),
-                    ),
+        let shared_input = if requires_shared_input_lock(resolved_name, tool.def().read_only)
+            && lane_refusal.is_none()
+        {
+            match crate::input_lock::acquire().await {
+                Ok(turn) => turn,
+                Err(_) if crate::human_stop::stopped() => return crate::human_stop::refusal(),
+                Err(message) => {
+                    return ToolResult::error(message.clone()).with_structured(serde_json::json!({
+                        "status": "refused",
+                        "effect": "refused",
+                        "code": crate::input_lock::BUSY_CODE,
+                        "refusal": { "code": crate::input_lock::BUSY_CODE, "message": message },
+                    }))
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let shared_input = shared_input.map(Arc::new);
         // Checked once the action holds its input lanes, so a read that
         // finished while it waited for them is seen.
@@ -3897,9 +3898,14 @@ fn is_physical_desktop_action(tool: &str) -> bool {
         )
 }
 
-// Shared desktop users serialize every mutating tool across processes.
-fn requires_shared_input_lock(read_only: bool) -> bool {
+fn requires_shared_input_lock(tool: &str, read_only: bool) -> bool {
+    // These tools only change presentation. Clearing a card or disabling a
+    // visual must not wait behind another process's native input turn.
     !read_only
+        && !matches!(
+            tool,
+            crate::desktop_activity::TOOL | "set_agent_visuals" | "present_agent_activity"
+        )
 }
 
 fn requires_desktop_coordination(tool: &str, args: &Value, independent_lane: bool) -> bool {
@@ -7726,8 +7732,8 @@ resources:
             &foreground,
             true
         ));
-        assert!(super::requires_shared_input_lock(false));
-        assert!(!super::requires_shared_input_lock(true));
+        assert!(super::requires_shared_input_lock("click", false));
+        assert!(!super::requires_shared_input_lock("get_window_state", true));
     }
 
     #[test]
@@ -8206,6 +8212,25 @@ fn recording_args_for(tool_name: &str, args: &Value) -> Value {
 
 #[cfg(test)]
 mod native_presentation_privacy_tests {
+    #[test]
+    fn presentation_updates_do_not_wait_for_another_process_to_finish_input() {
+        for name in [
+            crate::desktop_activity::TOOL,
+            "set_agent_visuals",
+            "present_agent_activity",
+        ] {
+            let contract = cua_driver_contract::tool_contract(name).unwrap();
+            assert!(
+                !contract.annotations.read_only,
+                "{name} changes presentation"
+            );
+            assert!(
+                !super::requires_shared_input_lock(name, contract.annotations.read_only),
+                "{name} must not wait on shared input"
+            );
+        }
+    }
+
     #[test]
     fn recording_has_no_presentation_payload_even_if_the_caller_supplies_image_bytes() {
         let args = serde_json::json!({"generation":1,"kind":"overview","image":{"data":"private-preview-bytes","mime_type":"image/png"}});

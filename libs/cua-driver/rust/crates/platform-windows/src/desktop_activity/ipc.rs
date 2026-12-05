@@ -185,7 +185,8 @@ fn read_snapshot<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
             "oversize snapshot",
         ));
     }
-    serde_json::from_slice(&buffer).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    serde_json::from_slice(&buffer)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn is_snapshot(path: &Path) -> bool {
@@ -254,7 +255,11 @@ impl Publisher {
             let _ = fs::remove_file(&self.path);
             return Ok(());
         }
-        let data = serde_json::to_vec(&Snapshot { seen, rows, hit_protocol: 1 })?;
+        let data = serde_json::to_vec(&Snapshot {
+            seen,
+            rows,
+            hit_protocol: 1,
+        })?;
         let mut file = File::create(&self.staging)?;
         file.write_all(&data)?;
         drop(file);
@@ -305,12 +310,23 @@ impl Publisher {
     }
 
     fn lookup(&self, expected: &private_pipe::Reference) -> Option<PrivateDetails> {
-        if cua_driver_core::human_stop::stopped() { return None; }
+        if cua_driver_core::human_stop::stopped() {
+            return None;
+        }
         let state = self.publications.lock().ok()?;
         let now = now();
-        let owner = state.sessions.values().find(|owner| private_pipe::current(&owner.row, now, expected))?;
+        let owner = state
+            .sessions
+            .values()
+            .find(|owner| private_pipe::current(&owner.row, now, expected))?;
         let mut sample = owner.private.clone();
-        if sample.typed.as_ref().is_some_and(|typed| now >= typed.until) { sample.typed = None; }
+        if sample
+            .typed
+            .as_ref()
+            .is_some_and(|typed| now >= typed.until)
+        {
+            sample.typed = None;
+        }
         Some(sample)
     }
 
@@ -324,7 +340,9 @@ impl Publisher {
         let mut last_geometry = 0;
         let mut rows = Vec::new();
         let mut coordinated = false;
-        let mut private = private_pipe::Cache::start(self.session, &self.id, move |expected| self.lookup(expected));
+        let mut private = private_pipe::Cache::start(self.session, &self.id, move |expected| {
+            self.lookup(expected)
+        });
         loop {
             let interval = if renderer
                 .as_ref()
@@ -371,7 +389,9 @@ impl Publisher {
                 renderer = None;
                 lease = None;
                 rows.clear();
-                if let Some(cache) = &mut private { cache.clear(); }
+                if let Some(cache) = &mut private {
+                    cache.clear();
+                }
                 last_scan = 0;
                 continue;
             }
@@ -387,7 +407,9 @@ impl Publisher {
             if let Some(renderer) = &mut renderer {
                 if now.saturating_sub(last_scan) >= DESKTOP_REFRESH_MS {
                     (rows, coordinated) = self.rows(now);
-                    if let Some(cache) = &mut private { cache.refresh(now, &rows); }
+                    if let Some(cache) = &mut private {
+                        cache.refresh(now, &rows);
+                    }
                     last_scan = now;
                 }
                 renderer.render(&rows, coordinated, now, private.as_ref());
@@ -405,7 +427,8 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
         Update::Begin {
             generation: Some(_),
             ..
-        } | Update::StatusUpdate { .. } | Update::ClearStatus { .. }
+        } | Update::StatusUpdate { .. }
+            | Update::ClearStatus { .. }
     ) && !cua_driver_core::desktop_activity::persistent_cursor_enabled()
     {
         return Err("persistent_cursor_unavailable");
@@ -431,7 +454,10 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
     }
     let synchronous = matches!(
         update,
-        Update::Begin { .. } | Update::End { .. } | Update::Configure { .. } | Update::ClearStatus { .. }
+        Update::Begin { .. }
+            | Update::End { .. }
+            | Update::Configure { .. }
+            | Update::ClearStatus { .. }
     );
     let changed = state
         .sessions
@@ -451,21 +477,31 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
 /// Route action details to the same persistent card. An explicitly scoped
 /// request never falls back to a standalone card when its generation is gone.
 pub(crate) fn present_transient(
-    owner: &str, key: &str, scope: Option<(u64, u64)>,
+    owner: &str,
+    key: &str,
+    scope: Option<(u64, u64)>,
     event: &cursor_overlay::activity::ActivityEvent,
 ) -> Option<&'static str> {
     use cursor_overlay::activity::{ActivityKind, ActivitySource, TTL_MS};
     let publisher = PUBLISHER.get().and_then(Option::as_ref)?;
     let mut state = publisher.publications.lock().ok()?;
     let session = state.sessions.get_mut(owner)?;
-    let cursor = session.row.cursor.as_ref().filter(|_| session.row.active && session.row.point)?;
+    let cursor = session
+        .row
+        .cursor
+        .as_ref()
+        .filter(|_| session.row.active && session.row.point)?;
     // Older adapters do not tag the transient request; suppress the extra card
     // but do not assign an uncorrelated private payload to this generation.
-    let Some((generation, sequence)) = scope else { return Some("disabled"); };
+    let Some((generation, sequence)) = scope else {
+        return Some("disabled");
+    };
     if generation != cursor.generation || sequence < session.last_clear_sequence {
         return Some("stale");
     }
-    if event.generation <= session.transient_sequence { return Some("stale"); }
+    if event.generation <= session.transient_sequence {
+        return Some("stale");
+    }
     session.transient_sequence = event.generation;
     let now = now();
     session.expire_anchor(now);
@@ -474,14 +510,20 @@ pub(crate) fn present_transient(
         "cleared"
     } else {
         let typed = event.typed_text.as_deref().filter(|text| {
-            event.kind == ActivityKind::Action && event.outcome.as_deref() == Some("delivered")
+            event.kind == ActivityKind::Action
+                && event.outcome.as_deref() == Some("delivered")
                 && cua_driver_contract::activity_label_is_valid(text, 200)
                 && crate::activity::event_allowed(&crate::activity::settings(key), event)
-                && event.source.as_ref().is_some_and(|source| matches!(source, ActivitySource::Window { .. })
-                    && crate::activity::native::source_valid(source))
+                && event.source.as_ref().is_some_and(|source| {
+                    matches!(source, ActivitySource::Window { .. })
+                        && crate::activity::native::source_valid(source)
+                })
         });
         if let Some(text) = typed {
-            session.private.typed = Some(TypedCue { until: now.saturating_add(TTL_MS.into()), text: text.to_owned() });
+            session.private.typed = Some(TypedCue {
+                until: now.saturating_add(TTL_MS.into()),
+                text: text.to_owned(),
+            });
             session.revise_private();
             "queued"
         } else {
@@ -494,9 +536,13 @@ pub(crate) fn present_transient(
 }
 
 pub(crate) fn clear_transient(owner: &str) {
-    let Some(publisher) = PUBLISHER.get().and_then(Option::as_ref) else { return; };
+    let Some(publisher) = PUBLISHER.get().and_then(Option::as_ref) else {
+        return;
+    };
     if let Ok(mut state) = publisher.publications.lock() {
-        if let Some(session) = state.sessions.get_mut(owner) { session.clear_typed(); }
+        if let Some(session) = state.sessions.get_mut(owner) {
+            session.clear_typed();
+        }
     }
     let _ = publisher.wake.try_send(());
 }

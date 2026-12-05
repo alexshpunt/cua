@@ -4,11 +4,10 @@
 //! One action at a time on a shared desktop.
 //!
 //! Several agents can drive the same desktop, each through its own driver process. When
-//! `CUA_SHARED_INPUT_LOCK=1` is set, every tool that is not read-only takes an exclusive lock on a file in
-//! the user's temporary directory before it runs and releases it when it returns, so a typed string, a drag
-//! or a timeline of one agent is never interleaved with another agent's input. Nothing waits for the human:
-//! the lock only orders agents. The operating system releases the lock when a process exits, so a crashed
-//! driver cannot block the others.
+//! `CUA_SHARED_INPUT_LOCK=1` is set, a mutating tool other than a presentation update holds an exclusive
+//! lock in the user's temporary directory until the action finishes. A typed string, drag or timeline of
+//! one agent cannot interleave with another agent's input. The lock only orders agents, not the human.
+//! Windows releases it when the holding process exits.
 //!
 //! Calls within one process share the lock: they are already ordered by the transport, and a batch that
 //! dispatches its steps through the registry must not wait for itself.
