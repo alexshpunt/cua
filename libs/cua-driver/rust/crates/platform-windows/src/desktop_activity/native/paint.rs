@@ -377,7 +377,6 @@ pub(super) fn chevron_turn(
     turn: f64,
     rgba: [u8; 4],
 ) {
-    let mut builder = PathBuilder::new();
     let (x, y, r) = (x as f32 + 0.5, y as f32 + 0.5, radius as f32);
     let (sin, cos) = if turn <= 0.0 {
         (0.0, 1.0)
@@ -387,7 +386,40 @@ pub(super) fn chevron_turn(
         (std::f32::consts::PI * turn as f32).sin_cos()
     };
     let point = |dx, dy| (x + dx * cos - dy * sin, y + dx * sin + dy * cos);
-    let (left, middle, right) = (point(-r, -r / 2.0), point(0.0, r / 2.0), point(r, -r / 2.0));
+    stroke_chevron(
+        pixmap,
+        [point(-r, -r / 2.0), point(0.0, r / 2.0), point(r, -r / 2.0)],
+        r,
+        rgba,
+    );
+}
+
+pub(super) fn tag_chevron(
+    pixmap: &mut Pixmap,
+    (x, y): (i32, i32),
+    radius: i32,
+    amount: f64,
+    rgba: [u8; 4],
+) {
+    let (x, y, r) = (x as f32 + 0.5, y as f32 + 0.5, radius as f32);
+    // Flip the centerline rather than the stroke. At half progress the mark
+    // becomes a horizontal line without losing its weight.
+    let rise = (1.0 - 2.0 * amount as f32) * r / 2.0;
+    stroke_chevron(
+        pixmap,
+        [(x - r, y - rise), (x, y + rise), (x + r, y - rise)],
+        r,
+        rgba,
+    );
+}
+
+fn stroke_chevron(
+    pixmap: &mut Pixmap,
+    [left, middle, right]: [(f32, f32); 3],
+    r: f32,
+    rgba: [u8; 4],
+) {
+    let mut builder = PathBuilder::new();
     builder.move_to(left.0, left.1);
     builder.line_to(middle.0, middle.1);
     builder.line_to(right.0, right.1);

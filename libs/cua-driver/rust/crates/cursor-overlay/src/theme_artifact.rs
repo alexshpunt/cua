@@ -703,6 +703,14 @@ fn vector_paint(color: [u8; 4], opacity: f32, tint: Option<[u8; 4]>) -> Paint<'s
     }
 }
 
+fn command_path(command: &CompiledDrawCommand) -> Option<tiny_skia::Path> {
+    let mut builder = PathBuilder::new();
+    for geometry in &command.geometries {
+        append_geometry(&mut builder, geometry);
+    }
+    builder.finish()
+}
+
 fn draw_frame(
     target: &mut tiny_skia::Pixmap,
     frame: &CompiledFrame,
@@ -712,34 +720,11 @@ fn draw_frame(
     default_glow: f32,
 ) {
     for command in &frame.commands {
-        let mut builder = PathBuilder::new();
-        for geometry in &command.geometries {
-            append_geometry(&mut builder, geometry);
-        }
-        let Some(path) = builder.finish() else {
+        let Some(path) = command_path(command) else {
             continue;
         };
         let transform = compiled_transform(command.transform).post_concat(outer_transform);
         let opacity = command.opacity * alpha;
-        if default_glow < 1.0 && command.fill == Some(crate::theme::DEFAULT_CURSOR_FILL) {
-            if let Some(stroke) = command.stroke {
-                // Add a one-DIP dark hairline below the authored white stroke.
-                // Keep it independent from the tinted body and crossfade with the halo.
-                let extra_width = 2.0 * crate::theme::CANVAS_SIZE / crate::theme::DISPLAY_SIZE;
-                target.stroke_path(
-                    &path,
-                    &vector_paint([48, 53, 62, 204], opacity * (1.0 - default_glow), None),
-                    &Stroke {
-                        width: stroke.width + extra_width,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
-                    },
-                    transform,
-                    None,
-                );
-            }
-        }
         if let Some(fill) = command.fill {
             target.fill_path(
                 &path,
@@ -900,6 +885,37 @@ pub fn paint_compiled_theme_with_float(
     }
 }
 
+fn draw_default_idle_rim(
+    target: &mut tiny_skia::Pixmap,
+    frame: &CompiledFrame,
+    outer_transform: Transform,
+    amount: f32,
+) {
+    // The embedded idle artwork authors the tinted fill and white rim as
+    // separate commands. Follow the white path but paint under both layers.
+    let rim = frame.commands.iter().find_map(|command| {
+        let stroke = command.stroke?;
+        (command.fill.is_none() && stroke.color == [255; 4]).then_some((command, stroke))
+    });
+    let Some((command, stroke)) = rim else { return };
+    let Some(path) = command_path(command) else {
+        return;
+    };
+    let extra_width = 2.0 * crate::theme::CANVAS_SIZE / crate::theme::DISPLAY_SIZE;
+    target.stroke_path(
+        &path,
+        &vector_paint([48, 53, 62, 204], command.opacity * amount, None),
+        &Stroke {
+            width: stroke.width + extra_width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        },
+        compiled_transform(command.transform).post_concat(outer_transform),
+        None,
+    );
+}
+
 /// Paint the upright default idle pointer at its exact hotspot. Idle HUDs can
 /// quiet the glow independently without making the body or outline transparent.
 pub fn paint_default_resting_pointer(
@@ -921,6 +937,9 @@ pub fn paint_default_resting_pointer(
         Transform::from_translate(-f32::from(theme.hotspot[0]), -f32::from(theme.hotspot[1]))
             .post_scale(scale, scale)
             .post_translate(x, y);
+    if glow < 1.0 {
+        draw_default_idle_rim(target, frame, transform, 1.0 - glow);
+    }
     draw_frame(target, frame, transform, 1.0, Some(tint), glow);
 }
 

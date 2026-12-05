@@ -181,6 +181,72 @@ impl<'a> Sheet<'a> {
     }
 }
 
+#[test]
+fn tag_chevron_keeps_painted_tips_symmetric_through_the_flip() {
+    const CENTER: u32 = 16;
+    for scale in [100, 150] {
+        let radius = scaled(4, scale);
+        let terminal = |pixmap: &Pixmap, left: bool| {
+            let (mut coverage, mut moment) = (0.0, 0.0);
+            let edge = (radius - 1) as u32;
+            for y in 0..pixmap.height() {
+                for x in 0..pixmap.width() {
+                    if (left && x <= CENTER - edge) || (!left && x >= CENTER + edge) {
+                        let alpha = f64::from(pixmap.pixel(x, y).unwrap().alpha());
+                        coverage += alpha;
+                        moment += alpha * f64::from(y);
+                    }
+                }
+            }
+            assert!(coverage >= 128.0, "Both tips stay visible at {scale}%");
+            moment / coverage
+        };
+        let render = |amount| {
+            let mut glyph = Pixmap::new(2 * CENTER + 1, 2 * CENTER + 1).unwrap();
+            paint::tag_chevron(
+                &mut glyph,
+                (CENTER as i32, CENTER as i32),
+                radius,
+                TagControl::new(amount, false).amount(),
+                [255; 4],
+            );
+            glyph
+        };
+        let mut reveal = Reveal::default();
+        reveal.sample(true, 0, false);
+        for now in [24, 56] {
+            let glyph = render(reveal.sample(true, now, false).amount);
+            let left = terminal(&glyph, true);
+            let right = terminal(&glyph, false);
+            assert!(
+                (left - right).abs() < 0.5,
+                "Uneven tips at {now} ms / {scale}%"
+            );
+        }
+        let flat = render(0.5);
+        assert!((terminal(&flat, true) - f64::from(CENTER)).abs() < 0.5);
+        assert!((terminal(&flat, false) - f64::from(CENTER)).abs() < 0.5);
+        assert!(flat.pixel(CENTER, CENTER).unwrap().alpha() >= 128);
+
+        for amount in [0.0, 1.0] {
+            let mut original = Pixmap::new(2 * CENTER + 1, 2 * CENTER + 1).unwrap();
+            paint::chevron_turn(
+                &mut original,
+                CENTER as i32,
+                CENTER as i32,
+                radius,
+                amount,
+                [255; 4],
+            );
+            assert_eq!(
+                render(amount).data(),
+                original.data(),
+                "Static angle changed"
+            );
+        }
+    }
+}
+
 fn paint_card_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
     let mut sheet = Sheet::new(scheme, scale, "Protected cursor and card motion", 5, 384);
     let preview = thumbnail();

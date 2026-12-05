@@ -1157,16 +1157,20 @@ impl CursorGlyph {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TagControl {
-    turn: u8,
+    reveal: u8,
     hovered: bool,
 }
 
 impl TagControl {
     fn new(amount: f64, hovered: bool) -> Self {
         Self {
-            turn: (255.0 * amount).round() as u8,
+            reveal: (255.0 * amount).round() as u8,
             hovered,
         }
+    }
+
+    fn amount(self) -> f64 {
+        f64::from(self.reveal) / 255.0
     }
 }
 
@@ -1349,14 +1353,7 @@ impl CursorTag {
             ink,
         );
         if let Some(control) = tag.control {
-            paint::chevron_turn(
-                pixmap,
-                w - s(11),
-                h / 2,
-                s(4),
-                f64::from(control.turn) / 255.0,
-                ink,
-            );
+            paint::tag_chevron(pixmap, (w - s(11), h / 2), s(4), control.amount(), ink);
         }
     }
 }
