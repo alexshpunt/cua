@@ -5,8 +5,8 @@
 
 use cua_driver_contract::{
     DesktopActivityDelivery, DesktopActivityInput as Update, DesktopActivityKind,
-    DesktopActivityLastAction, DesktopActivityLocation, DesktopActivityOutcome, DesktopActivityPreview,
-    DesktopActivityWindow as Window, DesktopActivityWindowCaption,
+    DesktopActivityLastAction, DesktopActivityLocation, DesktopActivityOutcome,
+    DesktopActivityPreview, DesktopActivityWindow as Window, DesktopActivityWindowCaption,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -487,7 +487,11 @@ impl Session {
                 self.last_clear_sequence = sequence;
                 self.clear_private();
             }
-            Update::PreviewUpdate { generation, sequence, preview } => {
+            Update::PreviewUpdate {
+                generation,
+                sequence,
+                preview,
+            } => {
                 let Some(cursor) = &mut self.row.cursor else {
                     return Ok(false);
                 };
@@ -771,8 +775,20 @@ mod tests {
     fn preview_survives_metadata_and_expires_without_persisting_its_bytes() {
         let mut session = persistent();
         assert_eq!(session.apply(preview(2), 3), Ok(true));
-        assert_eq!(session.apply(start(4, DesktopActivityLocation::Desktop), 4), Ok(true));
-        assert_eq!(session.apply(Update::ActionEnd { id: 4, outcome: DesktopActivityOutcome::Completed }, 5), Ok(true));
+        assert_eq!(
+            session.apply(start(4, DesktopActivityLocation::Desktop), 4),
+            Ok(true)
+        );
+        assert_eq!(
+            session.apply(
+                Update::ActionEnd {
+                    id: 4,
+                    outcome: DesktopActivityOutcome::Completed
+                },
+                5
+            ),
+            Ok(true)
+        );
         assert_eq!(session.apply(status(1, 5, 100), 5), Ok(true));
         let snapshot = serde_json::to_value(session.project(5)).unwrap();
         assert_eq!(snapshot["cursor"]["preview_revision"], 2);
@@ -787,7 +803,16 @@ mod tests {
     fn preview_cannot_cross_clear_settings_or_generation_boundaries() {
         let mut session = persistent();
         assert_eq!(session.apply(preview(2), 3), Ok(true));
-        assert_eq!(session.apply(Update::ClearStatus { generation: 1, sequence: 4 }, 5), Ok(true));
+        assert_eq!(
+            session.apply(
+                Update::ClearStatus {
+                    generation: 1,
+                    sequence: 4
+                },
+                5
+            ),
+            Ok(true)
+        );
         assert_eq!(session.apply(preview(3), 6), Ok(false));
         assert!(session.preview.is_none());
         assert_eq!(session.apply(preview(5), 7), Ok(true));
@@ -796,8 +821,25 @@ mod tests {
         session.clear_preview();
         assert_eq!(session.apply(preview(6), 8), Ok(true));
         assert!(session.preview.is_none());
-        assert_eq!(session.apply(Update::End { outcome: DesktopActivityOutcome::Completed }, 9), Ok(true));
-        assert_eq!(session.apply(Update::Begin { intent: "New work".into(), generation: Some(2) }, 10), Ok(true));
+        assert_eq!(
+            session.apply(
+                Update::End {
+                    outcome: DesktopActivityOutcome::Completed
+                },
+                9
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            session.apply(
+                Update::Begin {
+                    intent: "New work".into(),
+                    generation: Some(2)
+                },
+                10
+            ),
+            Ok(true)
+        );
         session.previews_allowed = true;
         assert_eq!(session.apply(preview(7), 11), Ok(false));
         assert!(session.preview.is_none());

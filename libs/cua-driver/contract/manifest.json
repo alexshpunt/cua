@@ -146,7 +146,8 @@
               "action_start",
               "action_end",
               "status_update",
-              "clear_status"
+              "clear_status",
+              "preview_update"
             ],
             "type": "string"
           },
@@ -177,6 +178,47 @@
           "point": {
             "description": "Mark the last native-confirmed physical pointer position.",
             "type": "boolean"
+          },
+          "preview": {
+            "additionalProperties": false,
+            "description": "Memory-only JPEG thumbnail of an already returned window image. Omit to clear.",
+            "properties": {
+              "data": {
+                "maxLength": 49152,
+                "type": "string"
+              },
+              "target": {
+                "additionalProperties": false,
+                "description": "Exact native target lifetime for a desktop action.",
+                "properties": {
+                  "identity": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "pid": {
+                    "maximum": 4294967295,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "window_id": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "window_id",
+                  "pid",
+                  "identity"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "target",
+              "data"
+            ],
+            "type": "object"
           },
           "sequence": {
             "description": "Strictly increasing status number within a generation.",

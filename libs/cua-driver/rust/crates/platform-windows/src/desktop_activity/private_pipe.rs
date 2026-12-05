@@ -229,7 +229,9 @@ async fn query<W: DeserializeOwned>(session: u32, reference: &Reference, lane: L
     if pid != expected_pid {
         return None;
     }
-    write_frame(&mut pipe, reference, METADATA_FRAME).await.ok()?;
+    write_frame(&mut pipe, reference, METADATA_FRAME)
+        .await
+        .ok()?;
     let sample: Option<W> = read_frame(&mut pipe, lane.max_frame()).await.ok()?;
     sample
 }
