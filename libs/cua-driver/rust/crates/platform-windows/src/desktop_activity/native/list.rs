@@ -4,7 +4,7 @@
 use super::interaction::{self, Press};
 use super::motion::{Reveal, View};
 use super::paint::{self, Feedback, List, Row, State};
-use super::{monitor, Monitor, Placement};
+use super::{monitor, scaled, Monitor, Placement};
 use cursor_overlay::activity::ActivityRect;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
@@ -19,7 +19,7 @@ pub(super) struct ListPlace {
     state: Placement,
     drag: Option<Drag>,
     toggle_press: bool,
-    pending_origin: Option<(i32, i32)>,
+    toggle_changed: bool,
     reveal: Reveal,
 }
 
@@ -44,7 +44,7 @@ impl ListPlace {
             state,
             drag: None,
             toggle_press: false,
-            pending_origin: None,
+            toggle_changed: false,
             reveal,
         }
     }
@@ -62,22 +62,23 @@ impl ListPlace {
         self.toggle_press = false;
     }
 
-    pub(super) fn press(&mut self, hit: Press, bounds: ActivityRect, content: &List) {
-        let width = bounds.width as i32;
+    pub(super) fn press(&mut self, hit: Press, view: View, content: &List) {
+        let width = view.bounds.width as i32;
+        let local = (hit.local.0, hit.local.1 - view.header_offset());
         let toggle = content
             .toggle(width)
-            .is_some_and(|toggle| paint::contains(toggle, hit.local));
+            .is_some_and(|toggle| paint::contains(toggle, local));
         if hit.down {
             self.toggle_press = toggle;
-            if !toggle && paint::contains(content.header(width), hit.local) {
+            if !toggle && paint::contains(content.header(width), local) {
                 self.drag = Some(Drag {
-                    offset: hit.local,
+                    offset: local,
                     start: hit.screen,
                 });
             }
         } else if std::mem::take(&mut self.toggle_press) && toggle {
             self.state.collapsed = !self.state.collapsed;
-            self.pending_origin = Some((bounds.x, bounds.y));
+            self.toggle_changed = true;
         }
     }
 
@@ -85,18 +86,22 @@ impl ListPlace {
         &mut self,
         rows: Vec<Row>,
         controls: bool,
-        now_hover: Option<((i32, i32), HWND, ActivityRect)>,
+        now_hover: Option<((i32, i32), HWND, View)>,
         folder: &Path,
         motion: (u64, bool),
     ) -> Option<(View, List)> {
         let pointer = self.drag.as_ref().and_then(|_| interaction::pointer());
         let display = pointer
-            .or(self.pending_origin)
             .and_then(|at| monitor(at, MONITOR_DEFAULTTONEAREST))
             .or_else(|| self.state.monitor())?;
         let hover = now_hover
             .filter(|(at, hwnd, _)| interaction::hovered(*hwnd, *at))
-            .map(|((x, y), _, prior)| (x - prior.x, y - prior.y));
+            .map(|((x, y), _, prior)| {
+                (
+                    x - prior.bounds.x,
+                    y - prior.bounds.y - prior.header_offset(),
+                )
+            });
         let (view, content, save) = self.layout_on(
             &display,
             rows,
@@ -137,13 +142,13 @@ impl ListPlace {
                 .zip(frame.pointer)
                 .is_some_and(|(drag, at)| at != drag.start);
         let collapsed = self.state.collapsed;
-        let amount = self.reveal.sample(
+        let sample = self.reveal.sample(
             !collapsed,
             frame.now,
             frame.reduced || !frame.controls || self.drag.is_some(),
         );
         let width = List::width(display.scale, display.work.width);
-        if width < super::scaled(130, display.scale) {
+        if width < scaled(130, display.scale) {
             return None;
         }
         let working = rows
@@ -155,43 +160,49 @@ impl ListPlace {
             .filter(|row| row.state == State::Inactive)
             .count();
         let ended = rows.len() - working - inactive;
-        let max_rows = List::max_rows(display.scale, display.work.height);
-        let hidden = rows.len().saturating_sub(max_rows);
         let mut content = List {
             scale: display.scale,
             collapsed,
-            body: amount > 0.0,
+            body: true,
             controls: frame.controls,
             feedback: Feedback::Rest,
-            rows: if amount > 0.0 {
-                rows.into_iter().take(max_rows).collect()
-            } else {
-                Vec::new()
-            },
-            hidden,
+            rows,
+            hidden: 0,
             working,
             inactive,
             ended,
         };
-        let header = content.header(width).height as i32;
-        if content.height() > display.work.height as i32 {
-            content.body = false;
-            content.rows.clear();
-        }
-        if header > display.work.height as i32 {
+        let header_height = content.header(width).height as i32;
+        if header_height > display.work.height as i32 {
             return None;
         }
-        let height = View::list_height(header, content.height(), amount);
-        let candidate = moving.or(self.pending_origin);
-        let bounds = self.state.bounds(display, width, height, candidate)?;
-        let settled_toggle = self.pending_origin.is_some() && !self.reveal.animating(frame.now);
-        if settled_toggle {
-            self.pending_origin = None;
+        let legacy_rows = List::max_rows(display.scale, display.work.height);
+        let legacy_height = content
+            .height_for(legacy_rows)
+            .min(display.work.height as i32);
+        let legacy_origin = self.state.legacy_origin(display, width, legacy_height);
+        // Persist and hit-test the header, not the changing bounds of its body.
+        let header = self
+            .state
+            .bounds(display, width, header_height, moving.or(legacy_origin))?;
+        let room_above = header.y - display.work.y;
+        let room_below = display.work.y + display.work.height as i32 - header.y - header_height;
+        // The side depends only on the anchor, not on how many rows are visible.
+        let above = room_above > room_below;
+        let room = room_above.max(room_below);
+        if content.height() - header_height > room {
+            let max_rows = List::max_rows(display.scale, (room + header_height) as u32);
+            content.hidden = content.rows.len().saturating_sub(max_rows);
+            content.rows.truncate(max_rows);
+            if content.height() - header_height > room {
+                content.body = false;
+            }
         }
-        let save = released_after_moving || (settled_toggle && self.drag.is_none());
-        if save {
-            self.state.remember(display, bounds);
+        let anchor_changed = released_after_moving || legacy_origin.is_some();
+        if anchor_changed {
+            self.state.remember(display, header);
         }
+        let save = anchor_changed | std::mem::take(&mut self.toggle_changed);
         if drag_finished {
             self.drag = None;
         }
@@ -202,7 +213,11 @@ impl ListPlace {
                 .toggle(width)
                 .is_some_and(|target| paint::contains(target, local))
             {
-                Feedback::Toggle
+                if self.toggle_press {
+                    Feedback::TogglePressed
+                } else {
+                    Feedback::Toggle
+                }
             } else if paint::contains(content.header(width), local) {
                 Feedback::Header
             } else {
@@ -211,7 +226,7 @@ impl ListPlace {
         } else {
             Feedback::Rest
         };
-        let view = View::list(bounds, content.height(), header, amount);
+        let view = View::list(header, content.height(), above, sample);
         Some((view, content, save))
     }
 }

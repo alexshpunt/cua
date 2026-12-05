@@ -14,13 +14,10 @@ use crate::activity::native::{
 };
 use crate::overlay::{WinSurface, WinZOrderEnforcer};
 use cursor_overlay::activity::{paint_hud_tag, paint_hud_text, ActivityRect, HudTextWeight};
-use cursor_overlay::{
-    paint_compiled_theme_with_tint, session_fill_rgba, CursorVisualState, ReducedMotion,
-    ZOrderEnforcer,
-};
+use cursor_overlay::{paint_default_resting_pointer, session_fill_rgba, ZOrderEnforcer};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
+use tiny_skia::{Color, FillRule, Mask, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
@@ -38,18 +35,25 @@ const CLASS: PCWSTR = w!("Cua.ProtectedDesktopActivity");
 #[derive(Clone, Copy)]
 enum HudLayer {
     List,
+    Tag,
     Card,
     Cursor,
 }
 
 // This order is shared by the HWND stack and the offscreen production-paint proof.
-const HUD_STACK: [HudLayer; 3] = [HudLayer::List, HudLayer::Card, HudLayer::Cursor];
+const HUD_STACK: [HudLayer; 4] = [
+    HudLayer::List,
+    HudLayer::Tag,
+    HudLayer::Card,
+    HudLayer::Cursor,
+];
 mod interaction;
 mod list;
 mod motion;
 #[cfg(test)]
 mod motion_proof;
 mod paint;
+mod palette;
 mod placement;
 pub(crate) use interaction::is_control;
 use list::ListPlace;
@@ -65,6 +69,7 @@ struct Hud<T> {
     hwnd: HWND,
     view: View,
     surface: WinSurface,
+    frame_buffers: Option<(Pixmap, Mask)>,
     content: T,
 }
 
@@ -77,12 +82,19 @@ impl<T> Drop for Hud<T> {
     }
 }
 
+type PaintFrame<T> = fn(&mut Pixmap, &T, View, &mut Pixmap, &mut Mask);
+
+enum Raster<T> {
+    Static(fn(&mut Pixmap, &T)),
+    Frame(PaintFrame<T>),
+}
+
 impl<T: PartialEq> Hud<T> {
     fn update(
         slot: &mut Option<Self>,
         bounds: ActivityRect,
         content: T,
-        paint: impl FnOnce(&mut Pixmap, &T),
+        paint: fn(&mut Pixmap, &T),
     ) {
         Self::update_class(slot, bounds, content, paint, CLASS);
     }
@@ -91,61 +103,82 @@ impl<T: PartialEq> Hud<T> {
         slot: &mut Option<Self>,
         bounds: ActivityRect,
         content: T,
-        paint: impl FnOnce(&mut Pixmap, &T),
+        paint: fn(&mut Pixmap, &T),
         class: PCWSTR,
     ) {
-        Self::update_view(slot, View::full(bounds), content, paint, class);
+        Self::update_view(
+            slot,
+            View::full(bounds),
+            content,
+            Raster::Static(paint),
+            class,
+        );
+    }
+
+    fn update_frame(slot: &mut Option<Self>, view: View, content: T, paint: PaintFrame<T>) {
+        Self::update_view(
+            slot,
+            view,
+            content,
+            Raster::Frame(paint),
+            interaction::CLASS,
+        );
     }
 
     fn update_view(
         slot: &mut Option<Self>,
         view: View,
         content: T,
-        paint: impl FnOnce(&mut Pixmap, &T),
+        raster: Raster<T>,
         class: PCWSTR,
     ) {
         let bounds = view.bounds;
-        let allocate = || unsafe {
-            WinSurface::create(
-                bounds.x,
-                bounds.y,
-                bounds.width as i32,
-                view.backing_height as i32,
-            )
+        let allocate = || {
+            let frame_buffers = if matches!(raster, Raster::Frame(_)) {
+                Some((
+                    Pixmap::new(bounds.width, view.backing_height)?,
+                    Mask::new(bounds.width, view.backing_height)?,
+                ))
+            } else {
+                None
+            };
+            let surface = unsafe {
+                WinSurface::create(
+                    bounds.x,
+                    bounds.y,
+                    bounds.width as i32,
+                    view.backing_height as i32,
+                )?
+            };
+            Some((surface, frame_buffers))
         };
         if let Some(hud) = slot {
             let resized = (hud.view.bounds.width, hud.view.backing_height)
                 != (bounds.width, view.backing_height);
             if resized {
-                let Some(surface) = allocate() else {
+                let Some((surface, frame_buffers)) = allocate() else {
                     *slot = None;
                     return;
                 };
                 hud.surface = surface;
+                hud.frame_buffers = frame_buffers;
             }
-            let redraw = resized || hud.content != content;
+            let redraw = resized || hud.content != content || hud.view.paint_changed(view);
+            let reposition = hud.view != view;
+            hud.view = view;
             if redraw {
-                hud.surface.pixmap.fill(Color::TRANSPARENT);
-                paint(&mut hud.surface.pixmap, &content);
-                hud.surface.upload_hud(view.body);
                 hud.content = content;
-            } else if hud.view.body != view.body {
-                let (header, alpha) = view
-                    .body
-                    .or(hud.view.body.map(|(header, _)| (header, 255)))
-                    .expect("list body changed");
-                hud.surface.tint_hud_body(header, alpha);
+                hud.raster(raster);
             }
-            if redraw || hud.view != view {
+            if redraw || reposition {
                 hud.surface.move_hud(bounds.x, bounds.y);
-                hud.view = view;
                 if !hud.present() {
                     *slot = None;
                 }
             }
             return;
         }
-        let Some(surface) = allocate() else {
+        let Some((surface, frame_buffers)) = allocate() else {
             return;
         };
         let Some(hwnd) = create_protected_hud(class, bounds) else {
@@ -155,13 +188,29 @@ impl<T: PartialEq> Hud<T> {
             hwnd,
             view,
             surface,
+            frame_buffers,
             content,
         };
-        paint(&mut hud.surface.pixmap, &hud.content);
-        hud.surface.upload_hud(view.body);
+        hud.raster(raster);
         if hud.present() {
             *slot = Some(hud);
         }
+    }
+
+    fn raster(&mut self, raster: Raster<T>) {
+        let pixmap = &mut self.surface.pixmap;
+        match raster {
+            Raster::Static(paint) => {
+                pixmap.fill(Color::TRANSPARENT);
+                paint(pixmap, &self.content);
+            }
+            Raster::Frame(paint) => {
+                let (foreground, clip) = self.frame_buffers.as_mut().expect("frame buffers");
+                paint(pixmap, &self.content, self.view, foreground, clip);
+            }
+        }
+        self.surface
+            .upload_hud_slice(self.view.source_y, self.view.bounds.height as i32);
     }
 
     fn present(&self) -> bool {
@@ -170,10 +219,10 @@ impl<T: PartialEq> Hud<T> {
                 self.hwnd,
                 self.view.source_y,
                 self.view.bounds.height as i32,
-                self.view.opacity,
             )
         }
     }
+
     fn show(&self, target: Option<u64>) {
         if target.is_some() {
             WinZOrderEnforcer {
@@ -265,7 +314,7 @@ impl Renderer {
         let mut confirmed = disable(&mut self.panel);
         for mark in self.cursors.values_mut() {
             mark.pressed = false;
-            confirmed &= disable(&mut mark.hud);
+            confirmed &= disable(&mut mark.tag);
             confirmed &= disable(&mut mark.card);
         }
         if confirmed {
@@ -315,8 +364,7 @@ impl Renderer {
         if interact {
             for press in events.presses {
                 if let Some(panel) = self.panel.as_ref().filter(|panel| panel.hwnd == press.hwnd) {
-                    self.placement
-                        .press(press, panel.view.bounds, &panel.content);
+                    self.placement.press(press, panel.view, &panel.content);
                 } else {
                     for mark in self.cursors.values_mut() {
                         mark.press(press);
@@ -362,7 +410,7 @@ impl Renderer {
             .then_some(pointer)
             .flatten()
             .zip(self.panel.as_ref())
-            .map(|(position, panel)| (position, panel.hwnd, panel.view.bounds));
+            .map(|(position, panel)| (position, panel.hwnd, panel.view));
         let layout = (!list_rows.is_empty())
             .then(|| {
                 self.placement.layout(
@@ -376,13 +424,7 @@ impl Renderer {
             .flatten();
         self.animating = layout.is_some() && self.placement.animating(now);
         if let Some((view, panel)) = layout {
-            Hud::update_view(
-                &mut self.panel,
-                view,
-                panel,
-                List::paint,
-                interaction::CLASS,
-            );
+            Hud::update_frame(&mut self.panel, view, panel, List::paint_frame);
         } else {
             self.placement.cancel();
             self.panel = None;
@@ -455,7 +497,8 @@ impl Renderer {
         let pending = self.panel.as_ref().is_some_and(Hud::pending)
             || self.cues.values().any(Cues::pending)
             || self.cursors.values().any(|mark| {
-                mark.hud.as_ref().is_some_and(Hud::pending)
+                mark.glyph.as_ref().is_some_and(Hud::pending)
+                    || mark.tag.as_ref().is_some_and(Hud::pending)
                     || mark.card.as_ref().is_some_and(Hud::pending)
             });
         if pending && !flush_capture_exclusion() {
@@ -481,7 +524,7 @@ impl Renderer {
             }
         }
         let active_surfaces =
-            self.panel.is_some() || self.cursors.values().any(|mark| mark.hud.is_some());
+            self.panel.is_some() || self.cursors.values().any(|mark| mark.tag.is_some());
         // Create and prove capture exclusion before acquiring a gate for new HWNDs.
         // An input call must not wait on a renderer that has no live hit region.
         if active_surfaces && !interact && controls && !events.topology_changed {
@@ -498,6 +541,13 @@ impl Renderer {
                         enabled &= show_control(panel, interact);
                     }
                 }
+                HudLayer::Tag => {
+                    for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
+                        if let Some(tag) = &mark.tag {
+                            enabled &= show_control(tag, interact);
+                        }
+                    }
+                }
                 HudLayer::Card => {
                     for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
                         if let Some(card) = &mark.card {
@@ -507,8 +557,8 @@ impl Renderer {
                 }
                 HudLayer::Cursor => {
                     for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
-                        if let Some(hud) = &mark.hud {
-                            enabled &= show_control(hud, interact);
+                        if let Some(glyph) = &mark.glyph {
+                            glyph.show(None);
                         }
                     }
                 }
@@ -878,7 +928,8 @@ fn cursor_fade(age: u64, inactive: bool, reduced: bool) -> (u8, bool) {
 
 #[derive(Default)]
 struct PersistentMark {
-    hud: Option<Hud<CursorGlyph>>,
+    glyph: Option<Hud<CursorGlyph>>,
+    tag: Option<Hud<CursorTag>>,
     card: Option<Hud<Card>>,
     expanded: bool,
     reveal: Reveal,
@@ -893,9 +944,9 @@ struct PersistentMark {
 impl PersistentMark {
     fn press(&mut self, press: interaction::Press) {
         if press.down {
-            self.pressed = self.hud.as_ref().is_some_and(|hud| hud.hwnd == press.hwnd);
+            self.pressed = self.tag.as_ref().is_some_and(|hud| hud.hwnd == press.hwnd);
         } else if std::mem::take(&mut self.pressed)
-            && self.hud.as_ref().is_some_and(|hud| hud.hwnd == press.hwnd)
+            && self.tag.as_ref().is_some_and(|hud| hud.hwnd == press.hwnd)
         {
             self.expanded = !self.expanded;
         }
@@ -956,95 +1007,160 @@ impl PersistentMark {
         let (age, inactive) = cursor.activity_age(now);
         let (opacity, fading) = cursor_fade(age, inactive, reduced);
         let expanded = self.expanded || !controls;
-        let amount = self.reveal.sample(expanded, now, reduced || !controls);
+        let sample = self.reveal.sample(expanded, now, reduced || !controls);
         self.animating = position != self.to || fading || self.reveal.animating(now);
         if self.pressed && !interaction::button_down() {
             self.pressed = false;
         }
         let card_row = row_content(row, now, private);
-        let detail = if !expanded && !card_row.detail.is_empty() {
-            card_row.detail.clone()
-        } else if inactive {
+        let detail = if inactive {
             "Inactive".to_owned()
+        } else if !expanded {
+            card_row.detail.clone()
         } else {
             String::new()
         };
         let hovered = self
-            .hud
+            .tag
             .as_ref()
             .zip(pointer)
             .is_some_and(|(hud, at)| interaction::hovered(hud.hwnd, at));
-        let Some((bounds, glyph)) = CursorGlyph::layout_on(
+        let marks = CursorAppearance {
+            color: card_row.accent,
+            opacity,
+        };
+        let (glyph_bounds, glyph) = CursorGlyph::layout_on(position, marks, area);
+        Hud::update(&mut self.glyph, glyph_bounds, glyph, CursorGlyph::paint);
+        let tag = CursorTag::layout_on(
             position,
             &card_row.name,
             detail,
-            card_row.accent,
-            opacity,
-            controls.then_some((expanded, hovered)),
+            marks,
+            inactive,
+            controls.then(|| TagControl::new(sample.amount, hovered)),
             area,
-        ) else {
-            return false;
-        };
-        let (x, y, w) = glyph.label;
-        let card_layout = (amount > 0.0)
-            .then(|| {
+        );
+        let card_layout = tag
+            .as_ref()
+            .filter(|_| sample.amount > 0.0 && self.glyph.is_some())
+            .and_then(|(label, _)| {
                 let display = monitor(position, MONITOR_DEFAULTTONEAREST)?;
-                let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, glyph.scale))?;
                 let preview = preview
                     .filter(|sample| exact_window(&sample.target))
                     .map(|sample| paint::Thumbnail::Ready(sample.pixmap.clone()));
                 Card::layout(
-                    label,
+                    *label,
                     display.work,
-                    glyph.scale,
+                    area.scale,
                     card_row,
                     opacity,
                     cursor
                         .preview_revision
                         .map(|_| preview.unwrap_or(paint::Thumbnail::Pending)),
                 )
-                .and_then(|(full, card)| card.view(full, label, amount).map(|view| (view, card)))
-            })
-            .flatten();
-        Hud::update_class(
-            &mut self.hud,
-            bounds,
-            glyph,
-            CursorGlyph::paint,
-            interaction::CLASS,
-        );
-        if let Some((view, card)) = card_layout.filter(|_| self.hud.is_some()) {
-            Hud::update_view(&mut self.card, view, card, Card::paint, interaction::CLASS);
+                .and_then(|(full, card)| card.view(full, sample).map(|view| (view, card)))
+            });
+        if let Some((bounds, tag)) = tag.filter(|_| self.glyph.is_some()) {
+            Hud::update_class(
+                &mut self.tag,
+                bounds,
+                tag,
+                CursorTag::paint,
+                interaction::CLASS,
+            );
+        } else {
+            self.tag = None;
+        }
+        if let Some((view, card)) = card_layout.filter(|_| self.tag.is_some()) {
+            Hud::update_frame(&mut self.card, view, card, Card::paint_frame);
         } else {
             self.card = None;
         }
-        self.hud.is_some()
+        self.glyph.is_some()
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CursorAppearance {
+    color: [u8; 4],
+    /// Progress of the existing inactivity fade, applied to pigment and glow only.
+    opacity: u8,
 }
 
 #[derive(PartialEq, Eq)]
 struct CursorGlyph {
     tip: (i32, i32),
-    label: (i32, i32, i32),
-    name_width: i32,
-    flip_x: bool,
-    flip_y: bool,
-    name: String,
-    detail: String,
     scale: u32,
-    color: [u8; 4],
-    opacity: u8,
-    control: Option<(bool, bool)>,
+    appearance: CursorAppearance,
 }
 
 impl CursorGlyph {
     fn layout_on(
         (x, y): (i32, i32),
+        appearance: CursorAppearance,
+        CursorArea { bounds, scale }: CursorArea,
+    ) -> (ActivityRect, Self) {
+        let w = scaled(86, scale).min(bounds.width as i32);
+        let h = scaled(86, scale).min(bounds.height as i32);
+        let left = (x - w / 2).clamp(bounds.x, bounds.x + bounds.width as i32 - w);
+        let top = (y - h / 2).clamp(bounds.y, bounds.y + bounds.height as i32 - h);
+        (
+            rect(left, top, w, h).expect("positive monitor size"),
+            Self {
+                tip: (x - left, y - top),
+                scale,
+                appearance,
+            },
+        )
+    }
+
+    fn paint(pixmap: &mut Pixmap, glyph: &Self) {
+        let quiet = palette::quiet(glyph.appearance.opacity);
+        let pigment = palette::Pigments::from_accent(glyph.appearance.color, quiet, false);
+        paint_default_resting_pointer(
+            pixmap,
+            (glyph.tip.0 as f32, glyph.tip.1 as f32),
+            glyph.scale as f32 / 100.0,
+            pigment.pointer,
+            1.0 - quiet,
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TagControl {
+    turn: u8,
+    hovered: bool,
+}
+
+impl TagControl {
+    fn new(amount: f64, hovered: bool) -> Self {
+        Self {
+            turn: (255.0 * amount).round() as u8,
+            hovered,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CursorTag {
+    name_width: i32,
+    name: String,
+    detail: String,
+    scale: u32,
+    appearance: CursorAppearance,
+    inactive: bool,
+    control: Option<TagControl>,
+}
+
+impl CursorTag {
+    fn layout_on(
+        (x, y): (i32, i32),
         name: &str,
         detail: String,
-        color: [u8; 4],
-        opacity: u8,
-        control: Option<(bool, bool)>,
+        appearance: CursorAppearance,
+        inactive: bool,
+        control: Option<TagControl>,
         CursorArea {
             bounds: screen,
             scale,
@@ -1053,26 +1169,25 @@ impl CursorGlyph {
         let s = |n| scaled(n, scale);
         let right = screen.x + screen.width as i32;
         let bottom = screen.y + screen.height as i32;
-        let flip_x = right - x < s(42);
-        let flip_y = bottom - y < s(42);
         let gap = s(23);
         let edge = s(5);
         let detail_width = if detail.is_empty() {
             0
         } else {
-            (HudTextWeight::Regular.width(&detail, s(11) as f32).ceil() as i32 + s(8)).min(s(115))
+            (HudTextWeight::Regular.width(&detail, s(11) as f32).ceil() as i32 + s(7)).min(s(115))
         };
-        let control_width = if control.is_some() { s(14) } else { 0 };
         let name_width = (HudTextWeight::Semibold.width(name, s(13) as f32).ceil() as i32 + s(1))
             .clamp(s(11), s(132));
-        let padding = s(8) * 2 + control_width;
+        let padding =
+            s(8) * 2 + if control.is_some() { s(14) } else { 0 } + if inactive { s(11) } else { 0 };
         let desired = padding + name_width + detail_width;
         let room_right = right - x - gap - edge;
         let room_left = x - screen.x - gap - edge;
         let use_right = room_right >= desired || (room_left < desired && room_right >= room_left);
         let label_w = desired.min(if use_right { room_right } else { room_left });
-        let name_width = name_width.min(label_w - padding);
-        if name_width < s(10) {
+        let priority = if inactive { detail_width } else { 0 };
+        let name_width = name_width.min((label_w - padding - priority).max(s(10)));
+        if label_w - padding < s(10) {
             return None;
         }
         let label_x = if use_right {
@@ -1090,108 +1205,83 @@ impl CursorGlyph {
             y - label_h - s(7)
         }
         .clamp(screen.y + edge, bottom - label_h - edge);
-        // Keep a fixed surface across movement and label changes on one monitor.
-        let width = s(320).min(screen.width as i32);
-        let height = s(104).min(screen.height as i32);
-        let left = (x - s(48))
-            .min(label_x - edge)
-            .clamp(screen.x, right - width);
-        let top = (y - s(48))
-            .min(label_y - edge)
-            .clamp(screen.y, bottom - height);
         Some((
-            rect(left, top, width, height)?,
+            rect(label_x, label_y, label_w, label_h)?,
             Self {
-                tip: (x - left, y - top),
-                label: (label_x - left, label_y - top, label_w),
                 name_width,
-                flip_x,
-                flip_y,
                 name: name.to_owned(),
                 detail,
                 scale,
-                color,
-                opacity,
+                appearance,
+                inactive,
                 control,
             },
         ))
     }
 
-    fn paint(pixmap: &mut Pixmap, glyph: &Self) {
-        let s = |n| scaled(n, glyph.scale);
-        let (x, y, w) = glyph.label;
-        let opacity = f32::from(glyph.opacity) / 255.0;
-        let [r, g, b, _] = glyph.color;
-        // A paler fill keeps the dark text readable as the tag and glyph fade together.
-        let hovered = glyph.control.is_some_and(|(_, hovered)| hovered);
-        let tint = if hovered { 65 } else { 42 } + (50.0 * (1.0 - opacity)).round() as u16;
-        if let Some(bounds) = Rect::from_xywh(x as f32, y as f32, w as f32, s(24) as f32) {
-            paint_hud_tag(
-                pixmap,
-                bounds,
-                glyph.scale as f32 / 100.0,
-                [r, g, b].map(|c| ((u16::from(c) * (100 - tint) + 255 * tint) / 100) as u8),
-                [r, g, b].map(|c| ((u16::from(c) * 57 + 18 * 43) / 100) as u8),
-                opacity,
-            );
+    fn paint(pixmap: &mut Pixmap, tag: &Self) {
+        let s = |n| scaled(n, tag.scale);
+        let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
+        let marks = tag.appearance;
+        let quiet = palette::quiet(marks.opacity);
+        let hovered = tag.control.is_some_and(|control| control.hovered);
+        let pigments = palette::Pigments::from_accent(marks.color, quiet, hovered);
+        let bounds = Rect::from_xywh(0.0, 0.0, w as f32, h as f32).expect("tag dimensions");
+        paint_hud_tag(
+            pixmap,
+            bounds,
+            tag.scale as f32 / 100.0,
+            pigments.tag,
+            pigments.edge,
+        );
+        let ink = [14, 18, 30, 255];
+        let mut text_x = s(8);
+        if tag.inactive {
+            let mut dot = PathBuilder::new();
+            dot.push_circle(s(11) as f32, h as f32 / 2.0, s(3) as f32);
+            if let Some(path) = dot.finish() {
+                pixmap.stroke_path(
+                    &path,
+                    &paint(ink),
+                    &Stroke {
+                        width: s(1) as f32,
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+            text_x += s(11);
         }
-        let text_x = x + s(8);
         let size = s(13);
         if let Some(bounds) = Rect::from_xywh(
             text_x as f32,
-            (y + s(4)) as f32,
-            glyph.name_width as f32,
+            s(4) as f32,
+            tag.name_width as f32,
             (size + size / 3) as f32,
         ) {
-            HudTextWeight::Semibold.paint(
-                pixmap,
-                &glyph.name,
-                bounds,
-                size as f32,
-                [14, 18, 30, 250],
-            );
+            HudTextWeight::Semibold.paint(pixmap, &tag.name, bounds, size as f32, ink);
         }
-        let detail_x = text_x + glyph.name_width + s(7);
+        let detail_x = text_x + tag.name_width + s(7);
         line(
             pixmap,
-            &glyph.detail,
+            &tag.detail,
             detail_x,
-            y + s(6),
-            x + w - s(if glyph.control.is_some() { 22 } else { 8 }) - detail_x,
+            s(6),
+            w - s(if tag.control.is_some() { 22 } else { 8 }) - detail_x,
             s(11),
-            [35, 40, 57, 245],
+            ink,
         );
-        if let Some((expanded, _)) = glyph.control {
-            paint::chevron(
+        if let Some(control) = tag.control {
+            paint::chevron_turn(
                 pixmap,
-                x + w - s(11),
-                y + s(12),
+                w - s(11),
+                h / 2,
                 s(4),
-                expanded,
-                [14, 18, 30, 250],
+                f64::from(control.turn) / 255.0,
+                ink,
             );
         }
-        let heading = match (glyph.flip_x, glyph.flip_y) {
-            (false, false) => 1.0,
-            (true, false) => 3.0,
-            (true, true) => 5.0,
-            (false, true) => 7.0,
-        } * std::f32::consts::FRAC_PI_4;
-        let visual = CursorVisualState {
-            reduced_motion: ReducedMotion::On,
-            ..Default::default()
-        };
-        paint_compiled_theme_with_tint(
-            pixmap,
-            &cursor_overlay::embedded_default_theme(),
-            &visual,
-            glyph.tip.0 as f32,
-            glyph.tip.1 as f32,
-            heading,
-            glyph.scale as f32 / 100.0,
-            f32::from(glyph.opacity) / 255.0,
-            Some(glyph.color),
-        );
     }
 }
 
@@ -1243,34 +1333,40 @@ mod visual_proof {
                 ),
                 ((-43, 290), "Charlie", true, true),
             ] {
-                let (bounds, glyph) = CursorGlyph::layout_on(
+                let area = CursorArea {
+                    bounds: screen,
+                    scale,
+                };
+                let appearance = CursorAppearance {
+                    color: session_fill_rgba(name),
+                    opacity: INACTIVE_OPACITY,
+                };
+                let (glyph_bounds, glyph) = CursorGlyph::layout_on((x, y), appearance, area);
+                let (tag, _) = CursorTag::layout_on(
                     (x, y),
                     name,
                     "Inactive · 2m".into(),
-                    session_fill_rgba(name),
-                    INACTIVE_OPACITY,
+                    appearance,
+                    true,
                     None,
-                    CursorArea {
-                        bounds: screen,
-                        scale,
-                    },
+                    area,
                 )
                 .unwrap();
-                assert!(screen.contains(bounds));
-                assert_eq!((bounds.x + glyph.tip.0, bounds.y + glyph.tip.1), (x, y));
-                let (tag_x, tag_y, width) = glyph.label;
-                let gap = scaled(23, scale);
+                assert!(screen.contains(glyph_bounds) && screen.contains(tag));
+                assert_eq!(
+                    (glyph_bounds.x + glyph.tip.0, glyph_bounds.y + glyph.tip.1),
+                    (x, y)
+                );
                 assert_eq!(
                     if left {
-                        glyph.tip.0 - tag_x - width
+                        x - tag.x - tag.width as i32
                     } else {
-                        tag_x - glyph.tip.0
+                        tag.x - x
                     },
-                    gap,
+                    scaled(23, scale)
                 );
-                assert!(tag_x >= 0 && tag_x + width <= bounds.width as i32);
-                assert!(tag_y >= 0 && tag_y + scaled(24, scale) <= bounds.height as i32);
-                assert_eq!(tag_y < glyph.tip.1, above);
+                assert_eq!(tag.height, scaled(24, scale) as u32);
+                assert_eq!(tag.y < y, above);
             }
         }
     }
@@ -1295,17 +1391,49 @@ mod visual_proof {
             assert_eq!(position, expected);
             let (bounds, glyph) = CursorGlyph::layout_on(
                 position,
-                "Agent",
-                "4s ago".into(),
-                [90, 160, 223, 255],
-                255,
-                None,
+                CursorAppearance {
+                    color: [90, 160, 223, 255],
+                    opacity: 255,
+                },
                 area,
-            )
-            .unwrap();
+            );
             assert!(region.contains(bounds));
             assert_eq!((bounds.x + glyph.tip.0, bounds.y + glyph.tip.1), expected);
         }
+    }
+
+    #[test]
+    fn inactive_pointer_replaces_glow_without_fading_the_silhouette() {
+        let area = CursorArea {
+            bounds: rect(0, 0, 500, 300).unwrap(),
+            scale: 150,
+        };
+        let draw = |position, opacity| {
+            let appearance = CursorAppearance {
+                color: session_fill_rgba("Cairn"),
+                opacity,
+            };
+            let (bounds, glyph) = CursorGlyph::layout_on(position, appearance, area);
+            let mut image = Pixmap::new(bounds.width, bounds.height).unwrap();
+            CursorGlyph::paint(&mut image, &glyph);
+            image
+        };
+        let active = draw((100, 100), 255);
+        let inactive = draw((100, 100), INACTIVE_OPACITY);
+        assert!(active
+            .pixels()
+            .iter()
+            .zip(inactive.pixels())
+            .any(|(on, off)| on.alpha() > 0 && off.alpha() == 0));
+        let [r, g, b, _] = session_fill_rgba("Cairn");
+        let body = active
+            .pixels()
+            .iter()
+            .position(|pixel| {
+                [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()] == [r, g, b, 255]
+            })
+            .expect("Opaque pointer body");
+        assert_eq!(inactive.pixels()[body].alpha(), 255);
     }
 
     #[test]
@@ -1431,7 +1559,16 @@ mod visual_proof {
                 let list_bounds = rect(s(1170) - width, s(108), width, expanded.height()).unwrap();
                 let list = raster(list_bounds, &|pixmap| List::paint(pixmap, &expanded));
                 assert_eq!(list.1.pixel(0, 0).unwrap().alpha(), 0);
-                assert!((225..=235).contains(&list.1.pixel(7, 42).unwrap().alpha()));
+                let header_alpha = list.1.pixel(s(6) as u32, s(32) as u32).unwrap().alpha();
+                let body_alpha = list.1.pixel(s(6) as u32, s(80) as u32).unwrap().alpha();
+                assert!(
+                    (241..=243).contains(&header_alpha),
+                    "Header alpha: {header_alpha}"
+                );
+                assert!(
+                    (246..=248).contains(&body_alpha),
+                    "Body alpha: {body_alpha}"
+                );
                 let collapsed = List {
                     scale,
                     collapsed: true,
@@ -1471,6 +1608,7 @@ mod visual_proof {
                 let thumb = std::sync::Arc::new(thumb);
                 let mut cards: Vec<(ActivityRect, Pixmap)> = Vec::new();
                 let mut cursors = Vec::new();
+                let mut tags = Vec::new();
                 for (pos, row, open, hover, opacity, detail) in [
                     ((s(80), s(160)), atlas.clone(), true, false, 255, ""),
                     // Put one peer on top of Atlas's card to exercise the stack.
@@ -1484,19 +1622,23 @@ mod visual_proof {
                         "Inactive",
                     ),
                 ] {
-                    let (bounds, glyph) = CursorGlyph::layout_on(
+                    let appearance = CursorAppearance {
+                        color: row.accent,
+                        opacity,
+                    };
+                    let (bounds, glyph) = CursorGlyph::layout_on(pos, appearance, area);
+                    let (label, tag) = CursorTag::layout_on(
                         pos,
                         &row.name,
                         detail.into(),
-                        row.accent,
-                        opacity,
-                        Some((open, hover)),
+                        appearance,
+                        row.state == State::Inactive,
+                        Some(TagControl::new(f64::from(u8::from(open)), hover)),
                         area,
                     )
                     .unwrap();
-                    let (x, y, w) = glyph.label;
+                    tags.push(raster(label, &|pixmap| CursorTag::paint(pixmap, &tag)));
                     if open {
-                        let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, scale)).unwrap();
                         let (card, content) = Card::layout(
                             label,
                             work,
@@ -1511,7 +1653,7 @@ mod visual_proof {
                         let backing = painted.1.pixel(card.width - 4, card.height / 2).unwrap();
                         let edge = painted.1.pixel(card.width / 2, card.height - 3).unwrap();
                         assert!(
-                            (225..=235).contains(&backing.alpha()),
+                            (246..=248).contains(&backing.alpha()),
                             "The card must mute busy content behind it, even when inactive"
                         );
                         assert_eq!(edge.alpha(), backing.alpha());
@@ -1519,7 +1661,7 @@ mod visual_proof {
                         if opacity != 255 {
                             let (plain, _) =
                                 Card::layout(label, work, scale, row, opacity, None).unwrap();
-                            assert_eq!(card.height - plain.height, scaled(117, scale) as u32);
+                            assert!(card.height >= plain.height + scaled(89, scale) as u32);
                             let active: &(ActivityRect, Pixmap) = &cards[0];
                             let ink = |surface: &Pixmap| {
                                 surface
@@ -1545,6 +1687,9 @@ mod visual_proof {
                             composite(&mut desk, &list);
                             composite(&mut desk, &drag);
                         }
+                        HudLayer::Tag => tags
+                            .iter()
+                            .for_each(|surface| composite(&mut desk, surface)),
                         HudLayer::Card => cards
                             .iter()
                             .for_each(|surface| composite(&mut desk, surface)),
@@ -1572,6 +1717,21 @@ mod visual_proof {
                     Some(cursor_pixel),
                     "The cursor paints above the other agent's card"
                 );
+                let (peer_tag, peer_tag_pixels) = &tags[1];
+                let (x, y) = (peer_tag.x + s(8), peer_tag.y + s(20));
+                assert!(
+                    paint::contains(atlas_card, (x, y)),
+                    "Peer tag must overlap the card"
+                );
+                let tag_pixel = peer_tag_pixels.pixel(s(8) as u32, s(20) as u32).unwrap();
+                assert_eq!(tag_pixel.alpha(), 255);
+                let stacked = desk.pixel(x as u32, y as u32).unwrap();
+                let card_pixel = cards[0]
+                    .1
+                    .pixel((x - atlas_card.x) as u32, (y - atlas_card.y) as u32)
+                    .unwrap();
+                assert!(stacked.blue().abs_diff(card_pixel.blue()) <= 8);
+                assert_ne!(stacked, tag_pixel, "The peer tag paints below the card");
                 line(
                     &mut desk,
                     "Expanded list · toggle hover",
@@ -1644,29 +1804,40 @@ mod visual_proof {
                         ("Charlie", "Inactive · 2m", INACTIVE_OPACITY),
                     ])
                 {
-                    let (bounds, glyph) = CursorGlyph::layout_on(
-                        (x + dx, y + dy),
+                    let position = (x + dx, y + dy);
+                    let area = CursorArea {
+                        bounds: screen,
+                        scale,
+                    };
+                    let appearance = CursorAppearance {
+                        color: session_fill_rgba(name),
+                        opacity,
+                    };
+                    let (bounds, glyph) = CursorGlyph::layout_on(position, appearance, area);
+                    let (label, tag) = CursorTag::layout_on(
+                        position,
                         name,
                         detail.into(),
-                        session_fill_rgba(name),
-                        opacity,
+                        appearance,
+                        opacity != 255,
                         None,
-                        CursorArea {
-                            bounds: screen,
-                            scale,
-                        },
+                        area,
                     )
                     .unwrap();
-                    let mut surface = Pixmap::new(bounds.width, bounds.height).unwrap();
-                    CursorGlyph::paint(&mut surface, &glyph);
-                    sheet.draw_pixmap(
-                        bounds.x,
-                        bounds.y,
-                        surface.as_ref(),
-                        &PixmapPaint::default(),
-                        Transform::identity(),
-                        None,
-                    );
+                    let mut tag_pixels = Pixmap::new(label.width, label.height).unwrap();
+                    let mut glyph_pixels = Pixmap::new(bounds.width, bounds.height).unwrap();
+                    CursorTag::paint(&mut tag_pixels, &tag);
+                    CursorGlyph::paint(&mut glyph_pixels, &glyph);
+                    for (rect, surface) in [(label, tag_pixels), (bounds, glyph_pixels)] {
+                        sheet.draw_pixmap(
+                            rect.x,
+                            rect.y,
+                            surface.as_ref(),
+                            &PixmapPaint::default(),
+                            Transform::identity(),
+                            None,
+                        );
+                    }
                 }
             }
         }

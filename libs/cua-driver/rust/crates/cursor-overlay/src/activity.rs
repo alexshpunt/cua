@@ -581,52 +581,38 @@ impl HudTextWeight {
     }
 }
 
-/// Paint a rounded HUD label with a soft shadow and one inset outline.
-pub fn paint_hud_tag(
-    pixmap: &mut Pixmap,
-    bounds: Rect,
-    scale: f32,
-    fill: [u8; 3],
-    edge: [u8; 3],
-    opacity: f32,
-) {
-    let radius = 7.0 * scale;
-    let draw = |pixmap: &mut Pixmap, bounds, radius, [r, g, b]: [u8; 3], alpha| {
-        if let Some(path) = rounded(bounds, radius) {
-            pixmap.fill_path(
-                &path,
-                &paint(r, g, b, alpha * opacity),
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
+/// Paint an opaque rounded HUD label and a full-opacity inset outline.
+pub fn paint_hud_tag(pixmap: &mut Pixmap, bounds: Rect, scale: f32, fill: [u8; 3], edge: [u8; 3]) {
+    let stroke = scale.max(1.0);
+    let half = stroke / 2.0;
+    let Some(path) = Rect::from_xywh(
+        bounds.x() + half,
+        bounds.y() + half,
+        bounds.width() - stroke,
+        bounds.height() - stroke,
+    )
+    .and_then(|inset| rounded(inset, 7.0 * scale)) else {
+        return;
     };
-    for (spread, alpha) in [(4.0, 0.04), (3.0, 0.06), (2.0, 0.10), (1.0, 0.14)] {
-        let spread = spread * scale;
-        if let Some(shadow) = Rect::from_xywh(
-            bounds.x() - spread,
-            bounds.y() + 2.0 * scale - spread,
-            bounds.width() + 2.0 * spread,
-            bounds.height() + 2.0 * spread,
-        ) {
-            draw(pixmap, shadow, radius + spread, [12, 19, 34], alpha);
-        }
-    }
-    draw(pixmap, bounds, radius, fill, 1.0);
-    if let Some(path) = rounded(bounds, radius) {
-        let [r, g, b] = edge;
-        pixmap.stroke_path(
-            &path,
-            &paint(r, g, b, 0.78 * opacity),
-            &Stroke {
-                width: scale.round().max(1.0),
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
+    let [r, g, b] = fill;
+    pixmap.fill_path(
+        &path,
+        &paint(r, g, b, 1.0),
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    let [r, g, b] = edge;
+    pixmap.stroke_path(
+        &path,
+        &paint(r, g, b, 1.0),
+        &Stroke {
+            width: stroke,
+            ..Stroke::default()
+        },
+        Transform::identity(),
+        None,
+    );
 }
 
 /// Paint one line in a HUD cell. Keep columns separate and indicate clipped text with an ellipsis.

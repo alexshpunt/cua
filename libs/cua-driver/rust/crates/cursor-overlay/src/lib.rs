@@ -65,9 +65,9 @@ pub use theme::{
 pub use theme_artifact::{
     decode_theme, embedded_default_theme, inspect_artifact, list_installed_themes,
     load_installed_theme, paint_compiled_theme, paint_compiled_theme_with_float,
-    paint_compiled_theme_with_tint, resolve_theme_selection, theme_store_root,
-    validate_compiled_theme, CompiledAnimation, CompiledDrawCommand, CompiledFrame,
-    CompiledGeometry, CompiledStroke, CompiledTheme, CompiledTransform,
+    paint_compiled_theme_with_tint, paint_default_resting_pointer, resolve_theme_selection,
+    theme_store_root, validate_compiled_theme, CompiledAnimation, CompiledDrawCommand,
+    CompiledFrame, CompiledGeometry, CompiledStroke, CompiledTheme, CompiledTransform,
 };
 #[cfg(feature = "theme-authoring")]
 pub use theme_artifact::{encode_theme, install_artifact, uninstall_theme};

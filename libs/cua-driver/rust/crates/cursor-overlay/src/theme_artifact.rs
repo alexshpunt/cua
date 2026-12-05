@@ -709,6 +709,7 @@ fn draw_frame(
     outer_transform: Transform,
     alpha: f32,
     tint: Option<[u8; 4]>,
+    default_glow: f32,
 ) {
     for command in &frame.commands {
         let mut builder = PathBuilder::new();
@@ -730,6 +731,17 @@ fn draw_frame(
             );
         }
         if let Some(stroke) = command.stroke {
+            // The embedded idle pointer's glow consists of blue, stroke-only layers.
+            let opacity = if command.fill.is_none()
+                && stroke.color[..3] == crate::theme::DEFAULT_CURSOR_FILL[..3]
+            {
+                opacity * default_glow
+            } else {
+                opacity
+            };
+            if opacity == 0.0 {
+                continue;
+            }
             let stroke_style = Stroke {
                 width: stroke.width,
                 line_cap: match stroke.line_cap {
@@ -767,7 +779,7 @@ fn draw_layer(
     let Some(frame) = animation_frame(animation, elapsed_secs, reduced_motion) else {
         return;
     };
-    draw_frame(target, frame, transform, alpha, tint);
+    draw_frame(target, frame, transform, alpha, tint, 1.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -867,6 +879,30 @@ pub fn paint_compiled_theme_with_float(
             tint,
         );
     }
+}
+
+/// Paint the upright default idle pointer at its exact hotspot. Idle HUDs can
+/// quiet the glow independently without making the body or outline transparent.
+pub fn paint_default_resting_pointer(
+    target: &mut tiny_skia::Pixmap,
+    (x, y): (f32, f32),
+    backing_scale: f32,
+    tint: [u8; 4],
+    glow: f32,
+) {
+    let theme = embedded_default_theme();
+    let Some(frame) = theme
+        .animation_for_action(CursorAction::Idle)
+        .and_then(|animation| animation_frame(animation, 0.0, true))
+    else {
+        return;
+    };
+    let scale = crate::theme::DISPLAY_SIZE * backing_scale / crate::theme::CANVAS_SIZE;
+    let transform =
+        Transform::from_translate(-f32::from(theme.hotspot[0]), -f32::from(theme.hotspot[1]))
+            .post_scale(scale, scale)
+            .post_translate(x, y);
+    draw_frame(target, frame, transform, 1.0, Some(tint), glow);
 }
 
 fn hex_digest(bytes: &[u8]) -> String {

@@ -3,24 +3,33 @@
 
 //! Shared card and list paint. Geometry is in physical pixels after applying monitor DPI.
 
-use super::{fill, line, motion::View, paint, rect, scaled, INACTIVE_OPACITY};
+use super::{
+    fill, line,
+    motion::{RevealFrame, View},
+    paint, rect, scaled, INACTIVE_OPACITY,
+};
 use cursor_overlay::activity::{ActivityRect, HudTextWeight};
 use std::sync::Arc;
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap,
-    PixmapPaint, Point, Rect, SpreadMode, Stroke, Transform,
+    Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Path,
+    PathBuilder, Pixmap, PixmapPaint, PixmapRef, Point, Rect, SpreadMode, Stroke, Transform,
 };
 
 const TEXT: [u8; 4] = [244, 247, 253, 255];
 const SECONDARY: [u8; 4] = [190, 204, 224, 255];
-const INACTIVE_TEXT: [u8; 4] = [206, 217, 234, 255];
+const INACTIVE_TEXT: [u8; 4] = [200, 211, 229, 255];
 const INACTIVE_SECONDARY: [u8; 4] = [158, 175, 200, 255];
 const BORDER: [u8; 4] = [117, 139, 173, 174];
-const SURFACE: [u8; 4] = [15, 23, 38, 234];
+const SURFACE: [u8; 3] = [15, 23, 38];
+const BODY_ALPHA: u8 = 247;
+const LIST_HEADER_ALPHA: u8 = 242;
 const ROW: [u8; 4] = [127, 149, 187, 25];
 const CONTROL: [u8; 4] = [133, 158, 198, 50];
 const CONTROL_HOVER: [u8; 4] = [161, 185, 225, 96];
+const CONTROL_PRESSED: [u8; 4] = [161, 185, 225, 136];
 const SHARED: [u8; 4] = [255, 207, 135, 255];
+const SHARED_QUIET: [u8; 4] = [222, 188, 143, 255];
+const SHARED_LABEL: &str = "Shared input";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -88,12 +97,13 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Feedback {
     #[default]
     Rest,
     Header,
     Toggle,
+    TogglePressed,
     Drag,
 }
 
@@ -101,82 +111,231 @@ pub(super) fn contains(r: ActivityRect, (x, y): (i32, i32)) -> bool {
     x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32
 }
 
-fn rounded(
-    pixmap: &mut Pixmap,
-    bounds: ActivityRect,
-    radius: i32,
-    rgba: [u8; 4],
-    border: Option<[u8; 4]>,
-) {
-    draw_rounded(pixmap, bounds, radius, &paint(rgba), border);
-}
-
-fn draw_rounded(
-    pixmap: &mut Pixmap,
-    bounds: ActivityRect,
-    radius: i32,
-    fill: &Paint<'_>,
-    border: Option<[u8; 4]>,
-) {
-    let (x, y, w, h) = (
-        bounds.x as f32 + 0.5,
-        bounds.y as f32 + 0.5,
-        bounds.width as f32 - 1.0,
-        bounds.height as f32 - 1.0,
+fn rounded_path(bounds: ActivityRect, radius: i32, inset: f32) -> Option<Path> {
+    let (x, y) = (bounds.x as f32 + inset, bounds.y as f32 + inset);
+    let (w, h) = (
+        bounds.width as f32 - 2.0 * inset,
+        bounds.height as f32 - 2.0 * inset,
     );
     let r = (radius as f32).min(w.min(h) / 2.0);
     if r <= 0.0 {
-        return;
+        return None;
     }
+    let right = x + w;
+    let bottom = y + h;
+    let k = 0.552_284_8 * r;
     let mut p = PathBuilder::new();
     p.move_to(x + r, y);
-    p.line_to(x + w - r, y);
-    p.quad_to(x + w, y, x + w, y + r);
-    p.line_to(x + w, y + h - r);
-    p.quad_to(x + w, y + h, x + w - r, y + h);
-    p.line_to(x + r, y + h);
-    p.quad_to(x, y + h, x, y + h - r);
+    p.line_to(right - r, y);
+    p.cubic_to(right - r + k, y, right, y + r - k, right, y + r);
+    p.line_to(right, bottom - r);
+    p.cubic_to(
+        right,
+        bottom - r + k,
+        right - r + k,
+        bottom,
+        right - r,
+        bottom,
+    );
+    p.line_to(x + r, bottom);
+    p.cubic_to(x + r - k, bottom, x, bottom - r + k, x, bottom - r);
     p.line_to(x, y + r);
-    p.quad_to(x, y, x + r, y);
+    p.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     p.close();
-    if let Some(path) = p.finish() {
-        pixmap.fill_path(&path, fill, FillRule::Winding, Transform::identity(), None);
-        if let Some(border) = border {
-            pixmap.stroke_path(
-                &path,
-                &paint(border),
-                &Stroke::default(),
-                Transform::identity(),
-                None,
-            );
-        }
+    p.finish()
+}
+
+fn rounded(pixmap: &mut Pixmap, bounds: ActivityRect, radius: i32, rgba: [u8; 4]) {
+    if let Some(path) = rounded_path(bounds, radius, 0.0) {
+        pixmap.fill_path(
+            &path,
+            &paint(rgba),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 }
 
-/// Shade inside the existing backing so decorative pixels never enlarge its hit region.
-fn panel(pixmap: &mut Pixmap, w: i32, h: i32, scale: u32, border: [u8; 4]) {
-    let depth = scaled(7, scale).min(h);
-    let mut backing = paint(SURFACE);
-    if let Some(shadow) = LinearGradient::new(
-        Point::from_xy(0.0, (h - depth) as f32),
-        Point::from_xy(0.0, h as f32),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(15, 23, 38, SURFACE[3])),
-            GradientStop::new(0.5, Color::from_rgba8(12, 19, 32, SURFACE[3])),
-            GradientStop::new(1.0, Color::from_rgba8(5, 9, 18, SURFACE[3])),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        backing.shader = shadow;
+fn round_clip(clip: &mut Mask, bounds: ActivityRect, radius: i32) {
+    clip.clear();
+    if let Some(path) = rounded_path(bounds, radius, 0.0) {
+        clip.fill_path(&path, FillRule::Winding, true, Transform::identity());
     }
-    draw_rounded(
-        pixmap,
-        rect(0, 0, w, h).unwrap(),
-        scaled(11, scale),
-        &backing,
-        Some(border),
-    );
+}
+
+fn outline(pixmap: &mut Pixmap, bounds: ActivityRect, radius: i32, color: [u8; 4], clip: &Mask) {
+    if let Some(path) = rounded_path(bounds, radius, 0.5) {
+        pixmap.stroke_path(
+            &path,
+            &paint(color),
+            &Stroke::default(),
+            Transform::identity(),
+            Some(clip),
+        );
+    }
+}
+
+/// Visible slices in backing coordinates. The header never moves; the body
+/// above it slides upward so the first row is revealed first on either side.
+struct Panel {
+    bounds: ActivityRect,
+    header_y: i32,
+    header_end: i32,
+    body_y: i32,
+    body_end: i32,
+    radius: i32,
+    shadow_depth: i32,
+    above: bool,
+}
+
+impl Panel {
+    fn new(view: View, scale: u32, header_height: i32) -> Self {
+        let start = view.source_y;
+        let end = start + view.bounds.height as i32;
+        let header_y = view.header_y;
+        let header_end = (header_y + header_height).min(end);
+        let above = header_y > 0;
+        let (body_y, body_end) = if above {
+            (start, header_y)
+        } else {
+            (header_end, end)
+        };
+        Self {
+            bounds: ActivityRect {
+                x: 0,
+                y: start,
+                ..view.bounds
+            },
+            header_y: header_y.max(start),
+            header_end,
+            body_y,
+            body_end,
+            radius: scaled(12, scale),
+            shadow_depth: scaled(7, scale),
+            above,
+        }
+    }
+
+    fn header_height(&self) -> i32 {
+        self.header_end - self.header_y
+    }
+
+    fn body_height(&self) -> i32 {
+        (self.body_end - self.body_y).max(0)
+    }
+
+    fn body_source_y(&self) -> i32 {
+        if self.above {
+            0
+        } else {
+            self.header_end
+        }
+    }
+
+    fn backing(&self, pixmap: &mut Pixmap, clip: &mut Mask, header_alpha: u8) {
+        pixmap.fill(Color::TRANSPARENT);
+        round_clip(clip, self.bounds, self.radius);
+
+        let depth = self.shadow_depth.min(self.bounds.height as i32);
+        let edge = if self.above {
+            self.bounds.y
+        } else {
+            self.bounds.y + self.bounds.height as i32
+        };
+        let inner = if self.above {
+            edge + depth
+        } else {
+            edge - depth
+        };
+        let shade = |alpha| {
+            let rgba = |[r, g, b]| Color::from_rgba8(r, g, b, alpha);
+            let mut backing = paint([SURFACE[0], SURFACE[1], SURFACE[2], alpha]);
+            if let Some(shadow) = LinearGradient::new(
+                Point::from_xy(0.0, inner as f32),
+                Point::from_xy(0.0, edge as f32),
+                vec![
+                    GradientStop::new(0.0, rgba(SURFACE)),
+                    GradientStop::new(0.5, rgba([12, 19, 32])),
+                    GradientStop::new(1.0, rgba([5, 9, 18])),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                backing.shader = shadow;
+            }
+            backing
+        };
+        let draw = |pixmap: &mut Pixmap, y: i32, h: i32, alpha| {
+            if let Some(r) = Rect::from_xywh(0.0, y as f32, self.bounds.width as f32, h as f32) {
+                pixmap.fill_rect(r, &shade(alpha), Transform::identity(), Some(clip));
+            }
+        };
+        if header_alpha == BODY_ALPHA {
+            draw(pixmap, self.bounds.y, self.bounds.height as i32, BODY_ALPHA);
+        } else {
+            draw(pixmap, self.header_y, self.header_height(), header_alpha);
+            draw(pixmap, self.body_y, self.body_height(), BODY_ALPHA);
+        }
+    }
+
+    fn foreground(
+        &self,
+        pixmap: &mut Pixmap,
+        source: &Pixmap,
+        clip: &Mask,
+        alpha: [u8; 2],
+        border: [u8; 4],
+    ) {
+        let stride = source.width() as usize * 4;
+        let mut draw = |from: i32, to: i32, height: i32, opacity| {
+            if height <= 0 || opacity == 0 {
+                return;
+            }
+            let start = from as usize * stride;
+            let end = start + height as usize * stride;
+            let slice =
+                PixmapRef::from_bytes(&source.data()[start..end], source.width(), height as u32)
+                    .expect("foreground strip dimensions");
+            pixmap.draw_pixmap(
+                0,
+                to,
+                slice,
+                &PixmapPaint {
+                    opacity: f32::from(opacity) / 255.0,
+                    ..PixmapPaint::default()
+                },
+                Transform::identity(),
+                Some(clip),
+            );
+        };
+        draw(self.header_y, self.header_y, self.header_height(), alpha[0]);
+        draw(
+            self.body_source_y(),
+            self.body_y,
+            self.body_height(),
+            alpha[1],
+        );
+        outline(pixmap, self.bounds, self.radius, border, clip);
+    }
+}
+
+#[cfg(test)]
+fn test_view<T>(
+    pixmap: &mut Pixmap,
+    value: &T,
+    view: impl FnOnce(ActivityRect) -> View,
+    render: fn(&mut Pixmap, &T, View, &mut Pixmap, &mut Mask),
+) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let bounds = rect(0, 0, width as i32, height as i32).unwrap();
+    let mut source = Pixmap::new(width, height).unwrap();
+    let mut clip = Mask::new(width, height).unwrap();
+    render(pixmap, value, view(bounds), &mut source, &mut clip);
+}
+
+fn text_width(value: &str, size: i32) -> i32 {
+    HudTextWeight::Regular.width(value, size as f32).ceil() as i32
 }
 
 /// Measure the visible line with the same font and advances used by `line`.
@@ -189,7 +348,7 @@ fn right_line(
     size: i32,
     rgba: [u8; 4],
 ) -> i32 {
-    let width = (HudTextWeight::Regular.width(label, size as f32).ceil() as i32).min(max_width);
+    let width = text_width(label, size).min(max_width);
     let x = right - width;
     if width > 0 {
         line(pixmap, label, x, y, width, size, rgba);
@@ -197,47 +356,97 @@ fn right_line(
     x
 }
 
-fn text(
-    pixmap: &mut Pixmap,
-    weight: HudTextWeight,
-    value: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    size: i32,
-    rgba: [u8; 4],
-) {
+fn semibold(pixmap: &mut Pixmap, value: &str, x: i32, y: i32, w: i32, size: i32, rgba: [u8; 4]) {
     if let Some(r) = Rect::from_xywh(x as f32, y as f32, w as f32, (size + size / 3) as f32) {
-        weight.paint(pixmap, value, r, size as f32, rgba);
+        HudTextWeight::Semibold.paint(pixmap, value, r, size as f32, rgba);
     }
 }
 
-pub(super) fn chevron(
+pub(super) fn chevron_turn(
     pixmap: &mut Pixmap,
     x: i32,
     y: i32,
     radius: i32,
-    expanded: bool,
+    turn: f64,
     rgba: [u8; 4],
 ) {
     let mut builder = PathBuilder::new();
     let (x, y, r) = (x as f32 + 0.5, y as f32 + 0.5, radius as f32);
-    let dir = if expanded { -1.0 } else { 1.0 };
-    builder.move_to(x - r, y - dir * r / 2.0);
-    builder.line_to(x, y + dir * r / 2.0);
-    builder.line_to(x + r, y - dir * r / 2.0);
+    let (sin, cos) = if turn <= 0.0 {
+        (0.0, 1.0)
+    } else if turn >= 1.0 {
+        (0.0, -1.0)
+    } else {
+        (std::f32::consts::PI * turn as f32).sin_cos()
+    };
+    let point = |dx, dy| (x + dx * cos - dy * sin, y + dx * sin + dy * cos);
+    let (left, middle, right) = (point(-r, -r / 2.0), point(0.0, r / 2.0), point(r, -r / 2.0));
+    builder.move_to(left.0, left.1);
+    builder.line_to(middle.0, middle.1);
+    builder.line_to(right.0, right.1);
     if let Some(path) = builder.finish() {
         pixmap.stroke_path(
             &path,
             &paint(rgba),
             &Stroke {
                 width: (r / 3.0).max(1.0),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
                 ..Default::default()
             },
             Transform::identity(),
             None,
         );
     }
+}
+
+fn chip_width(scale: u32) -> i32 {
+    scaled(23, scale) + text_width(SHARED_LABEL, scaled(10, scale))
+}
+
+fn shared_chip(pixmap: &mut Pixmap, x: i32, y: i32, scale: u32, rgba: [u8; 4]) {
+    let s = |n| scaled(n, scale);
+    let width = chip_width(scale);
+    let height = s(15);
+    let mut fill_color = rgba;
+    fill_color[3] = 33;
+    if let Some(bounds) = rect(x, y, width, height) {
+        rounded(pixmap, bounds, s(5), fill_color);
+    }
+    // Draw the warning mark so its placement doesn't depend on a fallback font.
+    let center = (x + s(10)) as f32 + 0.5;
+    let top = (y + s(3)) as f32 + 0.5;
+    let bottom = (y + height - s(3)) as f32 - 0.5;
+    let half = s(5) as f32;
+    let mut triangle = PathBuilder::new();
+    triangle.move_to(center, top);
+    triangle.line_to(center + half, bottom);
+    triangle.line_to(center - half, bottom);
+    triangle.close();
+    if let Some(path) = triangle.finish() {
+        pixmap.stroke_path(
+            &path,
+            &paint(rgba),
+            &Stroke {
+                width: s(1) as f32 * 0.8,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+    fill(pixmap, x + s(10), y + s(6), s(1), s(2), rgba);
+    fill(pixmap, x + s(10), y + s(9), s(1), s(1), rgba);
+    line(
+        pixmap,
+        SHARED_LABEL,
+        x + s(17),
+        y + s(1),
+        width - s(17),
+        s(10),
+        rgba,
+    );
 }
 
 #[derive(PartialEq, Eq)]
@@ -278,141 +487,193 @@ impl List {
             }
     }
 
+    /// Reconstruct the maximum height that the prior placement format normalized.
+    pub(super) fn height_for(&self, max_rows: usize) -> i32 {
+        let s = |n| scaled(n, self.scale);
+        let count = self.rows.len().min(max_rows);
+        s(Self::HEADER)
+            + count as i32 * s(Self::ROW_HEIGHT)
+            + s(if count < self.rows.len() { 25 } else { 5 })
+    }
+
     pub(super) fn header(&self, width: i32) -> ActivityRect {
         rect(0, 0, width, scaled(Self::HEADER, self.scale)).expect("list dimensions")
     }
 
     pub(super) fn toggle(&self, width: i32) -> Option<ActivityRect> {
         let s = |n| scaled(n, self.scale);
-        self.controls
-            .then(|| rect(width - s(38), s(9), s(29), s(32)))
-            .flatten()
+        if !self.controls {
+            return None;
+        }
+        rect(width - s(36), s(13), s(24), s(24))
     }
 
+    #[cfg(test)]
     pub(super) fn paint(pixmap: &mut Pixmap, list: &Self) {
-        let s = |n| scaled(n, list.scale);
-        let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
-        let dragging = list.feedback == Feedback::Drag;
-        let border = if dragging {
+        test_view(pixmap, list, View::full, Self::paint_frame);
+    }
+
+    pub(super) fn paint_frame(
+        pixmap: &mut Pixmap,
+        list: &Self,
+        view: View,
+        foreground: &mut Pixmap,
+        clip: &mut Mask,
+    ) {
+        let w = view.bounds.width as i32;
+        let h = scaled(Self::HEADER, list.scale);
+        let panel = Panel::new(view, list.scale, h);
+        let full_body = view.backing_height as i32 - h;
+        let turn = if full_body > 0 {
+            f64::from(panel.body_height()) / f64::from(full_body)
+        } else {
+            f64::from(u8::from(!list.collapsed))
+        };
+        foreground.fill(Color::TRANSPARENT);
+        list.paint_header(foreground, w, view.header_y, turn);
+        if list.body && panel.body_height() > 0 && view.foreground > 0 {
+            list.paint_rows(foreground, w, panel.body_source_y());
+        }
+        panel.backing(pixmap, clip, LIST_HEADER_ALPHA);
+        let border = if list.feedback == Feedback::Drag {
             [139, 196, 255, 255]
         } else {
             BORDER
         };
-        panel(pixmap, w, h, list.scale, border);
-        if matches!(list.feedback, Feedback::Header | Feedback::Drag) {
-            rounded(
-                pixmap,
-                rect(s(4), s(4), w - s(8), s(44)).unwrap(),
-                s(8),
-                CONTROL,
-                None,
-            );
+        panel.foreground(pixmap, foreground, clip, [255, view.foreground], border);
+    }
+
+    fn paint_header(&self, pixmap: &mut Pixmap, w: i32, y: i32, turn: f64) {
+        let s = |n| scaled(n, self.scale);
+        if matches!(self.feedback, Feedback::Header | Feedback::Drag) {
+            if let Some(bounds) = rect(s(4), y + s(4), w - s(8), s(44)) {
+                rounded(pixmap, bounds, s(8), CONTROL);
+            }
         }
-        let lead = if list.controls { s(32) } else { s(14) };
-        if list.controls {
+        if self.controls {
             for i in 0..3 {
                 for j in 0..2 {
-                    fill(pixmap, s(13 + j * 5), s(20 + i * 5), s(2), s(2), SECONDARY);
+                    fill(
+                        pixmap,
+                        s(9 + j * 5),
+                        y + s(20 + i * 5),
+                        s(2),
+                        s(2),
+                        SECONDARY,
+                    );
                 }
             }
         }
-        text(
+        let lead = s(23);
+        let room = w - lead - s(if self.controls { 42 } else { 21 });
+        semibold(
             pixmap,
-            HudTextWeight::Semibold,
             "Computer activity",
             lead,
-            s(8),
-            w - lead - s(44),
+            y + s(8),
+            room,
             s(16),
             TEXT,
         );
         let summary = format!(
-            "{} working   ·   {} inactive   ·   {} ended",
-            list.working, list.inactive, list.ended
+            "{} working · {} inactive · {} ended",
+            self.working, self.inactive, self.ended
         );
-        line(
-            pixmap,
-            &summary,
-            lead,
-            s(30),
-            w - lead - s(42),
-            s(11),
-            SECONDARY,
-        );
-        if let Some(r) = list.toggle(w) {
-            rounded(
-                pixmap,
-                r,
-                s(7),
-                if list.feedback == Feedback::Toggle {
-                    CONTROL_HOVER
-                } else {
-                    CONTROL
-                },
-                None,
-            );
-            chevron(
+        line(pixmap, &summary, lead, y + s(30), room, s(11), SECONDARY);
+        if let Some(mut r) = self.toggle(w) {
+            r.y += y;
+            let color = match self.feedback {
+                Feedback::Toggle => Some(CONTROL_HOVER),
+                Feedback::TogglePressed => Some(CONTROL_PRESSED),
+                _ => None,
+            };
+            if let Some(color) = color {
+                rounded(pixmap, r, s(6), color);
+            }
+            chevron_turn(
                 pixmap,
                 r.x + r.width as i32 / 2,
                 r.y + r.height as i32 / 2,
                 s(4),
-                !list.collapsed,
+                turn,
                 TEXT,
             );
         }
-        if !list.body {
-            return;
-        }
-        let mut y = s(Self::HEADER);
-        for row in &list.rows {
+    }
+
+    fn paint_rows(&self, pixmap: &mut Pixmap, w: i32, mut y: i32) {
+        let s = |n| scaled(n, self.scale);
+        let lead = s(23);
+        let room = w - lead - s(23);
+        let size = s(11);
+        for row in &self.rows {
+            let (title, detail, warning) = if row.state == State::Working {
+                (TEXT, SECONDARY, SHARED)
+            } else {
+                (INACTIVE_TEXT, INACTIVE_SECONDARY, SHARED_QUIET)
+            };
             if let Some(r) = rect(s(8), y, w - s(16), s(47)) {
-                rounded(pixmap, r, s(7), ROW, None);
+                rounded(pixmap, r, s(7), ROW);
             }
-            fill(pixmap, s(12), y + s(8), s(3), s(30), row.accent());
+            fill(pixmap, s(11), y + s(8), s(4), s(30), row.accent());
+            let title_size = s(13);
             let age_x = right_line(
                 pixmap,
                 &row.age_label(),
-                w - s(21),
-                y + s(7),
+                w - s(23),
+                y + s(5) + title_size - size,
                 s(65),
-                s(11),
-                SECONDARY,
+                size,
+                detail,
             );
-            text(
+            semibold(
                 pixmap,
-                HudTextWeight::Semibold,
                 &row.identity(),
-                s(23),
+                lead,
                 y + s(5),
-                age_x - s(27),
-                s(13),
-                TEXT,
+                age_x - lead - s(4),
+                title_size,
+                title,
             );
-            let route = if row.shared { " · Shared input" } else { "" };
-            let detail = if row.state == State::Ended || row.action.is_empty() {
-                format!("{}{route}", row.state.label())
+            let status = if row.state == State::Ended || row.action.is_empty() {
+                row.state.label().to_owned()
             } else {
-                format!("{} · {}{route}", row.state.label(), row.action)
+                format!("{} · {}", row.state.label(), row.action)
             };
-            line(
-                pixmap,
-                &detail,
-                s(23),
-                y + s(25),
-                w - s(46),
-                s(11),
-                if row.shared { SHARED } else { SECONDARY },
-            );
+            let status_width = text_width(&status, size);
+            let chip = chip_width(self.scale);
+            if row.shared && status_width + s(7) + chip > room {
+                line(pixmap, &status, lead, y + s(19), room, size, detail);
+                let label = text_width("Route", size) + s(7);
+                let chip_x = if label + chip <= room {
+                    line(pixmap, "Route", lead, y + s(32), label, size, detail);
+                    lead + label
+                } else {
+                    lead
+                };
+                shared_chip(pixmap, chip_x, y + s(31), self.scale, warning);
+            } else {
+                line(pixmap, &status, lead, y + s(25), room, size, detail);
+                if row.shared {
+                    shared_chip(
+                        pixmap,
+                        lead + status_width + s(7),
+                        y + s(24),
+                        self.scale,
+                        warning,
+                    );
+                }
+            }
             y += s(Self::ROW_HEIGHT);
         }
-        if list.hidden > 0 {
+        if self.hidden > 0 {
             line(
                 pixmap,
-                &format!("+{} more", list.hidden),
-                s(18),
+                &format!("+{} more", self.hidden),
+                lead,
                 y,
-                w - s(36),
-                s(11),
+                room,
+                size,
                 SECONDARY,
             );
         }
@@ -436,16 +697,30 @@ impl PartialEq for Thumbnail {
 impl Eq for Thumbnail {}
 
 #[derive(PartialEq, Eq)]
+enum Route {
+    None,
+    Inline(i32),
+    Row(i32),
+    Stacked,
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct Card {
     scale: u32,
     row: Row,
-    opacity: u8,
     quiet: u8,
-    thumbnail: Option<Thumbnail>,
-    body_height: i32,
+    above: bool,
+    route: Route,
+    value_x: i32,
+    thumbnail: Option<(Thumbnail, i32, i32)>,
 }
 
 impl Card {
+    const HEADER: i32 = 46;
+    const ROW_TOP: i32 = 7;
+    const ROW_STEP: i32 = 18;
+    const ACTION_TOP: i32 = Self::ROW_TOP + 3 * Self::ROW_STEP;
+
     pub(super) fn layout(
         label: ActivityRect,
         work: ActivityRect,
@@ -456,192 +731,337 @@ impl Card {
     ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
         let width = s(310).min(work.width as i32);
-        let body_height = s(if row.detail.is_empty() && !row.shared {
-            113
-        } else {
-            134
-        });
-        let extra = s(117);
-        let thumbnail = thumbnail.filter(|_| body_height + extra <= work.height as i32);
-        let height = body_height + thumbnail.as_ref().map_or(0, |_| extra);
-        // Fade with the cursor, but keep the backing near 89% so desktop text
-        // does not compete with the card's small status text.
-        let opacity = 255 - (255 - cursor_opacity) / 11;
-        if width < s(120) || height > work.height as i32 {
+        if width < s(120) {
             return None;
         }
-        // The name lives in the tag. Touch its edge when placement has room.
-        let below = label.y + label.height as i32 - s(1);
-        let bottom = work.y + work.height as i32;
-        let y = if below + height <= bottom {
-            below
+        let lead = s(14);
+        let size = s(11);
+        let right = width - lead;
+        let headings = ["Intent", "Window", "App", "Last action"];
+        let value_x = lead
+            + s(12)
+            + headings
+                .map(|name| text_width(name, size))
+                .into_iter()
+                .max()?;
+        let route = if row.shared {
+            let chip = chip_width(scale);
+            let inline_x = value_x + text_width(Self::action(&row), size) + s(7);
+            let route_x = value_x.min(right - chip);
+            if inline_x + chip <= right {
+                Route::Inline(inline_x)
+            } else if route_x >= lead + text_width("Route", size) + s(7) {
+                Route::Row(route_x)
+            } else {
+                Route::Stacked
+            }
         } else {
-            label.y - height + s(1)
+            Route::None
+        };
+        let row_bottom = Self::last_row(&row, &route);
+        let text_height = s(Self::HEADER) + s(row_bottom + 20);
+        let image_top = s(Self::HEADER) + s(row_bottom + 40);
+        let image_overhead = image_top + s(10);
+        let image_size = |thumb: &Thumbnail, room: i32| {
+            let (iw, ih) = match thumb {
+                Thumbnail::Pending => (16.0, 9.0),
+                Thumbnail::Ready(image) => (f64::from(image.width()), f64::from(image.height())),
+            };
+            let max_h = (room - image_overhead).min(s(110));
+            let fit = (f64::from(width - 2 * lead) / iw).min(f64::from(max_h) / ih);
+            let (w, h) = ((iw * fit).round() as i32, (ih * fit).round() as i32);
+            (w > 0 && h > 0).then_some((w, h))
+        };
+        let above_edge = label.y - s(6);
+        let below_edge = label.y + label.height as i32 + s(6);
+        let bottom = work.y + work.height as i32;
+        let above_room = above_edge - work.y;
+        let below_room = bottom - below_edge;
+        let desired = thumbnail
+            .as_ref()
+            .and_then(|thumb| image_size(thumb, work.height as i32))
+            .map_or(text_height, |(_, h)| image_overhead + h);
+        let above = below_room < desired && above_room > below_room;
+        let room = if above { above_room } else { below_room };
+        if room < text_height {
+            return None;
+        }
+        let thumbnail = thumbnail.and_then(|thumb| {
+            let (w, h) = image_size(&thumb, room)?;
+            Some((thumb, w, h))
+        });
+        let height = thumbnail
+            .as_ref()
+            .map_or(text_height, |(_, _, h)| image_overhead + h);
+        let y = if above {
+            above_edge - height
+        } else {
+            below_edge
         };
         Some((
             rect(
                 label.x.clamp(work.x, work.x + work.width as i32 - width),
-                y.clamp(work.y, bottom - height),
+                y,
                 width,
                 height,
             )?,
             Self {
                 scale,
                 row,
-                opacity,
                 quiet: 255 - cursor_opacity.max(INACTIVE_OPACITY),
+                above,
+                route,
+                value_x,
                 thumbnail,
-                body_height,
             },
         ))
     }
 
-    pub(super) fn view(
-        &self,
-        full: ActivityRect,
-        label: ActivityRect,
-        amount: f64,
-    ) -> Option<View> {
-        let below = label.y + label.height as i32 - scaled(1, self.scale);
-        View::card(full, full.y < below, amount)
+    fn action(row: &Row) -> &str {
+        if row.action.is_empty() {
+            "No result yet"
+        } else {
+            &row.action
+        }
     }
 
+    fn last_row(row: &Row, route: &Route) -> i32 {
+        Self::ACTION_TOP
+            + match route {
+                Route::Row(_) => Self::ROW_STEP,
+                Route::Stacked => 2 * Self::ROW_STEP,
+                _ => 0,
+            }
+            + if row.detail.is_empty() {
+                0
+            } else {
+                Self::ROW_STEP
+            }
+    }
+
+    pub(super) fn view(&self, full: ActivityRect, sample: RevealFrame) -> Option<View> {
+        let mut view = View::card(full, self.above, sample)?;
+        if self.above {
+            view.header_y = full.height as i32 - scaled(Self::HEADER, self.scale);
+        }
+        Some(view)
+    }
+
+    #[cfg(test)]
     pub(super) fn paint(pixmap: &mut Pixmap, card: &Self) {
-        let s = |n| scaled(n, card.scale);
-        let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
-        let row = &card.row;
-        let quiet = f32::from(card.quiet) / f32::from(255 - INACTIVE_OPACITY);
-        let blend = |base: [u8; 4], target: [u8; 4]| {
-            std::array::from_fn(|i| {
-                (f32::from(base[i]) + (f32::from(target[i]) - f32::from(base[i])) * quiet).round()
-                    as u8
-            })
-        };
-        let primary = blend(TEXT, INACTIVE_TEXT);
-        let secondary = blend(SECONDARY, INACTIVE_SECONDARY);
-        panel(pixmap, w, h, card.scale, BORDER);
+        test_view(
+            pixmap,
+            card,
+            |bounds| card.view(bounds, RevealFrame::OPEN).unwrap(),
+            Self::paint_frame,
+        );
+    }
+
+    pub(super) fn paint_frame(
+        pixmap: &mut Pixmap,
+        card: &Self,
+        view: View,
+        foreground: &mut Pixmap,
+        clip: &mut Mask,
+    ) {
+        let w = view.bounds.width as i32;
+        let h = scaled(Self::HEADER, card.scale);
+        let panel = Panel::new(view, card.scale, h);
+        foreground.fill(Color::TRANSPARENT);
+        if view.foreground > 0 {
+            card.paint_header(foreground, w, view.header_y, panel.above);
+            if panel.body_height() > 0 {
+                card.paint_body(foreground, w, panel.body_source_y(), clip);
+            }
+        }
+        panel.backing(pixmap, clip, BODY_ALPHA);
+        panel.foreground(pixmap, foreground, clip, [view.foreground; 2], BORDER);
+    }
+
+    fn quiet_fraction(&self) -> f32 {
+        f32::from(self.quiet) / f32::from(255 - INACTIVE_OPACITY)
+    }
+
+    fn blend(&self, base: [u8; 4], target: [u8; 4]) -> [u8; 4] {
+        let quiet = self.quiet_fraction();
+        std::array::from_fn(|i| {
+            (f32::from(base[i]) + (f32::from(target[i]) - f32::from(base[i])) * quiet).round() as u8
+        })
+    }
+
+    fn paint_header(&self, pixmap: &mut Pixmap, w: i32, y: i32, above: bool) {
+        let s = |n| scaled(n, self.scale);
+        let row = &self.row;
+        let lead = s(23);
+        let right = w - s(14);
+        let title_size = s(13);
+        let detail_size = s(11);
+        let title = self.blend(TEXT, INACTIVE_TEXT);
+        let detail = self.blend(SECONDARY, INACTIVE_SECONDARY);
         fill(
             pixmap,
             s(13),
-            s(9),
-            s(3),
-            s(14),
-            blend(row.accent, row.quiet_accent()),
+            y + s(9),
+            s(4),
+            s(13),
+            self.blend(row.accent, row.quiet_accent()),
         );
-        let right = right_line(
+        let age_x = right_line(
             pixmap,
             &row.age_label(),
-            w - s(14),
-            s(10),
+            right,
+            y + s(8) + title_size - detail_size,
             s(68),
-            s(11),
-            secondary,
+            detail_size,
+            detail,
         );
-        let summary = row.pid.map_or_else(
-            || row.state.label().to_owned(),
-            |pid| format!("{} · Pi {pid}", row.state.label()),
-        );
-        text(
+        semibold(
             pixmap,
-            HudTextWeight::Semibold,
-            &summary,
-            s(23),
-            s(8),
-            right - s(30),
-            s(13),
-            primary,
+            &row.identity(),
+            lead,
+            y + s(8),
+            age_x - lead - s(4),
+            title_size,
+            title,
         );
-        fill(pixmap, s(13), s(28), w - s(26), 1, BORDER);
-        for (i, (heading, value, empty)) in [
+        line(
+            pixmap,
+            row.state.label(),
+            lead,
+            y + s(25),
+            right - lead,
+            detail_size,
+            detail,
+        );
+        fill(
+            pixmap,
+            s(14),
+            y + if above { s(1) } else { s(44) },
+            w - 2 * s(14),
+            1,
+            BORDER,
+        );
+    }
+
+    fn paint_body(&self, pixmap: &mut Pixmap, w: i32, y: i32, clip: &mut Mask) {
+        let s = |n| scaled(n, self.scale);
+        let row = &self.row;
+        let lead = s(14);
+        let size = s(11);
+        let right = w - lead;
+        let primary = self.blend(TEXT, INACTIVE_TEXT);
+        let secondary = self.blend(SECONDARY, INACTIVE_SECONDARY);
+        let warning = self.blend(SHARED, SHARED_QUIET);
+        let heading = |pixmap: &mut Pixmap, label: &str, top| {
+            line(
+                pixmap,
+                label,
+                lead,
+                y + s(top),
+                self.value_x - lead,
+                size,
+                secondary,
+            );
+        };
+        let mut top = Self::ROW_TOP;
+        for (label, value, empty) in [
             ("Intent", row.intent.as_str(), "Not set"),
             ("Window", row.title.as_str(), "Not observed"),
             ("App", row.app.as_str(), "Not observed"),
             ("Last action", row.action.as_str(), "No result yet"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = s(36 + i as i32 * 18);
-            line(pixmap, heading, s(14), y, s(62), s(11), secondary);
+        ] {
+            heading(pixmap, label, top);
             line(
                 pixmap,
                 if value.is_empty() { empty } else { value },
-                s(80),
-                y,
-                w - s(94),
-                s(11),
+                self.value_x,
+                y + s(top),
+                right - self.value_x,
+                size,
                 if value.is_empty() { secondary } else { primary },
             );
+            top += Self::ROW_STEP;
         }
-        if !row.detail.is_empty() {
-            if let Some(r) = rect(s(10), s(108), w - s(20), s(18)) {
-                rounded(pixmap, r, s(5), ROW, None);
+        match self.route {
+            Route::None => (),
+            Route::Inline(x) => {
+                shared_chip(pixmap, x, y + s(Self::ACTION_TOP - 1), self.scale, warning)
             }
-            line(
-                pixmap,
-                &row.detail,
-                s(15),
-                s(110),
-                w - s(30),
-                s(11),
-                primary,
-            );
-        } else if row.shared {
-            line(
-                pixmap,
-                "Shared input",
-                s(14),
-                s(110),
-                w - s(28),
-                s(11),
-                blend(SHARED, INACTIVE_SECONDARY),
-            );
-        }
-        if let Some(thumbnail) = &card.thumbnail {
-            let y = card.body_height;
-            let (left, top, width, height) = (s(12), y + s(16), w - s(24), s(89));
-            line(
-                pixmap,
-                "Last image",
-                left,
-                y - s(1),
-                width,
-                s(11),
-                secondary,
-            );
-            if let Some(bounds) = rect(left, top, width, height) {
-                rounded(pixmap, bounds, s(6), [9, 14, 24, 245], Some(BORDER));
-                let Thumbnail::Ready(image) = thumbnail else {
-                    return Self::fade(pixmap, card.opacity);
-                };
-                let iw = image.width() as f32;
-                let ih = image.height() as f32;
-                let fit = ((width - s(8)) as f32 / iw).min((height - s(8)) as f32 / ih);
-                let x = left as f32 + (width as f32 - iw * fit) / 2.0;
-                let y = top as f32 + (height as f32 - ih * fit) / 2.0;
-                pixmap.draw_pixmap(
-                    0,
-                    0,
-                    image.as_ref().as_ref(),
-                    &PixmapPaint {
-                        opacity: 1.0 - 0.38 * quiet,
-                        quality: FilterQuality::Bilinear,
-                        ..PixmapPaint::default()
-                    },
-                    Transform::from_scale(fit, fit).post_translate(x, y),
-                    None,
+            Route::Row(x) => {
+                heading(pixmap, "Route", top);
+                shared_chip(pixmap, x, y + s(top - 1), self.scale, warning);
+            }
+            Route::Stacked => {
+                heading(pixmap, "Route", top);
+                shared_chip(
+                    pixmap,
+                    lead,
+                    y + s(top + Self::ROW_STEP - 1),
+                    self.scale,
+                    warning,
                 );
             }
         }
-        Self::fade(pixmap, card.opacity);
+        let last = Self::last_row(row, &self.route);
+        if !row.detail.is_empty() {
+            let y = y + s(last);
+            if let Some(bounds) = rect(lead - s(4), y - s(2), w - 2 * (lead - s(4)), s(17)) {
+                rounded(pixmap, bounds, s(5), ROW);
+            }
+            line(pixmap, &row.detail, lead, y, w - 2 * lead, size, primary);
+        }
+        if let Some((thumbnail, width, height)) = &self.thumbnail {
+            line(
+                pixmap,
+                "Last image",
+                lead,
+                y + s(last + 24),
+                w - 2 * lead,
+                size,
+                secondary,
+            );
+            let bounds =
+                rect(lead, y + s(last + 40), *width, *height).expect("thumbnail dimensions");
+            self.paint_thumbnail(pixmap, clip, bounds, thumbnail);
+        }
     }
 
-    fn fade(pixmap: &mut Pixmap, opacity: u8) {
-        // Fade the already-composited card as a single premultiplied surface.
-        if opacity != 255 {
-            for channel in pixmap.data_mut() {
-                *channel = crate::overlay::fade_hud_channel(*channel, opacity);
-            }
+    fn paint_thumbnail(
+        &self,
+        pixmap: &mut Pixmap,
+        clip: &mut Mask,
+        bounds: ActivityRect,
+        thumbnail: &Thumbnail,
+    ) {
+        let radius = scaled(6, self.scale);
+        round_clip(clip, bounds, radius);
+        let (w, h) = (bounds.width as f32, bounds.height as f32);
+        let (x, y) = (bounds.x as f32, bounds.y as f32);
+        if let Some(r) = Rect::from_xywh(x, y, w, h) {
+            pixmap.fill_rect(
+                r,
+                &paint([28, 39, 56, 255]),
+                Transform::identity(),
+                Some(clip),
+            );
         }
+        if let Thumbnail::Ready(image) = thumbnail {
+            let (iw, ih) = (image.width() as f32, image.height() as f32);
+            let fit = (w / iw).min(h / ih);
+            pixmap.draw_pixmap(
+                0,
+                0,
+                image.as_ref().as_ref(),
+                &PixmapPaint {
+                    opacity: 1.0 - 0.38 * self.quiet_fraction(),
+                    quality: FilterQuality::Bilinear,
+                    ..PixmapPaint::default()
+                },
+                Transform::from_scale(fit, fit)
+                    .post_translate(x + (w - iw * fit) * 0.5, y + (h - ih * fit) * 0.5),
+                Some(clip),
+            );
+        }
+        outline(pixmap, bounds, radius, BORDER, clip);
     }
 }
