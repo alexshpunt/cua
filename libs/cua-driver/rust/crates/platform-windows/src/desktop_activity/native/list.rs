@@ -5,7 +5,6 @@ use super::interaction::{self, Press};
 use super::motion::{Reveal, View};
 use super::paint::{self, Feedback, List, Row, State};
 use super::{monitor, scaled, Monitor, Placement};
-use cursor_overlay::activity::ActivityRect;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;

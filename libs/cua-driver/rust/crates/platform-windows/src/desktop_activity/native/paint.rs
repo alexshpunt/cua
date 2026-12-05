@@ -249,7 +249,7 @@ impl Panel {
             edge - depth
         };
         let shade = |alpha| {
-            let rgba = |[r, g, b]| Color::from_rgba8(r, g, b, alpha);
+            let rgba = |[r, g, b]: [u8; 3]| Color::from_rgba8(r, g, b, alpha);
             let mut backing = paint([SURFACE[0], SURFACE[1], SURFACE[2], alpha]);
             if let Some(shadow) = LinearGradient::new(
                 Point::from_xy(0.0, inner as f32),
