@@ -16,7 +16,7 @@ The native macOS desktop matrix was not rerun for this build.
 
 ## Persistent desktop cursor
 
-On eligible direct Windows Pi connections, `CUA_PERSISTENT_DESKTOP_CURSOR=1` gives the elected desktop activity renderer exclusive cursor ownership. It uses the Cua cursor theme, carries the most recent confirmed native click, drag or scroll point, and follows the centre of a verified window before the first pointer point. If that window is minimized, closed or no longer valid, the last point stays visible within the monitor work area. The renderer reasserts the cursor above other application windows without taking focus. Its HWND stays passive and excluded from capture. The cursor does not appear on the UAC or lock-screen desktop. The native operation schema advertises `status_update`; connections without the option keep the existing presentation path.
+On eligible direct Windows Pi connections, `CUA_PERSISTENT_DESKTOP_CURSOR=1` gives the elected desktop activity renderer exclusive cursor ownership. It uses the Cua cursor theme, rests at the exact confirmed native click, drag or scroll point on a connected display, and follows the centre of a verified window before the first pointer point. If that window is minimized, closed or no longer valid, the last point stays visible within the monitor work area. The renderer reasserts the cursor above other application windows without taking focus. Its HWND stays passive and excluded from capture. The cursor does not appear on the UAC or lock-screen desktop. The native operation schema advertises `status_update`; connections without the option keep the existing presentation path.
 
 ## Input
 

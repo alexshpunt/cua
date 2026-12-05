@@ -102,12 +102,27 @@ pub(super) struct PersistentCursor {
     pub(super) window: Option<Window>,
     // Published with the window identity so it survives renderer lease handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    window_point: Option<(i32, i32)>,
+    window_point: Option<RestingPoint>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RestingPoint {
+    Exact((i32, i32)),
+    LastWindow((i32, i32)),
+}
+
+impl RestingPoint {
+    fn position(self) -> (i32, i32) {
+        match self {
+            Self::Exact(point) | Self::LastWindow(point) => point,
+        }
+    }
 }
 
 impl PersistentCursor {
-    fn resting_point(&self) -> Option<(i32, i32)> {
-        self.pointer.or(self.window_point)
+    fn resting_point(&self) -> Option<RestingPoint> {
+        self.pointer.map(RestingPoint::Exact).or(self.window_point)
     }
     pub(super) fn activity_age(&self, now: u64) -> (u64, bool) {
         let age = now.saturating_sub(self.last_activity_ms);
@@ -229,15 +244,20 @@ impl Session {
         {
             return false;
         }
-        let Some(point) = cursor.window.as_ref().and_then(resolve) else {
+        let next = cursor.window.as_ref().and_then(resolve).map_or_else(
             // The window can be minimized, destroyed or replaced. Keep its last
             // verified desktop point; no new window inherits the old binding.
-            return false;
-        };
-        if cursor.window_point == Some(point) {
+            || {
+                cursor
+                    .window_point
+                    .map(|point| RestingPoint::LastWindow(point.position()))
+            },
+            |point| Some(RestingPoint::Exact(point)),
+        );
+        if cursor.window_point == next {
             return false;
         }
-        cursor.window_point = Some(point);
+        cursor.window_point = next;
         true
     }
 
@@ -751,12 +771,22 @@ mod tests {
             Some((120, 45))
         }));
         assert!(session.refresh_window_point(5, |_| Some((170, 45))));
-        assert!(!session.refresh_window_point(6, |_| None));
-        let snapshot = serde_json::to_string(&session.project(6)).unwrap();
+        assert_eq!(
+            session.project(5).cursor.unwrap().resting_point(),
+            Some(RestingPoint::Exact((170, 45)))
+        );
+        assert!(session.refresh_window_point(6, |_| None));
+        assert!(!session.refresh_window_point(7, |_| None));
+        let snapshot = serde_json::to_string(&session.project(7)).unwrap();
         let other_renderer: Agent = serde_json::from_str(&snapshot).unwrap();
-        let cursor = other_renderer.cursor.unwrap();
-        assert_eq!(cursor.resting_point(), Some((170, 45)));
+        let mut cursor = other_renderer.cursor.unwrap();
+        assert_eq!(
+            cursor.resting_point(),
+            Some(RestingPoint::LastWindow((170, 45)))
+        );
         assert_eq!(cursor.last_activity_ms, 3);
+        cursor.pointer = Some((160, 40));
+        assert_eq!(cursor.resting_point(), Some(RestingPoint::Exact((160, 40))));
 
         assert!(!session.refresh_window_point(EXPIRE_MS + 3, |_| Some((500, 300))));
         assert!(session.project(EXPIRE_MS + 3).cursor.is_none());

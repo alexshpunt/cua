@@ -3,7 +3,9 @@
 
 //! Owner-thread presentation for the elected desktop worker.
 
-use super::{Action, Agent, Delivery, Location, PersistentCursor, Window, INACTIVE_MS};
+use super::{
+    Action, Agent, Delivery, Location, PersistentCursor, RestingPoint, Window, INACTIVE_MS,
+};
 use crate::activity::native::{
     create_protected_hud, exact_window_frame, flush_capture_exclusion, register_protected_hud_class,
 };
@@ -508,10 +510,36 @@ pub(super) fn window_center(window: &Window) -> Option<(i32, i32)> {
     ))
 }
 
-fn clamp_to_work_area((x, y): (i32, i32), work: ActivityRect) -> (i32, i32) {
+#[derive(Clone, Copy)]
+struct CursorArea {
+    bounds: ActivityRect,
+    scale: u32,
+}
+
+fn clamp_to_rect((x, y): (i32, i32), rect: ActivityRect) -> (i32, i32) {
     (
-        x.clamp(work.x, work.x + work.width as i32 - 1),
-        y.clamp(work.y, work.y + work.height as i32 - 1),
+        x.clamp(rect.x, rect.x + rect.width as i32 - 1),
+        y.clamp(rect.y, rect.y + rect.height as i32 - 1),
+    )
+}
+
+fn place_cursor(point: RestingPoint, display: Monitor) -> ((i32, i32), CursorArea) {
+    let pixel = point.position();
+    // A verified point on a connected display can lie in reserved space, e.g.
+    // over the taskbar. Only a lost window or missing display needs recovery.
+    let bounds = if matches!(point, RestingPoint::Exact(_))
+        && clamp_to_rect(pixel, display.screen) == pixel
+    {
+        display.screen
+    } else {
+        display.work
+    };
+    (
+        clamp_to_rect(pixel, bounds),
+        CursorArea {
+            bounds,
+            scale: display.scale,
+        },
     )
 }
 
@@ -542,14 +570,14 @@ impl PersistentMark {
         &mut self,
         row: &Agent,
         cursor: &PersistentCursor,
-        point: (i32, i32),
+        point: RestingPoint,
         now: u64,
         reduced: bool,
     ) -> bool {
-        let Some(destination_monitor) = monitor(point, MONITOR_DEFAULTTONEAREST) else {
+        let Some(destination_monitor) = monitor(point.position(), MONITOR_DEFAULTTONEAREST) else {
             return false;
         };
-        let destination = clamp_to_work_area(point, destination_monitor.work);
+        let (destination, destination_area) = place_cursor(point, destination_monitor);
         if self.generation != cursor.generation || reduced {
             self.generation = cursor.generation;
             self.from = destination;
@@ -559,18 +587,20 @@ impl PersistentMark {
             self.to = destination;
             self.since = now;
         }
-        let mut position = self.position(now);
-        let display = if position == destination {
-            destination_monitor
-        } else if let Some(display) = monitor(position, MONITOR_DEFAULTTONULL) {
-            display
+        let interpolated = self.position(now);
+        let (position, area) = if interpolated == destination {
+            (destination, destination_area)
+        } else if let Some(display) = monitor(interpolated, MONITOR_DEFAULTTONULL) {
+            let frame = match point {
+                RestingPoint::Exact(_) => RestingPoint::Exact(interpolated),
+                RestingPoint::LastWindow(_) => RestingPoint::LastWindow(interpolated),
+            };
+            place_cursor(frame, display)
         } else {
             // Missing monitor space is not a new destination. Do not glide through it.
             self.from = self.to;
-            position = self.to;
-            destination_monitor
+            (destination, destination_area)
         };
-        position = clamp_to_work_area(position, display.work);
         let (age, inactive) = cursor.activity_age(now);
         let fade = if reduced {
             FADE_MS
@@ -604,7 +634,7 @@ impl PersistentMark {
             state,
             session_fill_rgba(&row.id),
             opacity,
-            display,
+            area,
         ) else {
             return false;
         };
@@ -634,11 +664,10 @@ impl CursorGlyph {
         detail: String,
         color: [u8; 4],
         opacity: u8,
-        Monitor {
-            work: screen,
+        CursorArea {
+            bounds: screen,
             scale,
-            ..
-        }: Monitor,
+        }: CursorArea,
     ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
         let right = screen.x + screen.width as i32;
@@ -1073,9 +1102,8 @@ mod visual_proof {
                     "Inactive · 2m".into(),
                     session_fill_rgba(name),
                     INACTIVE_OPACITY,
-                    Monitor {
-                        work: screen,
-                        screen,
+                    CursorArea {
+                        bounds: screen,
                         scale,
                     },
                 )
@@ -1100,28 +1128,33 @@ mod visual_proof {
     }
 
     #[test]
-    fn points_from_removed_displays_or_reserved_space_fit_the_work_area() {
+    fn verified_hotspots_stay_exact_and_only_lost_points_use_the_work_area() {
         let screen = rect(-840, -320, 840, 620).unwrap();
         let work = rect(-816, -305, 800, 570).unwrap();
-        assert_eq!(clamp_to_work_area((-300, 289), work), (-300, 264));
-        assert_eq!(clamp_to_work_area((2560, -670), work), (-17, -305));
-        for (x, y) in [(-300, 289), (2560, -670), (-1000, 440)] {
-            let position = clamp_to_work_area((x, y), work);
+        for (point, expected, region) in [
+            (RestingPoint::Exact((-300, 289)), (-300, 289), screen),
+            (RestingPoint::LastWindow((-300, 289)), (-300, 264), work),
+            (RestingPoint::Exact((2560, -670)), (-17, -305), work),
+            (RestingPoint::LastWindow((-1000, 440)), (-816, 264), work),
+        ] {
+            let display = Monitor {
+                work,
+                screen,
+                scale: 150,
+            };
+            let (position, area) = place_cursor(point, display);
+            assert_eq!(position, expected);
             let (bounds, glyph) = CursorGlyph::layout_on(
                 position,
                 "Agent",
                 "4s ago".into(),
                 [90, 160, 223, 255],
                 255,
-                Monitor {
-                    work,
-                    screen,
-                    scale: 150,
-                },
+                area,
             )
             .unwrap();
-            assert!(work.contains(bounds));
-            assert_eq!((bounds.x + glyph.tip.0, bounds.y + glyph.tip.1), position);
+            assert!(region.contains(bounds));
+            assert_eq!((bounds.x + glyph.tip.0, bounds.y + glyph.tip.1), expected);
         }
     }
 
@@ -1168,9 +1201,8 @@ mod visual_proof {
                         detail.into(),
                         session_fill_rgba(name),
                         opacity,
-                        Monitor {
-                            work: screen,
-                            screen,
+                        CursorArea {
+                            bounds: screen,
                             scale,
                         },
                     )
