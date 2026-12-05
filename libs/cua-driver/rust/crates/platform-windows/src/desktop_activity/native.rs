@@ -1510,16 +1510,20 @@ mod visual_proof {
             })
             .expect("Opaque pointer body");
         assert_eq!(inactive.pixels()[body].alpha(), 255);
-        let dark_outline = |image: &Pixmap| {
-            image
+        // Existing shadow pixels can be dark in both states. Compare the same
+        // pixels over white: losing the halo alone can't make them darker.
+        let blue_over_white =
+            |pixel: &tiny_skia::PremultipliedColorU8| 255 - pixel.alpha() + pixel.blue();
+        assert!(
+            active
                 .pixels()
                 .iter()
-                .any(|pixel| pixel.alpha() >= 128 && pixel.blue() < pixel.alpha() / 2)
-        };
-        assert!(!dark_outline(&active));
-        assert!(
-            dark_outline(&inactive),
-            "The white rim remains legible over white content"
+                .zip(inactive.pixels())
+                .any(|(on, off)| {
+                    let off = blue_over_white(off);
+                    off <= 160 && blue_over_white(on).saturating_sub(off) >= 32
+                }),
+            "The inactive rim adds a visible dark edge over white content"
         );
     }
 
