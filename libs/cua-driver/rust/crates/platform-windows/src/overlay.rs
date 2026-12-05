@@ -760,9 +760,16 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
     let hwnd = hwnd.unwrap();
 
-    // Show without activation.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    // Persistent activity owns the only visible cursor. Keep this HWND
+    // hidden for the timing and message loop, and never install a z-order
+    // enforcer that would show it again on the first input tick.
+    if !cua_driver_core::desktop_activity::persistent_cursor_enabled() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let _ = Z_ORDER.set(WinZOrderEnforcer {
+            hwnd_isize: hwnd.0 as isize,
+        });
     }
 
     // Arm the render timer in the ACTIVE cadence (~125 Hz) so the very first
@@ -781,9 +788,6 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     OVERLAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
     *CMD_RX_WIN.lock().unwrap() = Some(rx);
     LAST_ZTICK.store(0, std::sync::atomic::Ordering::Relaxed);
-    let _ = Z_ORDER.set(WinZOrderEnforcer {
-        hwnd_isize: hwnd.0 as isize,
-    });
     cursor_hook::declare_cursor_hook_emitter();
 
     // Standard Win32 message loop.
@@ -1790,10 +1794,12 @@ impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for CaptureExclud
 
     fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<isize> {
         use cursor_overlay::capture_exclusion::ExclusionStart;
-        let hwnd = OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire);
-        if hwnd == 0 {
+        // The persistent renderer already verifies affinity before showing
+        // each HUD. A hidden message-loop HWND has no pixels to exclude.
+        let Some(overlay) = Z_ORDER.get() else {
             return ExclusionStart::NotPresent;
-        }
+        };
+        let hwnd = overlay.hwnd_isize;
         match set_capture_excluded(hwnd, true) {
             Ok(()) => ExclusionStart::Excluded {
                 method: CAPTURE_EXCLUSION_METHOD,
