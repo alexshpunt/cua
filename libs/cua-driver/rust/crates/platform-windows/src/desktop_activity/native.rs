@@ -9,7 +9,7 @@ use crate::activity::native::{
 };
 use crate::overlay::{WinSurface, WinZOrderEnforcer};
 use cua_driver_contract::activity_label_is_valid;
-use cursor_overlay::activity::{paint_hud_text, ActivityRect};
+use cursor_overlay::activity::{hud_text_width, paint_hud_tag, paint_hud_text, ActivityRect};
 use cursor_overlay::{
     paint_compiled_theme_with_tint, session_fill_rgba, CursorVisualState, ReducedMotion,
     ZOrderEnforcer,
@@ -602,29 +602,29 @@ impl PersistentMark {
             age.saturating_sub(INACTIVE_MS).min(FADE_MS)
         };
         let opacity = if inactive {
-            255 - (97 * fade / FADE_MS) as u8
+            255 - (59 * fade / FADE_MS) as u8
         } else {
             255
         };
         self.animating = position != self.to || (inactive && fade < FADE_MS);
-        let (name, pid) = cursor
+        let name = cursor
             .display
             .as_ref()
-            .map_or((row.label.as_str(), None), |id| {
-                (id.name.as_str(), Some(id.pi_pid))
-            });
-        let state = if inactive {
-            format!("Inactive · {}s", age / 1_000)
+            .map_or_else(|| row.label.as_str(), |display| display.name.as_str());
+        let seconds = age / 1_000;
+        let elapsed = if seconds < 60 {
+            format!("{seconds}s")
         } else {
-            format!("{}s since activity", age / 1_000)
+            format!("{}m", seconds / 60)
         };
-        let Some((bounds, glyph)) = CursorGlyph::layout(
-            position,
-            name,
-            pid.map_or(state.clone(), |pid| format!("{pid} · {state}")),
-            session_fill_rgba(&row.id),
-            opacity,
-        ) else {
+        let state = if inactive {
+            format!("Inactive · {elapsed}")
+        } else {
+            format!("{elapsed} ago")
+        };
+        let Some((bounds, glyph)) =
+            CursorGlyph::layout(position, name, state, session_fill_rgba(&row.id), opacity)
+        else {
             return false;
         };
         Hud::update(&mut self.hud, bounds, glyph, CursorGlyph::paint);
@@ -636,6 +636,7 @@ impl PersistentMark {
 struct CursorGlyph {
     tip: (i32, i32),
     label: (i32, i32, i32),
+    name_width: i32,
     flip_x: bool,
     flip_y: bool,
     name: String,
@@ -653,32 +654,68 @@ impl CursorGlyph {
         color: [u8; 4],
         opacity: u8,
     ) -> Option<(ActivityRect, Self)> {
-        let Monitor { screen, scale, .. } = monitor(POINT { x, y }, false)?;
+        let monitor = monitor(POINT { x, y }, false)?;
+        Self::layout_on((x, y), name, detail, color, opacity, monitor)
+    }
+
+    fn layout_on(
+        (x, y): (i32, i32),
+        name: &str,
+        detail: String,
+        color: [u8; 4],
+        opacity: u8,
+        Monitor { screen, scale, .. }: Monitor,
+    ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
         let right = screen.x + screen.width as i32;
         let bottom = screen.y + screen.height as i32;
         let flip_x = right - x < s(42);
         let flip_y = bottom - y < s(42);
-        let label_w = s(168).min(screen.width as i32);
-        let label_x = if right - x >= label_w + s(35) {
-            x + s(35)
-        } else {
-            x - label_w - s(12)
+        let gap = s(23);
+        let edge = s(5);
+        let detail_width = hud_text_width(&detail, s(11) as f32).ceil() as i32 + s(1);
+        let name_width =
+            (hud_text_width(name, s(13) as f32).ceil() as i32 + s(1)).clamp(s(11), s(132));
+        let padding = s(8) * 2 + s(7);
+        let desired = padding + name_width + detail_width;
+        let room_right = right - x - gap - edge;
+        let room_left = x - screen.x - gap - edge;
+        let use_right = room_right >= desired || (room_left < desired && room_right >= room_left);
+        let label_w = desired.min(if use_right { room_right } else { room_left });
+        let name_width = name_width.min(label_w - padding - detail_width);
+        if name_width < s(10) {
+            return None;
         }
-        .clamp(screen.x, right - label_w);
-        let label_y = if flip_y { y - s(30) } else { y + s(12) }
-            .clamp(screen.y, (bottom - s(30)).max(screen.y));
-        // A fixed-size surface can move across the monitor without replacing
-        // its HWND (and repeating the capture-exclusion composition barrier).
-        let width = s(260).min(screen.width as i32);
-        let height = s(96).min(screen.height as i32);
-        let left = (x - s(48)).min(label_x).clamp(screen.x, right - width);
-        let top = (y - s(48)).min(label_y).clamp(screen.y, bottom - height);
+        let label_x = if use_right {
+            x + gap
+        } else {
+            x - gap - label_w
+        };
+        let label_h = s(24);
+        if screen.height as i32 <= label_h + edge * 2 {
+            return None;
+        }
+        let label_y = if bottom - y >= label_h + s(17) + edge {
+            y + s(17)
+        } else {
+            y - label_h - s(7)
+        }
+        .clamp(screen.y + edge, bottom - label_h - edge);
+        // Keep a fixed surface across movement and label changes on one monitor.
+        let width = s(320).min(screen.width as i32);
+        let height = s(104).min(screen.height as i32);
+        let left = (x - s(48))
+            .min(label_x - edge)
+            .clamp(screen.x, right - width);
+        let top = (y - s(48))
+            .min(label_y - edge)
+            .clamp(screen.y, bottom - height);
         Some((
             rect(left, top, width, height)?,
             Self {
                 tip: (x - left, y - top),
                 label: (label_x - left, label_y - top, label_w),
+                name_width,
                 flip_x,
                 flip_y,
                 name: name.to_owned(),
@@ -693,33 +730,38 @@ impl CursorGlyph {
     fn paint(pixmap: &mut Pixmap, glyph: &Self) {
         let s = |n| scaled(n, glyph.scale);
         let (x, y, w) = glyph.label;
-        let faded = |[r, g, b, a]: [u8; 4]| {
-            [
-                r,
-                g,
-                b,
-                (u16::from(a) * u16::from(glyph.opacity) / 255) as u8,
-            ]
-        };
-        fill(pixmap, x, y, w, s(30), faded(BACKGROUND));
-        fill(pixmap, x, y, s(2), s(30), faded(glyph.color));
+        let opacity = f32::from(glyph.opacity) / 255.0;
+        let [r, g, b, _] = glyph.color;
+        if let Some(bounds) = Rect::from_xywh(x as f32, y as f32, w as f32, s(24) as f32) {
+            paint_hud_tag(
+                pixmap,
+                bounds,
+                glyph.scale as f32 / 100.0,
+                [r, g, b].map(|c| ((u16::from(c) * 62 + 255 * 38) / 100) as u8),
+                [r, g, b].map(|c| ((u16::from(c) * 57 + 18 * 43) / 100) as u8),
+                opacity,
+            );
+        }
+        let ink = 238 + (17.0 * opacity).round() as u8;
+        let text_x = x + s(8);
         line(
             pixmap,
             &glyph.name,
-            x + s(7),
-            y + s(1),
-            w - s(14),
-            s(12),
-            faded(TEXT),
+            text_x,
+            y + s(4),
+            glyph.name_width,
+            s(13),
+            [18, 24, 34, ink],
         );
+        let detail_x = text_x + glyph.name_width + s(7);
         line(
             pixmap,
             &glyph.detail,
-            x + s(7),
-            y + s(15),
-            w - s(14),
-            s(10),
-            faded(MUTED),
+            detail_x,
+            y + s(6),
+            x + w - s(8) - detail_x,
+            s(11),
+            [29, 38, 51, ink],
         );
         let heading = match (glyph.flip_x, glyph.flip_y) {
             (false, false) => 1.0,
@@ -1021,5 +1063,131 @@ fn fill(pixmap: &mut Pixmap, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
 fn line(pixmap: &mut Pixmap, text: &str, x: i32, y: i32, w: i32, size: i32, rgba: [u8; 4]) {
     if let Some(rect) = Rect::from_xywh(x as f32, y as f32, w as f32, (size + size / 3) as f32) {
         paint_hud_text(pixmap, text, rect, size as f32, rgba);
+    }
+}
+
+#[cfg(test)]
+mod visual_proof {
+    use super::*;
+    use std::path::PathBuf;
+    use tiny_skia::PixmapPaint;
+
+    #[test]
+    fn fits_tag_beside_hotspot_within_monitor_at_both_scales() {
+        let screen = rect(-840, -320, 840, 620).unwrap();
+        for scale in [100, 150] {
+            for ((x, y), name, left, above) in [
+                ((-800, -280), "I", false, false),
+                (
+                    (-45, -280),
+                    "An agent name that must fit beside the cursor",
+                    true,
+                    false,
+                ),
+                ((-43, 290), "Charlie", true, true),
+            ] {
+                let (bounds, glyph) = CursorGlyph::layout_on(
+                    (x, y),
+                    name,
+                    "Inactive · 2m".into(),
+                    session_fill_rgba(name),
+                    196,
+                    Monitor {
+                        work: screen,
+                        screen,
+                        scale,
+                    },
+                )
+                .unwrap();
+                assert!(screen.contains(bounds));
+                assert_eq!((bounds.x + glyph.tip.0, bounds.y + glyph.tip.1), (x, y));
+                let (tag_x, tag_y, width) = glyph.label;
+                let gap = scaled(23, scale);
+                assert_eq!(
+                    if left {
+                        glyph.tip.0 - tag_x - width
+                    } else {
+                        tag_x - glyph.tip.0
+                    },
+                    gap,
+                );
+                assert!(tag_x >= 0 && tag_x + width <= bounds.width as i32);
+                assert!(tag_y >= 0 && tag_y + scaled(24, scale) <= bounds.height as i32);
+                assert_eq!(tag_y < glyph.tip.1, above);
+            }
+        }
+    }
+
+    /// Paint only the cursor surface. This creates no HWND and opens no display.
+    #[test]
+    #[ignore = "manual offscreen PNG export for visual review"]
+    fn export_cursor_contact_sheet() {
+        let path = PathBuf::from(
+            std::env::var_os("CUA_CURSOR_PROOF_PNG").expect("Set an artifact destination"),
+        );
+        let mut sheet = Pixmap::new(1_048, 478).unwrap();
+        sheet.fill(Color::from_rgba8(16, 22, 33, 255));
+        for (row, scale) in [(0, 100), (1, 150)] {
+            let y = 16 + 231 * row;
+            for (column, (theme, background, foreground)) in [
+                ("Light background", [235, 239, 247, 255], [39, 54, 72, 255]),
+                ("Dark background", [32, 41, 58, 255], [226, 234, 246, 255]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 16 + 516 * column as i32;
+                fill(&mut sheet, x, y, 500, 215, background);
+                line(
+                    &mut sheet,
+                    &format!("{theme} · {scale}% DPI"),
+                    x + 15,
+                    y + 5,
+                    470,
+                    16,
+                    foreground,
+                );
+                let screen = rect(x, y, 500, 215).unwrap();
+                for ((dx, dy), (name, detail, opacity)) in
+                    [(42, 44), (186, 98), (83, 151)].into_iter().zip([
+                        ("Alpha", "2s ago", 255),
+                        ("Bravo", "15s ago", 255),
+                        ("Charlie", "Inactive · 2m", 196),
+                    ])
+                {
+                    let (bounds, glyph) = CursorGlyph::layout_on(
+                        (x + dx, y + dy),
+                        name,
+                        detail.into(),
+                        session_fill_rgba(name),
+                        opacity,
+                        Monitor {
+                            work: screen,
+                            screen,
+                            scale,
+                        },
+                    )
+                    .unwrap();
+                    let mut surface = Pixmap::new(bounds.width, bounds.height).unwrap();
+                    CursorGlyph::paint(&mut surface, &glyph);
+                    sheet.draw_pixmap(
+                        bounds.x,
+                        bounds.y,
+                        surface.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
+        image::save_buffer(
+            &path,
+            sheet.data(),
+            sheet.width(),
+            sheet.height(),
+            image::ColorType::Rgba8,
+        )
+        .expect("write the cursor contact sheet");
     }
 }

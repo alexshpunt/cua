@@ -14,6 +14,10 @@ Where upstream and the fork change the same behavior, this build keeps both:
 
 The native macOS desktop matrix was not rerun for this build.
 
+## Persistent desktop cursor
+
+On eligible direct Windows Pi connections, `CUA_PERSISTENT_DESKTOP_CURSOR=1` gives the elected desktop activity renderer exclusive cursor ownership. It uses the Cua cursor theme, carries the most recent confirmed native click, drag or scroll point, and uses the centre of a verified window before the first pointer point. The cursor uses a passive, capture-excluded HWND. The native operation schema advertises `status_update`; connections without the option keep the existing presentation path.
+
 ## Input
 
 - Held drag paths: a left-button stroke through up to 254 points, released at the end of the call. Interrupted paths report which points were delivered. This is what makes continuous brush strokes in Paint possible.

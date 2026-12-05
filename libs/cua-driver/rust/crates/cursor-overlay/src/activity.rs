@@ -509,6 +509,59 @@ fn caption(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, alpha: f32) {
     }
 }
 
+/// Measure text using the same advances as the HUD painter.
+pub fn hud_text_width(text: &str, size: f32) -> f32 {
+    text_width(text, size)
+}
+
+/// Paint a rounded HUD label with a soft shadow and one inset outline.
+pub fn paint_hud_tag(
+    pixmap: &mut Pixmap,
+    bounds: Rect,
+    scale: f32,
+    fill: [u8; 3],
+    edge: [u8; 3],
+    opacity: f32,
+) {
+    let radius = 7.0 * scale;
+    let draw = |pixmap: &mut Pixmap, bounds, radius, [r, g, b]: [u8; 3], alpha| {
+        if let Some(path) = rounded(bounds, radius) {
+            pixmap.fill_path(
+                &path,
+                &paint(r, g, b, alpha * opacity),
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    };
+    for (spread, alpha) in [(4.0, 0.04), (3.0, 0.06), (2.0, 0.10), (1.0, 0.14)] {
+        let spread = spread * scale;
+        if let Some(shadow) = Rect::from_xywh(
+            bounds.x() - spread,
+            bounds.y() + 2.0 * scale - spread,
+            bounds.width() + 2.0 * spread,
+            bounds.height() + 2.0 * spread,
+        ) {
+            draw(pixmap, shadow, radius + spread, [12, 19, 34], alpha);
+        }
+    }
+    draw(pixmap, bounds, radius, fill, 1.0);
+    if let Some(path) = rounded(bounds, radius) {
+        let [r, g, b] = edge;
+        pixmap.stroke_path(
+            &path,
+            &paint(r, g, b, 0.78 * opacity),
+            &Stroke {
+                width: scale.round().max(1.0),
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
 /// Paint one line in a HUD cell. Keep columns separate and indicate clipped text with an ellipsis.
 pub fn paint_hud_text(pixmap: &mut Pixmap, text: &str, bounds: Rect, size: f32, rgba: [u8; 4]) {
     let Some(font) = font() else {
