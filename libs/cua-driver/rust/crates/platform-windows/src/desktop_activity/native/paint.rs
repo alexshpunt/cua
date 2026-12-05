@@ -5,12 +5,15 @@
 
 use super::{fill, line, paint, rect, scaled};
 use cursor_overlay::activity::{ActivityRect, HudTextWeight};
-use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, Rect,
+    SpreadMode, Stroke, Transform,
+};
 
 const TEXT: [u8; 4] = [244, 247, 253, 255];
 const SECONDARY: [u8; 4] = [190, 204, 224, 255];
 const BORDER: [u8; 4] = [117, 139, 173, 174];
-const SURFACE: [u8; 4] = [15, 23, 38, 197];
+const SURFACE: [u8; 4] = [15, 23, 38, 234];
 const ROW: [u8; 4] = [127, 149, 187, 25];
 const CONTROL: [u8; 4] = [133, 158, 198, 50];
 const CONTROL_HOVER: [u8; 4] = [161, 185, 225, 96];
@@ -98,6 +101,16 @@ fn rounded(
     rgba: [u8; 4],
     border: Option<[u8; 4]>,
 ) {
+    draw_rounded(pixmap, bounds, radius, &paint(rgba), border);
+}
+
+fn draw_rounded(
+    pixmap: &mut Pixmap,
+    bounds: ActivityRect,
+    radius: i32,
+    fill: &Paint<'_>,
+    border: Option<[u8; 4]>,
+) {
     let (x, y, w, h) = (
         bounds.x as f32 + 0.5,
         bounds.y as f32 + 0.5,
@@ -120,13 +133,7 @@ fn rounded(
     p.quad_to(x, y, x + r, y);
     p.close();
     if let Some(path) = p.finish() {
-        pixmap.fill_path(
-            &path,
-            &paint(rgba),
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        pixmap.fill_path(&path, fill, FillRule::Winding, Transform::identity(), None);
         if let Some(border) = border {
             pixmap.stroke_path(
                 &path,
@@ -137,6 +144,32 @@ fn rounded(
             );
         }
     }
+}
+
+/// Shade inside the existing backing so decorative pixels never enlarge its hit region.
+fn panel(pixmap: &mut Pixmap, w: i32, h: i32, scale: u32, border: [u8; 4]) {
+    let depth = scaled(7, scale).min(h);
+    let mut backing = paint(SURFACE);
+    if let Some(shadow) = LinearGradient::new(
+        Point::from_xy(0.0, (h - depth) as f32),
+        Point::from_xy(0.0, h as f32),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(15, 23, 38, SURFACE[3])),
+            GradientStop::new(0.5, Color::from_rgba8(12, 19, 32, SURFACE[3])),
+            GradientStop::new(1.0, Color::from_rgba8(5, 9, 18, SURFACE[3])),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        backing.shader = shadow;
+    }
+    draw_rounded(
+        pixmap,
+        rect(0, 0, w, h).unwrap(),
+        scaled(11, scale),
+        &backing,
+        Some(border),
+    );
 }
 
 /// Measure the visible line with the same font and advances used by `line`.
@@ -257,13 +290,7 @@ impl List {
         } else {
             BORDER
         };
-        rounded(
-            pixmap,
-            rect(0, 0, w, h).unwrap(),
-            s(11),
-            SURFACE,
-            Some(border),
-        );
+        panel(pixmap, w, h, list.scale, border);
         if matches!(list.feedback, Feedback::Header | Feedback::Drag) {
             rounded(
                 pixmap,
@@ -406,8 +433,9 @@ impl Card {
         } else {
             134
         });
-        // Use the cursor's fade clock with a shallower fade for small status text.
-        let opacity = 255 - (255 - cursor_opacity) / 2;
+        // Fade with the cursor, but keep the backing near 89% so desktop text
+        // does not compete with the card's small status text.
+        let opacity = 255 - (255 - cursor_opacity) / 11;
         if width < s(120) || height > work.height as i32 {
             return None;
         }
@@ -438,13 +466,7 @@ impl Card {
         let s = |n| scaled(n, card.scale);
         let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
         let row = &card.row;
-        rounded(
-            pixmap,
-            rect(0, 0, w, h).unwrap(),
-            s(11),
-            SURFACE,
-            Some(BORDER),
-        );
+        panel(pixmap, w, h, card.scale, BORDER);
         fill(pixmap, s(13), s(9), s(3), s(14), row.accent);
         let right = right_line(
             pixmap,

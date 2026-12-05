@@ -1362,7 +1362,7 @@ mod visual_proof {
                 let list_bounds = rect(1170 - width, 108, width, expanded.height()).unwrap();
                 let list = raster(list_bounds, &|pixmap| List::paint(pixmap, &expanded));
                 assert_eq!(list.1.pixel(0, 0).unwrap().alpha(), 0);
-                assert!((191..=216).contains(&list.1.pixel(7, 42).unwrap().alpha()));
+                assert!((225..=235).contains(&list.1.pixel(7, 42).unwrap().alpha()));
                 let collapsed = List {
                     scale,
                     collapsed: true,
@@ -1417,15 +1417,15 @@ mod visual_proof {
                             Card::layout(label, work, scale, row.clone(), opacity).unwrap();
                         assert!(work.contains(card));
                         let painted = raster(card, &|pixmap| Card::paint(pixmap, &content));
-                        if opacity == 255 {
-                            assert!((191..=216).contains(
-                                &painted
-                                    .1
-                                    .pixel(card.width - 4, card.height / 2)
-                                    .unwrap()
-                                    .alpha()
-                            ));
-                        } else {
+                        let backing = painted.1.pixel(card.width - 4, card.height / 2).unwrap();
+                        let edge = painted.1.pixel(card.width / 2, card.height - 3).unwrap();
+                        assert!(
+                            (225..=235).contains(&backing.alpha()),
+                            "The card must mute busy content behind it, even when inactive"
+                        );
+                        assert_eq!(edge.alpha(), backing.alpha());
+                        assert!(edge.blue() < backing.blue(), "Soft shadow inside the panel");
+                        if opacity != 255 {
                             let (_, full) = Card::layout(label, work, scale, row, 255).unwrap();
                             let original = raster(card, &|pixmap| Card::paint(pixmap, &full));
                             assert!(
@@ -1433,7 +1433,7 @@ mod visual_proof {
                                 "No reserved footer on the inactive card"
                             );
                             for (actual, base) in painted.1.data().iter().zip(original.1.data()) {
-                                assert_eq!(*actual, ((u16::from(*base) * 204 + 127) / 255) as u8);
+                                assert_eq!(*actual, ((u16::from(*base) * 246 + 127) / 255) as u8);
                             }
                         }
                         cards.push(painted);
