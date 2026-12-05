@@ -46,10 +46,14 @@ enum HudLayer {
 const HUD_STACK: [HudLayer; 3] = [HudLayer::List, HudLayer::Card, HudLayer::Cursor];
 mod interaction;
 mod list;
+mod motion;
+#[cfg(test)]
+mod motion_proof;
 mod paint;
 mod placement;
 pub(crate) use interaction::is_control;
 use list::ListPlace;
+use motion::{Reveal, View};
 use paint::{Card, Feedback, List, Row, State};
 use placement::Placement;
 const TEXT: [u8; 4] = [237, 243, 251, 255];
@@ -59,7 +63,7 @@ const BACKGROUND: [u8; 4] = [20, 27, 39, 250];
 /// Win32 window and its premultiplied alpha surface. Both stay on the worker thread.
 struct Hud<T> {
     hwnd: HWND,
-    bounds: ActivityRect,
+    view: View,
     surface: WinSurface,
     content: T,
 }
@@ -90,36 +94,58 @@ impl<T: PartialEq> Hud<T> {
         paint: impl FnOnce(&mut Pixmap, &T),
         class: PCWSTR,
     ) {
-        if slot.as_ref().is_some_and(|hud| {
-            (hud.bounds.width, hud.bounds.height) != (bounds.width, bounds.height)
-        }) {
-            *slot = None;
-        }
-        if let Some(hud) = slot {
-            let redraw = hud.content != content;
-            if redraw {
-                hud.surface.pixmap.fill(Color::TRANSPARENT);
-                paint(&mut hud.surface.pixmap, &content);
-                hud.content = content;
-            }
-            let moved = hud.bounds != bounds;
-            if moved {
-                hud.surface.move_hud(bounds.x, bounds.y);
-                hud.bounds = bounds;
-            }
-            if (redraw || moved) && !unsafe { hud.surface.present_hud(hud.hwnd) } {
-                *slot = None;
-            }
-            return;
-        }
-        let Some(surface) = (unsafe {
+        Self::update_view(slot, View::full(bounds), content, paint, class);
+    }
+
+    fn update_view(
+        slot: &mut Option<Self>,
+        view: View,
+        content: T,
+        paint: impl FnOnce(&mut Pixmap, &T),
+        class: PCWSTR,
+    ) {
+        let bounds = view.bounds;
+        let allocate = || unsafe {
             WinSurface::create(
                 bounds.x,
                 bounds.y,
                 bounds.width as i32,
-                bounds.height as i32,
+                view.backing_height as i32,
             )
-        }) else {
+        };
+        if let Some(hud) = slot {
+            let resized = (hud.view.bounds.width, hud.view.backing_height)
+                != (bounds.width, view.backing_height);
+            if resized {
+                let Some(surface) = allocate() else {
+                    *slot = None;
+                    return;
+                };
+                hud.surface = surface;
+            }
+            let redraw = resized || hud.content != content;
+            if redraw {
+                hud.surface.pixmap.fill(Color::TRANSPARENT);
+                paint(&mut hud.surface.pixmap, &content);
+                hud.surface.upload_hud(view.body);
+                hud.content = content;
+            } else if hud.view.body != view.body {
+                let (header, alpha) = view
+                    .body
+                    .or(hud.view.body.map(|(header, _)| (header, 255)))
+                    .expect("list body changed");
+                hud.surface.tint_hud_body(header, alpha);
+            }
+            if redraw || hud.view != view {
+                hud.surface.move_hud(bounds.x, bounds.y);
+                hud.view = view;
+                if !hud.present() {
+                    *slot = None;
+                }
+            }
+            return;
+        }
+        let Some(surface) = allocate() else {
             return;
         };
         let Some(hwnd) = create_protected_hud(class, bounds) else {
@@ -127,16 +153,27 @@ impl<T: PartialEq> Hud<T> {
         };
         let mut hud = Self {
             hwnd,
-            bounds,
+            view,
             surface,
             content,
         };
         paint(&mut hud.surface.pixmap, &hud.content);
-        if unsafe { hud.surface.present_hud(hud.hwnd) } {
+        hud.surface.upload_hud(view.body);
+        if hud.present() {
             *slot = Some(hud);
         }
     }
 
+    fn present(&self) -> bool {
+        unsafe {
+            self.surface.present_hud_slice(
+                self.hwnd,
+                self.view.source_y,
+                self.view.bounds.height as i32,
+                self.view.opacity,
+            )
+        }
+    }
     fn show(&self, target: Option<u64>) {
         if target.is_some() {
             WinZOrderEnforcer {
@@ -278,7 +315,8 @@ impl Renderer {
         if interact {
             for press in events.presses {
                 if let Some(panel) = self.panel.as_ref().filter(|panel| panel.hwnd == press.hwnd) {
-                    self.placement.press(press, panel.bounds, &panel.content);
+                    self.placement
+                        .press(press, panel.view.bounds, &panel.content);
                 } else {
                     for mark in self.cursors.values_mut() {
                         mark.press(press);
@@ -296,6 +334,13 @@ impl Renderer {
             return;
         }
         self.last_render_at = now;
+        if pending_interaction
+            || self.motion_checked_at == 0
+            || now.saturating_sub(self.motion_checked_at) >= 1_000
+        {
+            self.motion_checked_at = now;
+            self.reduce_motion = reduce_motion_requested();
+        }
         let list_visible = rows.iter().any(|row| row.panel);
         let mut list_rows = rows
             .iter()
@@ -317,17 +362,23 @@ impl Renderer {
             .then_some(pointer)
             .flatten()
             .zip(self.panel.as_ref())
-            .map(|(position, panel)| (position, panel.hwnd, panel.bounds));
+            .map(|(position, panel)| (position, panel.hwnd, panel.view.bounds));
         let layout = (!list_rows.is_empty())
             .then(|| {
-                self.placement
-                    .layout(list_rows, controls, hover, &self.folder)
+                self.placement.layout(
+                    list_rows,
+                    controls,
+                    hover,
+                    &self.folder,
+                    (now, self.reduce_motion),
+                )
             })
             .flatten();
-        if let Some((bounds, panel)) = layout {
-            Hud::update_class(
+        self.animating = layout.is_some() && self.placement.animating(now);
+        if let Some((view, panel)) = layout {
+            Hud::update_view(
                 &mut self.panel,
-                bounds,
+                view,
                 panel,
                 List::paint,
                 interaction::CLASS,
@@ -376,12 +427,7 @@ impl Renderer {
             anchored.push((agent.id.as_str(), action, frame));
         }
         self.cues.retain(|id, _| used.contains(id.as_str()));
-        if self.motion_checked_at == 0 || now.saturating_sub(self.motion_checked_at) >= 1_000 {
-            self.motion_checked_at = now;
-            self.reduce_motion = reduce_motion_requested();
-        }
         let mut resting = HashSet::new();
-        self.animating = false;
         for row in rows.iter().filter(|row| row.active && row.point) {
             let Some(cursor) = &row.cursor else { continue };
             let Some(point) = cursor.resting_point() else {
@@ -815,11 +861,27 @@ const GLIDE_MS: u64 = 160;
 const FADE_MS: u64 = 450;
 const INACTIVE_OPACITY: u8 = 153;
 
+fn cursor_fade(age: u64, inactive: bool, reduced: bool) -> (u8, bool) {
+    if !inactive {
+        return (255, false);
+    }
+    let elapsed = if reduced {
+        FADE_MS
+    } else {
+        age.saturating_sub(INACTIVE_MS).min(FADE_MS)
+    };
+    (
+        255 - (u64::from(255 - INACTIVE_OPACITY) * elapsed / FADE_MS) as u8,
+        elapsed < FADE_MS,
+    )
+}
+
 #[derive(Default)]
 struct PersistentMark {
     hud: Option<Hud<CursorGlyph>>,
     card: Option<Hud<Card>>,
     expanded: bool,
+    reveal: Reveal,
     pressed: bool,
     generation: u64,
     from: (i32, i32),
@@ -840,8 +902,7 @@ impl PersistentMark {
     }
 
     fn position(&self, now: u64) -> (i32, i32) {
-        let t = (now.saturating_sub(self.since) as f64 / GLIDE_MS as f64).min(1.0);
-        let t = 1.0 - (1.0 - t).powi(3);
+        let t = motion::ease_out(now.saturating_sub(self.since), GLIDE_MS);
         let lerp =
             |from, to| (f64::from(from) + (f64::from(to) - f64::from(from)) * t).round() as i32;
         (lerp(self.from.0, self.to.0), lerp(self.from.1, self.to.1))
@@ -866,6 +927,7 @@ impl PersistentMark {
         if self.generation != cursor.generation {
             self.generation = cursor.generation;
             self.expanded = false;
+            self.reveal.snap(false);
             self.pressed = false;
             self.from = destination;
             self.to = destination;
@@ -892,22 +954,14 @@ impl PersistentMark {
             (destination, destination_area)
         };
         let (age, inactive) = cursor.activity_age(now);
-        let fade = if reduced {
-            FADE_MS
-        } else {
-            age.saturating_sub(INACTIVE_MS).min(FADE_MS)
-        };
-        let opacity = if inactive {
-            255 - (u64::from(255 - INACTIVE_OPACITY) * fade / FADE_MS) as u8
-        } else {
-            255
-        };
-        self.animating = position != self.to || (inactive && fade < FADE_MS);
+        let (opacity, fading) = cursor_fade(age, inactive, reduced);
+        let expanded = self.expanded || !controls;
+        let amount = self.reveal.sample(expanded, now, reduced || !controls);
+        self.animating = position != self.to || fading || self.reveal.animating(now);
         if self.pressed && !interaction::button_down() {
             self.pressed = false;
         }
         let card_row = row_content(row, now, private);
-        let expanded = self.expanded || !controls;
         let detail = if !expanded && !card_row.detail.is_empty() {
             card_row.detail.clone()
         } else if inactive {
@@ -932,7 +986,7 @@ impl PersistentMark {
             return false;
         };
         let (x, y, w) = glyph.label;
-        let card_layout = expanded
+        let card_layout = (amount > 0.0)
             .then(|| {
                 let display = monitor(position, MONITOR_DEFAULTTONEAREST)?;
                 let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, glyph.scale))?;
@@ -949,6 +1003,7 @@ impl PersistentMark {
                         .preview_revision
                         .map(|_| preview.unwrap_or(paint::Thumbnail::Pending)),
                 )
+                .and_then(|(full, card)| card.view(full, label, amount).map(|view| (view, card)))
             })
             .flatten();
         Hud::update_class(
@@ -958,14 +1013,8 @@ impl PersistentMark {
             CursorGlyph::paint,
             interaction::CLASS,
         );
-        if let Some((bounds, card)) = card_layout.filter(|_| self.hud.is_some()) {
-            Hud::update_class(
-                &mut self.card,
-                bounds,
-                card,
-                Card::paint,
-                interaction::CLASS,
-            );
+        if let Some((view, card)) = card_layout.filter(|_| self.hud.is_some()) {
+            Hud::update_view(&mut self.card, view, card, Card::paint, interaction::CLASS);
         } else {
             self.card = None;
         }
@@ -1367,6 +1416,7 @@ mod visual_proof {
                 let expanded = List {
                     scale,
                     collapsed: false,
+                    body: true,
                     feedback: Feedback::Toggle,
                     controls: true,
                     rows,
@@ -1383,6 +1433,7 @@ mod visual_proof {
                 let collapsed = List {
                     scale,
                     collapsed: true,
+                    body: false,
                     feedback: Feedback::Drag,
                     controls: true,
                     rows: Vec::new(),

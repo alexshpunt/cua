@@ -1004,6 +1004,11 @@ pub(crate) struct WinSurface {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn fade_hud_channel(channel: u8, alpha: u8) -> u8 {
+    ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
+}
+
+#[cfg(target_os = "windows")]
 impl WinSurface {
     pub(crate) unsafe fn create(virt_x: i32, virt_y: i32, w: i32, h: i32) -> Option<WinSurface> {
         use windows::Win32::Graphics::Gdi::*;
@@ -1053,17 +1058,53 @@ impl WinSurface {
         (self.virt_x, self.virt_y) = (x, y);
     }
 
-    /// Present a protected source-sized activity surface. Shares the cursor's DIB allocation and swizzle path.
+    /// Present a protected source-sized activity surface.
     pub(crate) unsafe fn present_hud(&mut self, hwnd: windows::Win32::Foundation::HWND) -> bool {
-        use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
-        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, BLENDFUNCTION, HDC};
-        use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+        self.upload_hud(None);
+        self.present_hud_slice(hwnd, 0, self.h, 255)
+    }
+
+    /// Cache the raster in the DIB. Moving, cropping and global opacity do not require a re-upload.
+    pub(crate) fn upload_hud(&mut self, body: Option<(i32, u8)>) {
+        let split = body.map_or(self.h, |(y, _)| y);
         self.swizzle_rect(DirtyRect {
             x0: 0,
             y0: 0,
             x1: self.w,
-            y1: self.h,
+            y1: split,
         });
+        if let Some((_, alpha)) = body {
+            self.tint_hud_body(split, alpha);
+        }
+    }
+
+    /// Only the list body needs a per-row alpha update; leave the header raster intact.
+    pub(crate) fn tint_hud_body(&mut self, start: i32, alpha: u8) {
+        let start = (start as usize) * self.w as usize * 4;
+        let src = self.pixmap.data();
+        // SAFETY: this live DIB owns w*h*4 bytes; only its owner thread accesses them.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, src.len()) };
+        for (src, dst) in src[start..]
+            .chunks_exact(4)
+            .zip(dst[start..].chunks_exact_mut(4))
+        {
+            let fade = |channel| fade_hud_channel(channel, alpha);
+            dst.copy_from_slice(&[fade(src[2]), fade(src[1]), fade(src[0]), fade(src[3])]);
+        }
+    }
+
+    /// Present a vertical slice of the existing DIB on the same protected HWND.
+    pub(crate) unsafe fn present_hud_slice(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+        source_y: i32,
+        height: i32,
+        opacity: u8,
+    ) -> bool {
+        use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, BLENDFUNCTION, HDC};
+        use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+        debug_assert!(source_y >= 0 && height > 0 && source_y + height <= self.h);
         let dc = GetDC(None);
         let result = UpdateLayeredWindow(
             hwnd,
@@ -1074,15 +1115,15 @@ impl WinSurface {
             }),
             Some(&SIZE {
                 cx: self.w,
-                cy: self.h,
+                cy: height,
             }),
             Some(HDC(self.hdc_mem as *mut _)),
-            Some(&POINT { x: 0, y: 0 }),
+            Some(&POINT { x: 0, y: source_y }),
             COLORREF(0),
             Some(&BLENDFUNCTION {
                 BlendOp: 0,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: opacity,
                 AlphaFormat: 1,
             }),
             ULW_ALPHA,

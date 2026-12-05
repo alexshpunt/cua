@@ -3,7 +3,7 @@
 
 //! Shared card and list paint. Geometry is in physical pixels after applying monitor DPI.
 
-use super::{fill, line, paint, rect, scaled};
+use super::{fill, line, motion::View, paint, rect, scaled, INACTIVE_OPACITY};
 use cursor_overlay::activity::{ActivityRect, HudTextWeight};
 use std::sync::Arc;
 use tiny_skia::{
@@ -78,9 +78,13 @@ impl Row {
         if self.state == State::Working {
             self.accent
         } else {
-            let [r, g, b, _] = self.accent;
-            [r / 3 + 62, g / 3 + 70, b / 3 + 81, 180]
+            self.quiet_accent()
         }
+    }
+
+    fn quiet_accent(&self) -> [u8; 4] {
+        let [r, g, b, _] = self.accent;
+        [r / 3 + 62, g / 3 + 70, b / 3 + 81, 180]
     }
 }
 
@@ -240,6 +244,7 @@ pub(super) fn chevron(
 pub(super) struct List {
     pub scale: u32,
     pub collapsed: bool,
+    pub body: bool,
     pub feedback: Feedback,
     pub controls: bool,
     pub rows: Vec<Row>,
@@ -265,11 +270,11 @@ impl List {
     pub(super) fn height(&self) -> i32 {
         let s = |n| scaled(n, self.scale);
         s(Self::HEADER)
-            + if self.collapsed {
-                0
-            } else {
+            + if self.body {
                 self.rows.len() as i32 * s(Self::ROW_HEIGHT)
                     + s(if self.hidden > 0 { 25 } else { 5 })
+            } else {
+                0
             }
     }
 
@@ -355,7 +360,7 @@ impl List {
                 TEXT,
             );
         }
-        if list.collapsed {
+        if !list.body {
             return;
         }
         let mut y = s(Self::HEADER);
@@ -435,6 +440,7 @@ pub(super) struct Card {
     scale: u32,
     row: Row,
     opacity: u8,
+    quiet: u8,
     thumbnail: Option<Thumbnail>,
     body_height: i32,
 }
@@ -483,25 +489,45 @@ impl Card {
                 scale,
                 row,
                 opacity,
+                quiet: 255 - cursor_opacity.max(INACTIVE_OPACITY),
                 thumbnail,
                 body_height,
             },
         ))
     }
 
+    pub(super) fn view(
+        &self,
+        full: ActivityRect,
+        label: ActivityRect,
+        amount: f64,
+    ) -> Option<View> {
+        let below = label.y + label.height as i32 - scaled(1, self.scale);
+        View::card(full, full.y < below, amount)
+    }
+
     pub(super) fn paint(pixmap: &mut Pixmap, card: &Self) {
         let s = |n| scaled(n, card.scale);
         let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
         let row = &card.row;
-        let inactive = row.state != State::Working;
-        let primary = if inactive { INACTIVE_TEXT } else { TEXT };
-        let secondary = if inactive {
-            INACTIVE_SECONDARY
-        } else {
-            SECONDARY
+        let quiet = f32::from(card.quiet) / f32::from(255 - INACTIVE_OPACITY);
+        let blend = |base: [u8; 4], target: [u8; 4]| {
+            std::array::from_fn(|i| {
+                (f32::from(base[i]) + (f32::from(target[i]) - f32::from(base[i])) * quiet).round()
+                    as u8
+            })
         };
+        let primary = blend(TEXT, INACTIVE_TEXT);
+        let secondary = blend(SECONDARY, INACTIVE_SECONDARY);
         panel(pixmap, w, h, card.scale, BORDER);
-        fill(pixmap, s(13), s(9), s(3), s(14), row.accent());
+        fill(
+            pixmap,
+            s(13),
+            s(9),
+            s(3),
+            s(14),
+            blend(row.accent, row.quiet_accent()),
+        );
         let right = right_line(
             pixmap,
             &row.age_label(),
@@ -568,7 +594,7 @@ impl Card {
                 s(110),
                 w - s(28),
                 s(11),
-                if inactive { secondary } else { SHARED },
+                blend(SHARED, INACTIVE_SECONDARY),
             );
         }
         if let Some(thumbnail) = &card.thumbnail {
@@ -598,7 +624,7 @@ impl Card {
                     0,
                     image.as_ref().as_ref(),
                     &PixmapPaint {
-                        opacity: if inactive { 0.62 } else { 1.0 },
+                        opacity: 1.0 - 0.38 * quiet,
                         quality: FilterQuality::Bilinear,
                         ..PixmapPaint::default()
                     },
@@ -614,7 +640,7 @@ impl Card {
         // Fade the already-composited card as a single premultiplied surface.
         if opacity != 255 {
             for channel in pixmap.data_mut() {
-                *channel = ((u16::from(*channel) * u16::from(opacity) + 127) / 255) as u8;
+                *channel = crate::overlay::fade_hud_channel(*channel, opacity);
             }
         }
     }

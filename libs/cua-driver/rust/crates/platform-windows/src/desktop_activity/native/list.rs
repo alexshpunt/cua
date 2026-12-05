@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Aleksandr Shpuntenko
 
 use super::interaction::{self, Press};
+use super::motion::{Reveal, View};
 use super::paint::{self, Feedback, List, Row, State};
-use super::{monitor, rect, Placement};
+use super::{monitor, Monitor, Placement};
 use cursor_overlay::activity::ActivityRect;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
@@ -19,15 +20,32 @@ pub(super) struct ListPlace {
     drag: Option<Drag>,
     toggle_press: bool,
     pending_origin: Option<(i32, i32)>,
+    reveal: Reveal,
+}
+
+pub(super) struct Frame {
+    pub now: u64,
+    pub reduced: bool,
+    pub controls: bool,
+    pub pointer: Option<(i32, i32)>,
+    pub button_down: bool,
+    pub hover: Option<(i32, i32)>,
 }
 
 impl ListPlace {
     pub(super) fn load(folder: &Path) -> Self {
+        Self::new(Placement::load(folder))
+    }
+
+    pub(super) fn new(state: Placement) -> Self {
+        let mut reveal = Reveal::default();
+        reveal.snap(!state.collapsed);
         Self {
-            state: Placement::load(folder),
+            state,
             drag: None,
             toggle_press: false,
             pending_origin: None,
+            reveal,
         }
     }
 
@@ -35,10 +53,13 @@ impl ListPlace {
         self.drag.is_some() || self.toggle_press
     }
 
+    pub(super) fn animating(&self, now: u64) -> bool {
+        self.reveal.animating(now)
+    }
+
     pub(super) fn cancel(&mut self) {
         self.drag = None;
         self.toggle_press = false;
-        self.pending_origin = None;
     }
 
     pub(super) fn press(&mut self, hit: Press, bounds: ActivityRect, content: &List) {
@@ -66,28 +87,61 @@ impl ListPlace {
         controls: bool,
         now_hover: Option<((i32, i32), HWND, ActivityRect)>,
         folder: &Path,
-    ) -> Option<(ActivityRect, List)> {
-        if !interaction::button_down() {
+        motion: (u64, bool),
+    ) -> Option<(View, List)> {
+        let pointer = self.drag.as_ref().and_then(|_| interaction::pointer());
+        let display = pointer
+            .or(self.pending_origin)
+            .and_then(|at| monitor(at, MONITOR_DEFAULTTONEAREST))
+            .or_else(|| self.state.monitor())?;
+        let hover = now_hover
+            .filter(|(at, hwnd, _)| interaction::hovered(*hwnd, *at))
+            .map(|((x, y), _, prior)| (x - prior.x, y - prior.y));
+        let (view, content, save) = self.layout_on(
+            &display,
+            rows,
+            Frame {
+                now: motion.0,
+                reduced: motion.1,
+                controls,
+                pointer,
+                button_down: self.gesture_active() && interaction::button_down(),
+                hover,
+            },
+        )?;
+        if save {
+            self.state.save(folder);
+        }
+        Some((view, content))
+    }
+
+    pub(super) fn layout_on(
+        &mut self,
+        display: &Monitor,
+        rows: Vec<Row>,
+        frame: Frame,
+    ) -> Option<(View, List, bool)> {
+        if !frame.button_down {
             self.toggle_press = false;
         }
-        let pointer = interaction::pointer();
         let moving = self
             .drag
             .as_ref()
-            .zip(pointer)
-            .map(|(drag, (x, y))| ((x, y), (x - drag.offset.0, y - drag.offset.1)));
-        let drag_finished = self.drag.is_some() && !interaction::button_down();
+            .zip(frame.pointer)
+            .map(|(drag, (x, y))| (x - drag.offset.0, y - drag.offset.1));
+        let drag_finished = self.drag.is_some() && !frame.button_down;
         let released_after_moving = drag_finished
             && self
                 .drag
                 .as_ref()
-                .zip(pointer)
+                .zip(frame.pointer)
                 .is_some_and(|(drag, at)| at != drag.start);
-        let next = moving.map(|(at, _)| at).or(self.pending_origin);
-        let display = next
-            .and_then(|at| monitor(at, MONITOR_DEFAULTTONEAREST))
-            .or_else(|| self.state.monitor())?;
         let collapsed = self.state.collapsed;
+        let amount = self.reveal.sample(
+            !collapsed,
+            frame.now,
+            frame.reduced || !frame.controls || self.drag.is_some(),
+        );
         let width = List::width(display.scale, display.work.width);
         if width < super::scaled(130, display.scale) {
             return None;
@@ -106,40 +160,44 @@ impl ListPlace {
         let mut content = List {
             scale: display.scale,
             collapsed,
-            controls,
+            body: amount > 0.0,
+            controls: frame.controls,
             feedback: Feedback::Rest,
-            rows: if collapsed {
-                Vec::new()
-            } else {
+            rows: if amount > 0.0 {
                 rows.into_iter().take(max_rows).collect()
+            } else {
+                Vec::new()
             },
             hidden,
             working,
             inactive,
             ended,
         };
+        let header = content.header(width).height as i32;
         if content.height() > display.work.height as i32 {
+            content.body = false;
+            content.rows.clear();
+        }
+        if header > display.work.height as i32 {
             return None;
         }
-        let existing = self.pending_origin.take();
-        let candidate = moving.map(|(_, origin)| origin).or(existing);
-        let bounds = self
-            .state
-            .bounds(&display, width, content.height(), candidate)?;
-        if existing.is_some() || released_after_moving {
-            self.state.remember(&display, bounds);
-            self.state.save(folder);
+        let height = View::list_height(header, content.height(), amount);
+        let candidate = moving.or(self.pending_origin);
+        let bounds = self.state.bounds(display, width, height, candidate)?;
+        let settled_toggle = self.pending_origin.is_some() && !self.reveal.animating(frame.now);
+        if settled_toggle {
+            self.pending_origin = None;
+        }
+        let save = released_after_moving || (settled_toggle && self.drag.is_none());
+        if save {
+            self.state.remember(display, bounds);
         }
         if drag_finished {
             self.drag = None;
         }
         content.feedback = if self.drag.is_some() {
             Feedback::Drag
-        } else if let Some(((x, y), hwnd, prior)) =
-            now_hover.filter(|(position, hwnd, _)| interaction::hovered(*hwnd, *position))
-        {
-            let _ = hwnd;
-            let local = (x - prior.x, y - prior.y);
+        } else if let Some(local) = frame.hover {
             if content
                 .toggle(width)
                 .is_some_and(|target| paint::contains(target, local))
@@ -153,6 +211,7 @@ impl ListPlace {
         } else {
             Feedback::Rest
         };
-        Some((rect(bounds.x, bounds.y, width, content.height())?, content))
+        let view = View::list(bounds, content.height(), header, amount);
+        Some((view, content, save))
     }
 }
