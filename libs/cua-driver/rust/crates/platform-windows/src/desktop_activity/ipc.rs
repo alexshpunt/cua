@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Aleksandr Shpuntenko
 
-//! One heartbeat file per process and one renderer lease per interactive desktop.
-//! These files contain visual metadata only and are never consulted for input.
+//! One heartbeat file per process and one renderer lease per protocol and interactive desktop.
+//! Legacy files can veto hit-testing, but never participate in election or authorize input.
 
 use super::*;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -21,10 +21,13 @@ const MAX_ROWS: usize = 128;
 const MAX_BYTES: u64 = 128 * 1024;
 const HEARTBEAT_MS: u64 = 500;
 const DESKTOP_REFRESH_MS: u64 = 70;
+const RENDERER_LOCK: &str = "renderer.lock";
 
 #[derive(Deserialize, Serialize)]
 struct Snapshot {
     seen: u64,
+    #[serde(default)]
+    hit_protocol: u8,
     rows: Vec<Agent>,
 }
 
@@ -70,7 +73,9 @@ impl Publications {
 }
 struct Publisher {
     id: String,
+    session: u32,
     folder: PathBuf,
+    legacy_folder: PathBuf,
     path: PathBuf,
     staging: PathBuf,
     publications: Mutex<Publications>,
@@ -85,7 +90,7 @@ fn now() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn folder() -> Option<PathBuf> {
+pub(super) fn interactive_session() -> Option<u32> {
     let desktop = crate::diagnostics::desktop_state();
     let session = desktop.session_id.filter(|id| *id != 0)?;
     if !desktop
@@ -111,19 +116,37 @@ fn folder() -> Option<PathBuf> {
     if !String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("WinSta0") {
         return None;
     }
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("Cua")
-            .join("desktop-activity-v1")
-            .join(session.to_string()),
+    Some(session)
+}
+
+fn folders(local_app_data: &Path, session: u32) -> (PathBuf, PathBuf) {
+    let cua = local_app_data.join("Cua");
+    let session = session.to_string();
+    (
+        cua.join("desktop-activity-v2").join(&session),
+        cua.join("desktop-activity-v1").join(session),
     )
+}
+
+fn try_renderer_lease(folder: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(RENDERER_LOCK))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 fn init() -> Option<Publisher> {
     if !cua_driver_core::desktop_activity::enabled() {
         return None;
     }
-    let folder = folder()?;
+    let session = interactive_session()?;
+    let local_app_data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    let (folder, legacy_folder) = folders(&local_app_data, session);
     fs::create_dir_all(&folder).ok()?;
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).ok()?;
@@ -141,7 +164,9 @@ fn init() -> Option<Publisher> {
         path: folder.join(format!("{id}.json")),
         staging: folder.join(format!("{id}.tmp")),
         id,
+        session,
         folder,
+        legacy_folder,
         publications: Mutex::default(),
         visible_here: AtomicBool::new(false),
         io: Mutex::default(),
@@ -149,17 +174,64 @@ fn init() -> Option<Publisher> {
     })
 }
 
-fn read_snapshot(path: &Path) -> Option<Snapshot> {
+fn read_snapshot<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut buffer = Vec::new();
-    File::open(path)
-        .ok()?
+    File::open(path)?
         .take(MAX_BYTES + 1)
-        .read_to_end(&mut buffer)
-        .ok()?;
+        .read_to_end(&mut buffer)?;
     if buffer.len() as u64 > MAX_BYTES {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversize snapshot",
+        ));
     }
-    serde_json::from_slice(&buffer).ok()
+    serde_json::from_slice(&buffer)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn is_snapshot(path: &Path) -> bool {
+    path.extension().and_then(|value| value.to_str()) == Some("json")
+}
+
+/// A live v1 publisher cannot yield interactive regions to the v2 input gate.
+/// Inspect only its liveness, never its rows, and never write in its namespace.
+fn legacy_clear(folder: &Path, observed: u64) -> bool {
+    let files = match fs::read_dir(folder) {
+        Ok(files) => files,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    match File::open(folder.join(RENDERER_LOCK)) {
+        // A held lease can outlast the heartbeat of a stalled renderer.
+        Ok(lease) if lease.try_lock_shared().is_ok() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    #[derive(Deserialize)]
+    struct Heartbeat {
+        seen: u64,
+    }
+    for file in files {
+        let Ok(file) = file else {
+            return false;
+        };
+        let path = file.path();
+        if !is_snapshot(&path) {
+            continue;
+        }
+        match file.file_type() {
+            Ok(kind) if !kind.is_file() => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+        match read_snapshot::<Heartbeat>(&path) {
+            Ok(heartbeat) if heartbeat.seen.abs_diff(observed) < STALE_MS => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 impl Publisher {
@@ -183,26 +255,29 @@ impl Publisher {
             let _ = fs::remove_file(&self.path);
             return Ok(());
         }
-        let data = serde_json::to_vec(&Snapshot { seen, rows })?;
+        let data = serde_json::to_vec(&Snapshot {
+            seen,
+            rows,
+            hit_protocol: 1,
+        })?;
         let mut file = File::create(&self.staging)?;
         file.write_all(&data)?;
         drop(file);
         fs::rename(&self.staging, &self.path)
     }
 
-    fn rows(&self, now: u64) -> Vec<Agent> {
+    fn rows(&self, now: u64) -> (Vec<Agent>, bool) {
         let mut rows = Vec::new();
+        let mut coordinated = legacy_clear(&self.legacy_folder, now);
         let Ok(files) = fs::read_dir(&self.folder) else {
-            return rows;
+            return (rows, false);
         };
         for file in files.flatten() {
             let path = file.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json")
-                || !file.file_type().is_ok_and(|kind| kind.is_file())
-            {
+            if !is_snapshot(&path) || !file.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
-            let Some(snapshot) = read_snapshot(&path) else {
+            let Ok(snapshot) = read_snapshot::<Snapshot>(&path) else {
                 continue;
             };
             let observed = now.max(self::now());
@@ -212,11 +287,15 @@ impl Publisher {
                 // Live publishers replace heartbeat files. Never remove our own
                 // or a newer one written between the read and cleanup.
                 if path != self.path
-                    && read_snapshot(&path).is_some_and(|current| current.seen == snapshot.seen)
+                    && read_snapshot::<Snapshot>(&path)
+                        .is_ok_and(|current| current.seen == snapshot.seen)
                 {
                     let _ = fs::remove_file(path);
                 }
                 continue;
+            }
+            if observed.saturating_sub(snapshot.seen) < STALE_MS && snapshot.hit_protocol != 1 {
+                coordinated = false;
             }
             for mut row in snapshot.rows.into_iter().take(2 * MAX_LOCAL) {
                 expire(&mut row, snapshot.seen, observed);
@@ -227,10 +306,31 @@ impl Publisher {
         }
         rows.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
         rows.truncate(MAX_ROWS);
-        rows
+        (rows, coordinated)
     }
 
-    fn run(&self, rx: mpsc::Receiver<()>) {
+    fn lookup(&self, expected: &private_pipe::Reference) -> Option<PrivateDetails> {
+        if cua_driver_core::human_stop::stopped() {
+            return None;
+        }
+        let state = self.publications.lock().ok()?;
+        let now = now();
+        let owner = state
+            .sessions
+            .values()
+            .find(|owner| private_pipe::current(&owner.row, now, expected))?;
+        let mut sample = owner.private.clone();
+        if sample
+            .typed
+            .as_ref()
+            .is_some_and(|typed| now >= typed.until)
+        {
+            sample.typed = None;
+        }
+        Some(sample)
+    }
+
+    fn run(&'static self, rx: mpsc::Receiver<()>) {
         let mut renderer: Option<super::native::Renderer> = None;
         let mut lease: Option<File> = None;
         let mut last_publish = 0;
@@ -239,6 +339,10 @@ impl Publisher {
         let mut last_scan = 0;
         let mut last_geometry = 0;
         let mut rows = Vec::new();
+        let mut coordinated = false;
+        let mut private = private_pipe::Cache::start(self.session, &self.id, move |expected| {
+            self.lookup(expected)
+        });
         loop {
             let interval = if renderer
                 .as_ref()
@@ -285,32 +389,30 @@ impl Publisher {
                 renderer = None;
                 lease = None;
                 rows.clear();
+                if let Some(cache) = &mut private {
+                    cache.clear();
+                }
                 last_scan = 0;
                 continue;
             }
             if lease.is_none() && now.saturating_sub(last_lease_attempt) >= 250 {
                 last_lease_attempt = now;
-                if let Ok(file) = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(self.folder.join("renderer.lock"))
-                {
-                    if file.try_lock().is_ok() {
-                        renderer = super::native::Renderer::new();
-                        if renderer.is_some() {
-                            lease = Some(file);
-                        }
+                if let Some(file) = try_renderer_lease(&self.folder) {
+                    renderer = super::native::Renderer::new(&self.folder, self.session);
+                    if renderer.is_some() {
+                        lease = Some(file);
                     }
                 }
             }
             if let Some(renderer) = &mut renderer {
                 if now.saturating_sub(last_scan) >= DESKTOP_REFRESH_MS {
-                    rows = self.rows(now);
+                    (rows, coordinated) = self.rows(now);
+                    if let Some(cache) = &mut private {
+                        cache.refresh(now, &rows);
+                    }
                     last_scan = now;
                 }
-                renderer.render(&rows, rows.iter().any(|row| row.panel), now);
+                renderer.render(&rows, coordinated, now, private.as_ref());
             }
         }
         // Drop every native surface before another process can acquire the lease.
@@ -326,6 +428,7 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
             generation: Some(_),
             ..
         } | Update::StatusUpdate { .. }
+            | Update::ClearStatus { .. }
     ) && !cua_driver_core::desktop_activity::persistent_cursor_enabled()
     {
         return Err("persistent_cursor_unavailable");
@@ -351,7 +454,10 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
     }
     let synchronous = matches!(
         update,
-        Update::Begin { .. } | Update::End { .. } | Update::Configure { .. }
+        Update::Begin { .. }
+            | Update::End { .. }
+            | Update::Configure { .. }
+            | Update::ClearStatus { .. }
     );
     let changed = state
         .sessions
@@ -366,6 +472,79 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
         let _ = publisher.wake.try_send(());
     }
     Ok(changed)
+}
+
+/// Route action details to the same persistent card. An explicitly scoped
+/// request never falls back to a standalone card when its generation is gone.
+pub(crate) fn present_transient(
+    owner: &str,
+    key: &str,
+    scope: Option<(u64, u64)>,
+    event: &cursor_overlay::activity::ActivityEvent,
+) -> Option<&'static str> {
+    use cursor_overlay::activity::{ActivityKind, ActivitySource, TTL_MS};
+    let publisher = PUBLISHER.get().and_then(Option::as_ref)?;
+    let mut state = publisher.publications.lock().ok()?;
+    let session = state.sessions.get_mut(owner)?;
+    let cursor = session
+        .row
+        .cursor
+        .as_ref()
+        .filter(|_| session.row.active && session.row.point)?;
+    // Older adapters do not tag the transient request; suppress the extra card
+    // but do not assign an uncorrelated private payload to this generation.
+    let Some((generation, sequence)) = scope else {
+        return Some("disabled");
+    };
+    if generation != cursor.generation || sequence < session.last_clear_sequence {
+        return Some("stale");
+    }
+    if event.generation <= session.transient_sequence {
+        return Some("stale");
+    }
+    session.transient_sequence = event.generation;
+    let now = now();
+    session.expire_anchor(now);
+    let status = if event.kind == ActivityKind::Clear {
+        session.clear_typed();
+        "cleared"
+    } else {
+        let typed = event.typed_text.as_deref().filter(|text| {
+            event.kind == ActivityKind::Action
+                && event.outcome.as_deref() == Some("delivered")
+                && cua_driver_contract::activity_label_is_valid(text, 200)
+                && crate::activity::event_allowed(&crate::activity::settings(key), event)
+                && event.source.as_ref().is_some_and(|source| {
+                    matches!(source, ActivitySource::Window { .. })
+                        && crate::activity::native::source_valid(source)
+                })
+        });
+        if let Some(text) = typed {
+            session.private.typed = Some(TypedCue {
+                until: now.saturating_add(TTL_MS.into()),
+                text: text.to_owned(),
+            });
+            session.revise_private();
+            "queued"
+        } else {
+            "disabled"
+        }
+    };
+    drop(state);
+    let _ = publisher.wake.try_send(());
+    Some(status)
+}
+
+pub(crate) fn clear_transient(owner: &str) {
+    let Some(publisher) = PUBLISHER.get().and_then(Option::as_ref) else {
+        return;
+    };
+    if let Ok(mut state) = publisher.publications.lock() {
+        if let Some(session) = state.sessions.get_mut(owner) {
+            session.clear_typed();
+        }
+    }
+    let _ = publisher.wake.try_send(());
 }
 
 pub(crate) fn end(owner: &str) {
@@ -437,6 +616,91 @@ fn note_physical_arrival(x: i32, y: i32, tolerance: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_lease_keeps_v2_passive_without_blocking_its_renderer_or_sharing_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let (folder, legacy_folder) = folders(temp.path(), 42);
+        assert!(legacy_clear(&legacy_folder, 0));
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&legacy_folder).unwrap();
+
+        // Simulate the old process holding the actual v1 interprocess lease.
+        let legacy = try_renderer_lease(&legacy_folder).unwrap();
+        let lease = try_renderer_lease(&folder).expect("v1 must not block v2 election");
+        assert!(try_renderer_lease(&folder).is_none());
+        let tick = now();
+        assert!(!legacy_clear(&legacy_folder, tick));
+        let path = legacy_folder.join("old.json");
+        let mut session = Session::new("new-agent".into());
+        session
+            .apply(
+                Update::Configure {
+                    label: "New agent".into(),
+                    panel: true,
+                    outline: false,
+                    point: true,
+                },
+                tick,
+            )
+            .unwrap();
+        session
+            .apply(
+                Update::Begin {
+                    intent: "Check a scratch window".into(),
+                    generation: Some(1),
+                },
+                tick,
+            )
+            .unwrap();
+        let row = session.project(tick);
+        let mut old_row = serde_json::to_value(&row).unwrap();
+        old_row["id"] = serde_json::json!("old-agent");
+        let old_bytes = serde_json::to_vec(&serde_json::json!({
+            "seen": tick,
+            "rows": [old_row],
+        }))
+        .unwrap();
+        fs::write(&path, &old_bytes).unwrap();
+
+        let publisher = Publisher {
+            id: "new".into(),
+            session: 42,
+            path: folder.join("new.json"),
+            staging: folder.join("new.tmp"),
+            folder,
+            legacy_folder,
+            publications: Mutex::default(),
+            visible_here: AtomicBool::new(false),
+            io: Mutex::default(),
+            wake: mpsc::sync_channel(1).0,
+        };
+        fs::write(
+            &publisher.path,
+            serde_json::to_vec(&Snapshot {
+                seen: tick,
+                hit_protocol: 1,
+                rows: vec![row],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (rows, interactive) = publisher.rows(tick);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "new-agent");
+        assert!(rows[0].active);
+        assert!(!interactive);
+        drop(legacy);
+        assert!(!legacy_clear(&publisher.legacy_folder, tick + STALE_MS - 1));
+        assert!(legacy_clear(&publisher.legacy_folder, tick + STALE_MS));
+        assert_eq!(
+            fs::read(path).unwrap(),
+            old_bytes,
+            "v2 must not alter v1 snapshots"
+        );
+        drop(lease);
+        assert!(try_renderer_lease(&publisher.folder).is_some());
+    }
 
     #[test]
     fn closing_a_transport_frees_its_slot_and_keeps_only_bounded_recent_activity() {

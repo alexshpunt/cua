@@ -161,6 +161,34 @@ impl ToolOutput for DesktopActivityOutput {
 }
 
 fn desktop_activity_schema() -> Value {
+    let window = json!({
+        "type":"object",
+        "description":"Exact native target lifetime for a desktop action.",
+        "required":["window_id","pid","identity"],
+        "additionalProperties":false,
+        "properties":{
+            "window_id":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION},
+            "pid":{"type":"integer","minimum":1,"maximum":u32::MAX},
+            "identity":{"type":"string","maxLength":128}
+        }
+    });
+    let kinds = json!([
+        "read",
+        "wait",
+        "click",
+        "drag",
+        "scroll",
+        "move_pointer",
+        "type",
+        "key",
+        "open",
+        "manage",
+        "browser",
+        "clipboard",
+        "files",
+        "record",
+        "other"
+    ]);
     // Keep tools/list provider-compatible. The tagged desktop activity input enforces
     // the required fields and allowed keys for each operation at dispatch.
     json!({
@@ -168,7 +196,7 @@ fn desktop_activity_schema() -> Value {
         "required":["operation"],
         "additionalProperties":false,
         "properties":{
-            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end","status_update"],"description":"Activity lifecycle or presentation update."},
+            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end","status_update","clear_status"],"description":"Activity lifecycle or presentation update."},
             "label":{"type":"string","minLength":1,"maxLength":48,"description":"Public name of the agent, shown on the desktop."},
             "generation":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Persistent lifecycle generation, strictly increasing between begins."},
             "sequence":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Strictly increasing status number within a generation."},
@@ -180,18 +208,29 @@ fn desktop_activity_schema() -> Value {
             "intent":{"type":"string","minLength":1,"maxLength":120,"description":"Describe the intended work without typed text, document content or secrets."},
             "outcome":{"type":"string","enum":["completed","refused","interrupted","unknown"],"description":"End state of the session or action."},
             "id":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Adapter action identifier scoped to this transport."},
-            "kind":{"type":"string","enum":["read","wait","click","drag","scroll","move_pointer","type","key","open","manage","browser","clipboard","files","record","other"],"description":"Action category. Do not include action arguments."},
+            "kind":{"type":"string","enum":kinds.clone(),"description":"Action category. Do not include action arguments."},
             "location":{"type":"string","enum":["desktop","browser","separate_desktop"],"description":"Desktop, browser, or separate desktop."},
             "delivery":{"type":"string","enum":["none","direct","unknown"],"description":"Known non-shared delivery route. Only native input can establish shared input."},
-            "window":{
+            "window":window.clone(),
+            "window_caption":{
                 "type":"object",
-                "description":"Exact native target lifetime for a desktop action.",
-                "required":["window_id","pid","identity"],
+                "description":"Already observed title and app for one exact window. Memory-only.",
+                "required":["target"],
                 "additionalProperties":false,
                 "properties":{
-                    "window_id":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION},
-                    "pid":{"type":"integer","minimum":1,"maximum":u32::MAX},
-                    "identity":{"type":"string","maxLength":128}
+                    "target":window,
+                    "title":{"type":"string","minLength":1,"maxLength":120},
+                    "app":{"type":"string","minLength":1,"maxLength":64}
+                }
+            },
+            "last_action":{
+                "type":"object",
+                "description":"Final normalized adapter receipt, not a record of action arguments.",
+                "required":["kind","receipt"],
+                "additionalProperties":false,
+                "properties":{
+                    "kind":{"type":"string","enum":kinds},
+                    "receipt":{"type":"string","enum":["delivered","refused","unknown","verified","observed","listed"]}
                 }
             }
         }
@@ -218,6 +257,8 @@ pub fn contracts() -> Vec<ToolContract> {
             "type":"object","required":["generation","kind"],"properties":{
                 "session":{"type":"string","description":"Public session label that owns the presented activity. Omit it to use the authenticated transport's implicit lifecycle session."},
                 "generation":{"type":"integer","minimum":1,"maximum":9007199254740991u64,"description":"Monotonically increasing publication number within the session. A generation not newer than the latest accepted one is reported as stale."},
+                "desktop_generation":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Exact persistent desktop generation that owns the transient detail. Never opens a standalone card."},
+                "desktop_sequence":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Desktop status sequence at the time of the cue. A clear revokes cues with earlier sequences."},
                 "kind":{"type":"string","enum":["overview","detail","inspect","verify","action","clear"],"description":"What the activity shows: overview, detail, inspect or verify for an observation, action for an operation that already ran, or clear to remove the visuals and invalidate older generations. clear takes no source, region, point or image."},
                 "source":{"type":"object","description":"Where the activity happened: a window (window_id, pid and identity) or a display (display), plus its bounds. Required unless kind is clear. A window source and a display source cannot be mixed.","required":["bounds"],"properties":{
                     "window_id":{"type":"integer","minimum":1,"maximum":9007199254740991u64,"description":"Window id, as returned by the window tools. Set it with pid and identity for a window source."},
@@ -238,6 +279,17 @@ pub fn contracts() -> Vec<ToolContract> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_wait_receipt_can_claim_verification() {
+        for (kind, expected) in [("wait", Ok(())), ("click", Err("invalid_activity_receipt"))] {
+            let input: crate::DesktopActivityInput = serde_json::from_value(json!({
+                "operation":"status_update", "generation":3, "sequence":4, "name":"Scratch", "pi_pid":24,
+                "last_action":{"kind":kind,"receipt":"verified"}
+            })).unwrap();
+            assert_eq!(input.validate_fields(), expected);
+        }
+    }
 
     fn configured_payload() -> Value {
         json!({"status":"configured","settings":{

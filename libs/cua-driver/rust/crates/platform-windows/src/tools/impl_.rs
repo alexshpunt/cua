@@ -1457,6 +1457,7 @@ pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
+    r.set_desktop_input_guard(crate::desktop_activity::suppress_hit_regions);
     let state = ToolState::new(Some(r.capture_service()));
     {
         let state = state.clone();

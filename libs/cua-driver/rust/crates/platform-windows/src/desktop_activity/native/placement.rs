@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Aleksandr Shpuntenko
+
+//! Only the shared list's position and collapsed state survive renderer handoff.
+
+use super::{monitor_info, rect, scaled, Monitor};
+use cursor_overlay::activity::ActivityRect;
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::path::Path;
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
+
+const MAX_SETTING_BYTES: u64 = 512;
+const STEPS: i32 = 10_000;
+const FILE: &str = "list-placement.v2";
+const STAGING: &str = "list-placement.v2.tmp";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Placement {
+    monitor: String,
+    x: u16,
+    y: u16,
+    pub collapsed: bool,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            monitor: String::new(),
+            x: STEPS as u16,
+            y: STEPS as u16,
+            collapsed: false,
+        }
+    }
+}
+
+impl Placement {
+    pub(super) fn load(folder: &Path) -> Self {
+        fn read(path: &Path) -> Option<Placement> {
+            let mut data = Vec::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(MAX_SETTING_BYTES + 1)
+                .read_to_end(&mut data)
+                .ok()?;
+            if data.len() as u64 > MAX_SETTING_BYTES {
+                return None;
+            }
+            let placement: Placement = serde_json::from_slice(&data).ok()?;
+            (i32::from(placement.x.max(placement.y)) <= STEPS && placement.monitor.len() <= 64)
+                .then_some(placement)
+        }
+        read(&folder.join(FILE)).unwrap_or_default()
+    }
+
+    pub(super) fn save(&self, folder: &Path) {
+        if let Ok(data) = serde_json::to_vec(self) {
+            let staging = folder.join(STAGING);
+            if std::fs::write(&staging, data).is_ok() {
+                let _ = std::fs::rename(staging, folder.join(FILE));
+            }
+        }
+    }
+
+    pub(super) fn monitor(&self) -> Option<Monitor> {
+        if !self.monitor.is_empty() {
+            let mut find = (self.monitor.as_str(), None);
+            unsafe extern "system" fn visit(
+                monitor: HMONITOR,
+                _: HDC,
+                _: *mut RECT,
+                data: LPARAM,
+            ) -> windows::core::BOOL {
+                let (name, found) = unsafe { &mut *(data.0 as *mut (&str, Option<Monitor>)) };
+                *found = monitor_info(monitor).filter(|m| &m.name == name);
+                windows::core::BOOL(i32::from(found.is_none()))
+            }
+            unsafe {
+                let _ = EnumDisplayMonitors(
+                    None,
+                    None,
+                    Some(visit),
+                    LPARAM((&mut find as *mut (&str, Option<Monitor>)) as isize),
+                );
+            }
+            if find.1.is_some() {
+                return find.1;
+            }
+        }
+        super::monitor((0, 0), MONITOR_DEFAULTTOPRIMARY)
+    }
+
+    pub(super) fn bounds(
+        &self,
+        monitor: &Monitor,
+        width: i32,
+        height: i32,
+        fresh_position: Option<(i32, i32)>,
+    ) -> Option<ActivityRect> {
+        let ((x, extent_x), (y, extent_y)) = ranges(monitor, width, height);
+        let (left, top) = fresh_position.map_or_else(
+            || {
+                (
+                    x + normalized_to_pixels(self.x, extent_x),
+                    y + normalized_to_pixels(self.y, extent_y),
+                )
+            },
+            |(left, top)| (left.clamp(x, x + extent_x), top.clamp(y, y + extent_y)),
+        );
+        rect(left, top, width, height)
+    }
+
+    pub(super) fn remember(&mut self, monitor: &Monitor, bounds: ActivityRect) {
+        let ((x, extent_x), (y, extent_y)) =
+            ranges(monitor, bounds.width as i32, bounds.height as i32);
+        self.monitor.clone_from(&monitor.name);
+        self.x = pixels_to_normalized(bounds.x - x, extent_x);
+        self.y = pixels_to_normalized(bounds.y - y, extent_y);
+    }
+}
+
+fn ranges(monitor: &Monitor, width: i32, height: i32) -> ((i32, i32), (i32, i32)) {
+    let r = monitor.work;
+    let margin = scaled(10, monitor.scale);
+    let axis = |origin: i32, extent: u32, length: i32| {
+        let free = (extent as i32 - length).max(0);
+        let pad = margin.min(free / 2);
+        (origin + pad, free - 2 * pad)
+    };
+    (axis(r.x, r.width, width), axis(r.y, r.height, height))
+}
+
+fn normalized_to_pixels(position: u16, extent: i32) -> i32 {
+    (i32::from(position) * extent + STEPS / 2) / STEPS
+}
+
+fn pixels_to_normalized(offset: i32, extent: i32) -> u16 {
+    if extent == 0 {
+        return (STEPS / 2) as u16;
+    }
+    ((offset.clamp(0, extent) * STEPS + extent / 2) / extent) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_clamps_to_the_new_work_area_and_keeps_collapse() {
+        let mut placement = Placement {
+            collapsed: true,
+            ..Default::default()
+        };
+        let old = Monitor {
+            work: rect(-1200, -180, 1200, 828).unwrap(),
+            screen: rect(-1200, -180, 1200, 900).unwrap(),
+            scale: 150,
+            name: "D1".into(),
+        };
+        let moved = placement
+            .bounds(&old, 546, 79, Some((-1137, -114)))
+            .unwrap();
+        placement.remember(&old, moved);
+        assert_eq!(placement.bounds(&old, 546, 79, None), Some(moved));
+        let dir = tempfile::tempdir().unwrap();
+        placement.save(dir.path());
+        let revived = Placement::load(dir.path());
+        assert!(revived.collapsed);
+        let changed = Monitor {
+            work: rect(0, 0, 640, 750).unwrap(),
+            screen: rect(0, 0, 640, 800).unwrap(),
+            scale: 100,
+            name: String::new(),
+        };
+        assert!(changed
+            .work
+            .contains(revived.bounds(&changed, 364, 53, None).unwrap()));
+    }
+}

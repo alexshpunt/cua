@@ -102,7 +102,7 @@ fn session_gate(key: &str) -> Result<Arc<Mutex<()>>, &'static str> {
         .clone())
 }
 
-fn event_allowed(settings: &VisualSettings, event: &ActivityEvent) -> bool {
+pub(crate) fn event_allowed(settings: &VisualSettings, event: &ActivityEvent) -> bool {
     settings.enabled()
         && if event.kind == ActivityKind::Action {
             match event.action.as_deref() {

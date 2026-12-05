@@ -259,6 +259,7 @@ impl DesktopLane {
         Ok(DesktopCall(Some(DesktopLease(Arc::new(HeldLane {
             state: self.state.clone(),
             gen,
+            _platform_guard: OnceLock::new(),
             _guard: guard,
         })))))
     }
@@ -272,6 +273,8 @@ impl DesktopLane {
 struct HeldLane {
     state: Arc<Mutex<LaneState>>,
     gen: u64,
+    // Dropped with the last desktop lease, including those held by late workers.
+    _platform_guard: OnceLock<Box<dyn Send + Sync>>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -1480,7 +1483,13 @@ pub struct ToolRegistry {
     /// belongs to; set by a platform whose windows can be hosted by another
     /// process.
     window_identity_resolver: Option<WindowIdentityResolver>,
+    desktop_input_guard: Option<fn() -> DesktopInputGuardFuture>,
 }
+
+/// Platform hold to acquire before a shared-desktop action invokes its first native operation.
+pub type DesktopInputGuardFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Box<dyn Send + Sync>>, ToolResult>> + Send>,
+>;
 
 /// Call arguments (carrying an `element_token`) -> the `(pid, window_id)` of
 /// the live snapshot that token names, or `None` when it is stale or unknown.
@@ -1574,6 +1583,7 @@ impl ToolRegistry {
             protected_resource_ownership,
             token_window_resolver: None,
             window_identity_resolver: None,
+            desktop_input_guard: None,
         }
     }
 
@@ -1587,6 +1597,11 @@ impl ToolRegistry {
     /// a manifest app grant matches the app rather than its shared host.
     pub fn set_window_identity_resolver(&mut self, resolver: WindowIdentityResolver) {
         self.window_identity_resolver = Some(resolver);
+    }
+
+    /// Install platform coordination for shared-desktop input, before any native hit test.
+    pub fn set_desktop_input_guard(&mut self, guard: fn() -> DesktopInputGuardFuture) {
+        self.desktop_input_guard = Some(guard);
     }
 
     /// The `(pid, window_id)` a live `element_token` in `args` names.
@@ -2692,7 +2707,12 @@ impl ToolRegistry {
         let pending_history = self
             .history
             .as_ref()
-            .filter(|_| resolved_name != crate::desktop_activity::TOOL)
+            .filter(|_| {
+                !matches!(
+                    resolved_name,
+                    crate::desktop_activity::TOOL | "present_agent_activity" | "set_agent_visuals"
+                )
+            })
             .and_then(|history| {
                 history.begin_action(resolved_name, &public_args, runtime_session.as_deref())
             });
@@ -2724,23 +2744,24 @@ impl ToolRegistry {
             None
         };
         // Other agents' driver processes on this desktop wait for the same action to finish.
-        let shared_input =
-            if requires_shared_input_lock(tool.def().read_only) && lane_refusal.is_none() {
-                match crate::input_lock::acquire().await {
-                    Ok(turn) => turn,
-                    Err(_) if crate::human_stop::stopped() => return crate::human_stop::refusal(),
-                    Err(message) => return ToolResult::error(message.clone()).with_structured(
-                        serde_json::json!({
-                            "status": "refused",
-                            "effect": "refused",
-                            "code": crate::input_lock::BUSY_CODE,
-                            "refusal": { "code": crate::input_lock::BUSY_CODE, "message": message },
-                        }),
-                    ),
+        let shared_input = if requires_shared_input_lock(resolved_name, tool.def().read_only)
+            && lane_refusal.is_none()
+        {
+            match crate::input_lock::acquire().await {
+                Ok(turn) => turn,
+                Err(_) if crate::human_stop::stopped() => return crate::human_stop::refusal(),
+                Err(message) => {
+                    return ToolResult::error(message.clone()).with_structured(serde_json::json!({
+                        "status": "refused",
+                        "effect": "refused",
+                        "code": crate::input_lock::BUSY_CODE,
+                        "refusal": { "code": crate::input_lock::BUSY_CODE, "message": message },
+                    }))
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let shared_input = shared_input.map(Arc::new);
         // Checked once the action holds its input lanes, so a read that
         // finished while it waited for them is seen.
@@ -2749,6 +2770,23 @@ impl ToolRegistry {
                 crate::ui_tree_revision::check(resolved_name, expected, &args).err()
             })
         });
+        let lane_refusal =
+            if let (None, Some(DesktopCall(Some(DesktopLease(held)))), Some(suppress)) = (
+                &lane_refusal,
+                &input_admission.desktop,
+                self.desktop_input_guard,
+            ) {
+                match suppress().await {
+                    Ok(Some(guard)) => {
+                        let _ = held._platform_guard.set(guard);
+                        None
+                    }
+                    Ok(None) => None,
+                    Err(refusal) => Some(refusal),
+                }
+            } else {
+                lane_refusal
+            };
         let pending_turn = should_record
             .then(|| {
                 // Use the same trusted identities the recording owner was minted from.
@@ -3860,9 +3898,14 @@ fn is_physical_desktop_action(tool: &str) -> bool {
         )
 }
 
-// Shared desktop users serialize every mutating tool across processes.
-fn requires_shared_input_lock(read_only: bool) -> bool {
+fn requires_shared_input_lock(tool: &str, read_only: bool) -> bool {
+    // These tools only change presentation. Clearing a card or disabling a
+    // visual must not wait behind another process's native input turn.
     !read_only
+        && !matches!(
+            tool,
+            crate::desktop_activity::TOOL | "set_agent_visuals" | "present_agent_activity"
+        )
 }
 
 fn requires_desktop_coordination(tool: &str, args: &Value, independent_lane: bool) -> bool {
@@ -7689,8 +7732,8 @@ resources:
             &foreground,
             true
         ));
-        assert!(super::requires_shared_input_lock(false));
-        assert!(!super::requires_shared_input_lock(true));
+        assert!(super::requires_shared_input_lock("click", false));
+        assert!(!super::requires_shared_input_lock("get_window_state", true));
     }
 
     #[test]
@@ -8169,6 +8212,25 @@ fn recording_args_for(tool_name: &str, args: &Value) -> Value {
 
 #[cfg(test)]
 mod native_presentation_privacy_tests {
+    #[test]
+    fn presentation_updates_do_not_wait_for_another_process_to_finish_input() {
+        for name in [
+            crate::desktop_activity::TOOL,
+            "set_agent_visuals",
+            "present_agent_activity",
+        ] {
+            let contract = cua_driver_contract::tool_contract(name).unwrap();
+            assert!(
+                !contract.annotations.read_only,
+                "{name} changes presentation"
+            );
+            assert!(
+                !super::requires_shared_input_lock(name, contract.annotations.read_only),
+                "{name} must not wait on shared input"
+            );
+        }
+    }
+
     #[test]
     fn recording_has_no_presentation_payload_even_if_the_caller_supplies_image_bytes() {
         let args = serde_json::json!({"generation":1,"kind":"overview","image":{"data":"private-preview-bytes","mime_type":"image/png"}});

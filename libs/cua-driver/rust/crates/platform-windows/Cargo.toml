@@ -57,6 +57,7 @@ windows = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_Graphics_OpenGL",
     "Win32_Security",
+    "Win32_Security_Authorization",
     # SaferCreateLevel / SaferComputeTokenFromLevel: derive the standard-user
     # token an elevated Driver uses to run isolated browsers.
     "Win32_Security_AppLocker",

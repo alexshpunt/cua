@@ -1,25 +1,34 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Aleksandr Shpuntenko
 
-//! Bounded presentation state. No input argument bodies or window titles enter it.
+//! Bounded presentation state. Sensitive fields are kept separate from disk snapshots.
 
 use cua_driver_contract::{
     DesktopActivityDelivery, DesktopActivityInput as Update, DesktopActivityKind,
-    DesktopActivityLocation, DesktopActivityOutcome, DesktopActivityWindow as Window,
+    DesktopActivityLastAction, DesktopActivityLocation, DesktopActivityOutcome,
+    DesktopActivityWindow as Window, DesktopActivityWindowCaption,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
 #[cfg(windows)]
+mod hit_gate;
+#[cfg(windows)]
 mod ipc;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+mod private_pipe;
+#[cfg(windows)]
 pub(crate) use self::ipc::{
-    apply, end, note_direct, note_drag_arrival, note_pointer_arrival, note_posted_pointer,
-    note_shared,
+    apply, clear_transient, end, note_direct, note_drag_arrival, note_pointer_arrival,
+    note_posted_pointer, note_shared, present_transient,
 };
+#[cfg(windows)]
+pub(crate) use hit_gate::suppress_hit_regions;
+#[cfg(windows)]
+pub(crate) use native::is_control as is_interactive_hud;
 
 const LIMIT: usize = 8;
 const RECENT_MS: u64 = 20_000;
@@ -100,6 +109,8 @@ pub(super) struct PersistentCursor {
     pub(super) display: Option<DisplayIdentity>,
     pub(super) pointer: Option<(i32, i32)>,
     pub(super) window: Option<Window>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) private_revision: Option<u64>,
     // Published with the window identity so it survives renderer lease handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_point: Option<RestingPoint>,
@@ -136,6 +147,35 @@ pub(super) struct DisplayIdentity {
     pub(super) pi_pid: u32,
 }
 
+/// Never embedded in a snapshot or any recorded result.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PrivateDetails {
+    pub(super) caption: Option<DesktopActivityWindowCaption>,
+    pub(super) last_action: Option<DesktopActivityLastAction>,
+    pub(super) typed: Option<TypedCue>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TypedCue {
+    pub(super) until: u64,
+    pub(super) text: String,
+}
+
+fn valid_caption(caption: DesktopActivityWindowCaption) -> Option<DesktopActivityWindowCaption> {
+    let target = &caption.target;
+    #[cfg(windows)]
+    if !crate::activity::native::same_window(target.window_id, target.pid, &target.identity) {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if cursor_overlay::activity::identity_property(&target.identity, target.pid).is_none() {
+        return None;
+    }
+    Some(caption)
+}
+
 struct Pending {
     action: Action,
     order: u64,
@@ -158,7 +198,11 @@ pub(super) struct Session {
     order: u64,
     latest_generation: u64,
     status_sequence: u64,
+    last_clear_sequence: u64,
     committed_point_order: u64,
+    private_revision: u64,
+    private: PrivateDetails,
+    transient_sequence: u64,
 }
 
 impl Session {
@@ -180,7 +224,32 @@ impl Session {
             order: 0,
             latest_generation: 0,
             status_sequence: 0,
+            last_clear_sequence: 0,
             committed_point_order: 0,
+            private_revision: 0,
+            private: PrivateDetails::default(),
+            transient_sequence: 0,
+        }
+    }
+
+    fn revise_private(&mut self) {
+        self.private_revision = self.private_revision.wrapping_add(1).max(1);
+        if let Some(cursor) = &mut self.row.cursor {
+            cursor.private_revision = (self.private.last_action.is_some()
+                || self.private.caption.is_some()
+                || self.private.typed.is_some())
+            .then_some(self.private_revision);
+        }
+    }
+
+    fn clear_private(&mut self) {
+        self.private = PrivateDetails::default();
+        self.revise_private();
+    }
+
+    fn clear_typed(&mut self) {
+        if self.private.typed.take().is_some() {
+            self.revise_private();
         }
     }
 
@@ -210,6 +279,7 @@ impl Session {
             );
         }
         self.row.active = false;
+        self.clear_private();
         self.row.intent.clear();
         self.row.cursor = None;
         self.add_recent(Kind::SessionEnded, outcome, now, false);
@@ -217,6 +287,22 @@ impl Session {
     }
 
     fn expire_anchor(&mut self, now: u64) {
+        if self
+            .row
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS)
+        {
+            self.clear_private();
+        } else if self
+            .private
+            .typed
+            .as_ref()
+            .is_some_and(|typed| now >= typed.until)
+        {
+            self.private.typed = None;
+            self.revise_private();
+        }
         if let Some(cursor) = &mut self.row.cursor {
             if now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS {
                 cursor.pointer = None;
@@ -282,6 +368,7 @@ impl Session {
                 self.row.outline = outline;
                 self.row.point = point;
                 if !point {
+                    self.clear_typed();
                     for pending in self.pending.values_mut() {
                         pending.action.position = None;
                         pending.action.position_frame = None;
@@ -301,6 +388,9 @@ impl Session {
                     }
                     self.latest_generation = generation;
                     self.status_sequence = 0;
+                    self.last_clear_sequence = 0;
+                    self.transient_sequence = 0;
+                    self.clear_private();
                     self.committed_point_order = 0;
                     self.row.cursor = Some(PersistentCursor {
                         generation,
@@ -308,6 +398,7 @@ impl Session {
                         display: None,
                         pointer: None,
                         window: None,
+                        private_revision: None,
                         window_point: None,
                     });
                 } else if self.latest_generation != 0 {
@@ -324,6 +415,8 @@ impl Session {
                 pi_pid,
                 intent,
                 window,
+                window_caption,
+                last_action,
             } => {
                 let Some(cursor) = &mut self.row.cursor else {
                     return Ok(false);
@@ -345,9 +438,37 @@ impl Session {
                 if let Some(intent) = intent {
                     self.row.intent = intent.trim().to_owned();
                 }
-                if window.is_some() && now.saturating_sub(cursor.last_activity_ms) < EXPIRE_MS {
-                    cursor.window = window;
+                if now.saturating_sub(cursor.last_activity_ms) < EXPIRE_MS {
+                    if window.is_some() {
+                        cursor.window = window;
+                    }
+                    if last_action.is_some() || window_caption.is_some() {
+                        if let Some(action) = last_action {
+                            self.private.last_action = Some(action);
+                        }
+                        if let Some(caption) = window_caption {
+                            self.private.caption = valid_caption(caption);
+                        }
+                        self.revise_private();
+                    }
                 }
+            }
+            Update::ClearStatus {
+                generation,
+                sequence,
+            } => {
+                if self
+                    .row
+                    .cursor
+                    .as_ref()
+                    .is_none_or(|cursor| cursor.generation != generation)
+                    || sequence <= self.status_sequence
+                {
+                    return Ok(false);
+                }
+                self.status_sequence = sequence;
+                self.last_clear_sequence = sequence;
+                self.clear_private();
             }
             Update::End { outcome } => {
                 return Ok(self.finish(outcome.into(), now));
@@ -542,6 +663,63 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[test]
+    fn private_fields_never_enter_a_snapshot_and_clear_blocks_late_updates() {
+        let mut session = persistent();
+        let mut update = status(1, 1, 100);
+        if let Update::StatusUpdate { last_action, .. } = &mut update {
+            *last_action = Some(DesktopActivityLastAction {
+                kind: DesktopActivityKind::Wait,
+                receipt: cua_driver_contract::DesktopActivityReceipt::Verified,
+            });
+        }
+        assert_eq!(session.apply(update.clone(), 4), Ok(true));
+        session.private.caption = Some(DesktopActivityWindowCaption {
+            target: session
+                .row
+                .cursor
+                .as_ref()
+                .unwrap()
+                .window
+                .as_ref()
+                .unwrap()
+                .clone(),
+            title: Some("PRIVATE_CAPTION_SENTINEL".into()),
+            app: None,
+        });
+        session.private.typed = Some(TypedCue {
+            until: 1500,
+            text: "PRIVATE_TYPED_SENTINEL".into(),
+        });
+        session.revise_private();
+        let visible = serde_json::to_string(&session.project(5)).unwrap();
+        assert!(!visible.contains("PRIVATE_"));
+        assert!(!visible.contains("verified"));
+        assert!(visible.contains("private_revision"));
+        assert_eq!(
+            session.apply(
+                Update::ClearStatus {
+                    generation: 1,
+                    sequence: 2
+                },
+                6
+            ),
+            Ok(true)
+        );
+        assert_eq!(session.apply(update, 7), Ok(false));
+        assert!(session
+            .project(7)
+            .cursor
+            .unwrap()
+            .private_revision
+            .is_none());
+        assert!(
+            session.private.caption.is_none()
+                && session.private.typed.is_none()
+                && session.private.last_action.is_none()
+        );
+    }
+
     fn active() -> Session {
         let mut session = Session::new("publisher".into());
         assert_eq!(
@@ -663,6 +841,8 @@ mod tests {
             name: "Scratch agent".into(),
             pi_pid: 800,
             intent: None,
+            window_caption: None,
+            last_action: None,
             window: Some(Window {
                 window_id,
                 pid: 72,

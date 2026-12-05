@@ -33,6 +33,14 @@ pub enum DesktopActivityInput {
         intent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         window: Option<DesktopActivityWindow>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_caption: Option<DesktopActivityWindowCaption>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_action: Option<DesktopActivityLastAction>,
+    },
+    ClearStatus {
+        generation: u64,
+        sequence: u64,
     },
     End {
         outcome: DesktopActivityOutcome,
@@ -106,6 +114,58 @@ pub struct DesktopActivityWindow {
     pub identity: String,
 }
 
+/// Caption already observed for an exact native window. Never a source of position or authority.
+#[derive(Clone, Serialize, Deserialize, JsonSchema, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopActivityWindowCaption {
+    pub target: DesktopActivityWindow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+}
+
+impl DesktopActivityWindowCaption {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=MAX_GENERATION).contains(&self.target.window_id)
+            || self.target.pid == 0
+            || self.target.identity.len() > 128
+        {
+            return Err("invalid_activity_window");
+        }
+        if self
+            .title
+            .as_deref()
+            .is_some_and(|title| !activity_label_is_valid(title, 120))
+            || self
+                .app
+                .as_deref()
+                .is_some_and(|app| !activity_label_is_valid(app, 64))
+        {
+            return Err("invalid_activity_caption");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopActivityReceipt {
+    Delivered,
+    Refused,
+    Unknown,
+    Verified,
+    Observed,
+    Listed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopActivityLastAction {
+    pub kind: DesktopActivityKind,
+    pub receipt: DesktopActivityReceipt,
+}
+
 /// Check that an activity label is nonblank, bounded, and safe to display as one line.
 pub fn activity_label_is_valid(value: &str, limit: usize) -> bool {
     !value.trim().is_empty()
@@ -127,11 +187,14 @@ impl DesktopActivityInput {
                 ..
             }
             | Self::StatusUpdate { generation, .. }
+            | Self::ClearStatus { generation, .. }
                 if !(1..=MAX_GENERATION).contains(generation) =>
             {
                 Err("invalid_activity_generation")
             }
-            Self::StatusUpdate { sequence, .. } if !(1..=MAX_GENERATION).contains(sequence) => {
+            Self::StatusUpdate { sequence, .. } | Self::ClearStatus { sequence, .. }
+                if !(1..=MAX_GENERATION).contains(sequence) =>
+            {
                 Err("invalid_activity_sequence")
             }
             Self::StatusUpdate { name, pi_pid, .. }
@@ -174,6 +237,22 @@ impl DesktopActivityInput {
                 || window.identity.len() > 128 =>
             {
                 Err("invalid_activity_window")
+            }
+            Self::StatusUpdate {
+                window_caption,
+                last_action,
+                ..
+            } => {
+                if let Some(caption) = window_caption {
+                    caption.validate()?;
+                }
+                if last_action.as_ref().is_some_and(|action| {
+                    action.receipt == DesktopActivityReceipt::Verified
+                        && action.kind != DesktopActivityKind::Wait
+                }) {
+                    return Err("invalid_activity_receipt");
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -362,6 +441,10 @@ pub struct PresentAgentActivityInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_sequence: Option<u64>,
     pub kind: AgentActivityKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AgentActivitySource>,
@@ -385,7 +468,16 @@ impl ToolInput for PresentAgentActivityInput {
         visual_schema(Self::TOOL_NAME)
     }
     fn validate(&self) -> Result<(), String> {
-        if !(1..=MAX_GENERATION).contains(&self.generation) {
+        if !(1..=MAX_GENERATION).contains(&self.generation)
+            || match (self.desktop_generation, self.desktop_sequence) {
+                (None, None) => false,
+                (Some(generation), Some(sequence)) => {
+                    !(1..=MAX_GENERATION).contains(&generation)
+                        || !(1..=MAX_GENERATION).contains(&sequence)
+                }
+                _ => true,
+            }
+        {
             return Err("invalid_generation".into());
         }
         if self.kind == AgentActivityKind::Clear {
