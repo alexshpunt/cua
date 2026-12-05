@@ -4,8 +4,10 @@
 //! Owner-thread presentation for the elected desktop worker.
 
 use super::{
-    private_pipe::Cache, Action, Agent, Delivery, Kind, Location, PersistentCursor, PrivateDetails,
-    RestingPoint, Window, INACTIVE_MS,
+    exact_window,
+    private_pipe::{Cache, RenderPreview},
+    Action, Agent, Delivery, Kind, Location, PersistentCursor, PrivateDetails, RestingPoint,
+    Window, INACTIVE_MS,
 };
 use crate::activity::native::{
     create_protected_hud, exact_window_frame, flush_capture_exclusion, register_protected_hud_class,
@@ -244,7 +246,8 @@ impl Renderer {
         rows: &[Agent],
         coordinated: bool,
         now: u64,
-        private: Option<&Cache>,
+        private: Option<&Cache<PrivateDetails>>,
+        previews: Option<&Cache<RenderPreview>>,
     ) {
         let controls = coordinated && self.gate.is_some();
         let mut interact = controls
@@ -392,6 +395,7 @@ impl Renderer {
                 now,
                 self.reduce_motion,
                 private.and_then(|cache| cache.sample(row)),
+                previews.and_then(|cache| cache.sample(row)),
                 controls,
                 interact.then_some(pointer).flatten(),
             ) {
@@ -851,6 +855,7 @@ impl PersistentMark {
         now: u64,
         reduced: bool,
         private: Option<&PrivateDetails>,
+        preview: Option<&RenderPreview>,
         controls: bool,
         pointer: Option<(i32, i32)>,
     ) -> bool {
@@ -931,7 +936,19 @@ impl PersistentMark {
             .then(|| {
                 let display = monitor(position, MONITOR_DEFAULTTONEAREST)?;
                 let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, glyph.scale))?;
-                Card::layout(label, display.work, glyph.scale, card_row, opacity)
+                let preview = preview
+                    .filter(|sample| exact_window(&sample.target))
+                    .map(|sample| paint::Thumbnail::Ready(sample.pixmap.clone()));
+                Card::layout(
+                    label,
+                    display.work,
+                    glyph.scale,
+                    card_row,
+                    opacity,
+                    cursor
+                        .preview_revision
+                        .map(|_| preview.unwrap_or(paint::Thumbnail::Pending)),
+                )
             })
             .flatten();
         Hud::update_class(
@@ -1378,6 +1395,27 @@ mod visual_proof {
                     bounds: work,
                     scale,
                 };
+                let mut thumb = Pixmap::new(240, 135).unwrap();
+                thumb.fill(color([237, 243, 251, 255]));
+                fill(&mut thumb, 0, 0, 240, 27, [81, 113, 169, 255]);
+                line(
+                    &mut thumb,
+                    "Synthetic fixture",
+                    12,
+                    6,
+                    212,
+                    13,
+                    [255, 255, 255, 255],
+                );
+                for (i, title) in ["Overview", "Review notes", "Desktop evidence"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let y = 35 + i as i32 * 30;
+                    fill(&mut thumb, 8, y, 224, 25, [209, 224, 245, 255]);
+                    line(&mut thumb, title, 15, y + 5, 210, 12, [37, 58, 84, 255]);
+                }
+                let thumb = std::sync::Arc::new(thumb);
                 let mut cards: Vec<(ActivityRect, Pixmap)> = Vec::new();
                 let mut cursors = Vec::new();
                 for (pos, row, open, hover, opacity, detail) in [
@@ -1392,7 +1430,7 @@ mod visual_proof {
                         "",
                     ),
                     (
-                        (104, 454),
+                        (548, 403),
                         cairn.clone(),
                         true,
                         false,
@@ -1413,8 +1451,15 @@ mod visual_proof {
                     let (x, y, w) = glyph.label;
                     if open {
                         let label = rect(bounds.x + x, bounds.y + y, w, scaled(24, scale)).unwrap();
-                        let (card, content) =
-                            Card::layout(label, work, scale, row.clone(), opacity).unwrap();
+                        let (card, content) = Card::layout(
+                            label,
+                            work,
+                            scale,
+                            row.clone(),
+                            opacity,
+                            Some(paint::Thumbnail::Ready(thumb.clone())),
+                        )
+                        .unwrap();
                         assert!(work.contains(card));
                         let painted = raster(card, &|pixmap| Card::paint(pixmap, &content));
                         let backing = painted.1.pixel(card.width - 4, card.height / 2).unwrap();
@@ -1426,15 +1471,23 @@ mod visual_proof {
                         assert_eq!(edge.alpha(), backing.alpha());
                         assert!(edge.blue() < backing.blue(), "Soft shadow inside the panel");
                         if opacity != 255 {
-                            let (_, full) = Card::layout(label, work, scale, row, 255).unwrap();
-                            let original = raster(card, &|pixmap| Card::paint(pixmap, &full));
+                            let (plain, _) =
+                                Card::layout(label, work, scale, row, opacity, None).unwrap();
+                            assert_eq!(card.height - plain.height, scaled(117, scale) as u32);
+                            let active: &(ActivityRect, Pixmap) = &cards[0];
+                            let ink = |surface: &Pixmap| {
+                                surface
+                                    .pixel(
+                                        surface.width() / 2,
+                                        surface.height() - scaled(25, scale) as u32,
+                                    )
+                                    .unwrap()
+                                    .blue()
+                            };
                             assert!(
-                                card.height < cards[0].0.height,
-                                "No reserved footer on the inactive card"
+                                ink(&painted.1) + 35 < ink(&active.1),
+                                "Inactive thumbnail must be visibly quieter"
                             );
-                            for (actual, base) in painted.1.data().iter().zip(original.1.data()) {
-                                assert_eq!(*actual, ((u16::from(*base) * 246 + 127) / 255) as u8);
-                            }
                         }
                         cards.push(painted);
                     }

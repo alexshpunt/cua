@@ -5,13 +5,16 @@
 
 use super::{fill, line, paint, rect, scaled};
 use cursor_overlay::activity::{ActivityRect, HudTextWeight};
+use std::sync::Arc;
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, Rect,
-    SpreadMode, Stroke, Transform,
+    Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap,
+    PixmapPaint, Point, Rect, SpreadMode, Stroke, Transform,
 };
 
 const TEXT: [u8; 4] = [244, 247, 253, 255];
 const SECONDARY: [u8; 4] = [190, 204, 224, 255];
+const INACTIVE_TEXT: [u8; 4] = [206, 217, 234, 255];
+const INACTIVE_SECONDARY: [u8; 4] = [158, 175, 200, 255];
 const BORDER: [u8; 4] = [117, 139, 173, 174];
 const SURFACE: [u8; 4] = [15, 23, 38, 234];
 const ROW: [u8; 4] = [127, 149, 187, 25];
@@ -76,7 +79,7 @@ impl Row {
             self.accent
         } else {
             let [r, g, b, _] = self.accent;
-            [r / 2 + 79, g / 2 + 79, b / 2 + 79, 205]
+            [r / 3 + 62, g / 3 + 70, b / 3 + 81, 180]
         }
     }
 }
@@ -411,11 +414,29 @@ impl List {
     }
 }
 
+pub(super) enum Thumbnail {
+    Pending,
+    Ready(Arc<Pixmap>),
+}
+
+impl PartialEq for Thumbnail {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pending, Self::Pending) => true,
+            (Self::Ready(a), Self::Ready(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for Thumbnail {}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Card {
     scale: u32,
     row: Row,
     opacity: u8,
+    thumbnail: Option<Thumbnail>,
+    body_height: i32,
 }
 
 impl Card {
@@ -425,14 +446,18 @@ impl Card {
         scale: u32,
         row: Row,
         cursor_opacity: u8,
+        thumbnail: Option<Thumbnail>,
     ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
         let width = s(310).min(work.width as i32);
-        let height = s(if row.detail.is_empty() && !row.shared {
+        let body_height = s(if row.detail.is_empty() && !row.shared {
             113
         } else {
             134
         });
+        let extra = s(117);
+        let thumbnail = thumbnail.filter(|_| body_height + extra <= work.height as i32);
+        let height = body_height + thumbnail.as_ref().map_or(0, |_| extra);
         // Fade with the cursor, but keep the backing near 89% so desktop text
         // does not compete with the card's small status text.
         let opacity = 255 - (255 - cursor_opacity) / 11;
@@ -458,6 +483,8 @@ impl Card {
                 scale,
                 row,
                 opacity,
+                thumbnail,
+                body_height,
             },
         ))
     }
@@ -466,8 +493,15 @@ impl Card {
         let s = |n| scaled(n, card.scale);
         let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
         let row = &card.row;
+        let inactive = row.state != State::Working;
+        let primary = if inactive { INACTIVE_TEXT } else { TEXT };
+        let secondary = if inactive {
+            INACTIVE_SECONDARY
+        } else {
+            SECONDARY
+        };
         panel(pixmap, w, h, card.scale, BORDER);
-        fill(pixmap, s(13), s(9), s(3), s(14), row.accent);
+        fill(pixmap, s(13), s(9), s(3), s(14), row.accent());
         let right = right_line(
             pixmap,
             &row.age_label(),
@@ -475,7 +509,7 @@ impl Card {
             s(10),
             s(68),
             s(11),
-            SECONDARY,
+            secondary,
         );
         let summary = row.pid.map_or_else(
             || row.state.label().to_owned(),
@@ -489,10 +523,9 @@ impl Card {
             s(8),
             right - s(30),
             s(13),
-            TEXT,
+            primary,
         );
         fill(pixmap, s(13), s(28), w - s(26), 1, BORDER);
-        let fallback = |is_empty, label| if is_empty { label } else { "" };
         for (i, (heading, value, empty)) in [
             ("Intent", row.intent.as_str(), "Not set"),
             ("Window", row.title.as_str(), "Not observed"),
@@ -503,26 +536,30 @@ impl Card {
         .enumerate()
         {
             let y = s(36 + i as i32 * 18);
-            line(pixmap, heading, s(14), y, s(62), s(11), SECONDARY);
+            line(pixmap, heading, s(14), y, s(62), s(11), secondary);
             line(
                 pixmap,
-                if value.is_empty() {
-                    fallback(true, empty)
-                } else {
-                    value
-                },
+                if value.is_empty() { empty } else { value },
                 s(80),
                 y,
                 w - s(94),
                 s(11),
-                TEXT,
+                if value.is_empty() { secondary } else { primary },
             );
         }
         if !row.detail.is_empty() {
             if let Some(r) = rect(s(10), s(108), w - s(20), s(18)) {
                 rounded(pixmap, r, s(5), ROW, None);
             }
-            line(pixmap, &row.detail, s(15), s(110), w - s(30), s(11), TEXT);
+            line(
+                pixmap,
+                &row.detail,
+                s(15),
+                s(110),
+                w - s(30),
+                s(11),
+                primary,
+            );
         } else if row.shared {
             line(
                 pixmap,
@@ -531,13 +568,53 @@ impl Card {
                 s(110),
                 w - s(28),
                 s(11),
-                SHARED,
+                if inactive { secondary } else { SHARED },
             );
         }
+        if let Some(thumbnail) = &card.thumbnail {
+            let y = card.body_height;
+            let (left, top, width, height) = (s(12), y + s(16), w - s(24), s(89));
+            line(
+                pixmap,
+                "Last image",
+                left,
+                y - s(1),
+                width,
+                s(11),
+                secondary,
+            );
+            if let Some(bounds) = rect(left, top, width, height) {
+                rounded(pixmap, bounds, s(6), [9, 14, 24, 245], Some(BORDER));
+                let Thumbnail::Ready(image) = thumbnail else {
+                    return Self::fade(pixmap, card.opacity);
+                };
+                let iw = image.width() as f32;
+                let ih = image.height() as f32;
+                let fit = ((width - s(8)) as f32 / iw).min((height - s(8)) as f32 / ih);
+                let x = left as f32 + (width as f32 - iw * fit) / 2.0;
+                let y = top as f32 + (height as f32 - ih * fit) / 2.0;
+                pixmap.draw_pixmap(
+                    0,
+                    0,
+                    image.as_ref().as_ref(),
+                    &PixmapPaint {
+                        opacity: if inactive { 0.62 } else { 1.0 },
+                        quality: FilterQuality::Bilinear,
+                        ..PixmapPaint::default()
+                    },
+                    Transform::from_scale(fit, fit).post_translate(x, y),
+                    None,
+                );
+            }
+        }
+        Self::fade(pixmap, card.opacity);
+    }
+
+    fn fade(pixmap: &mut Pixmap, opacity: u8) {
         // Fade the already-composited card as a single premultiplied surface.
-        if card.opacity != 255 {
+        if opacity != 255 {
             for channel in pixmap.data_mut() {
-                *channel = ((u16::from(*channel) * u16::from(card.opacity) + 127) / 255) as u8;
+                *channel = ((u16::from(*channel) * u16::from(opacity) + 127) / 255) as u8;
             }
         }
     }

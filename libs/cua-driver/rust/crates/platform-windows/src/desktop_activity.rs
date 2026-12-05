@@ -5,7 +5,7 @@
 
 use cua_driver_contract::{
     DesktopActivityDelivery, DesktopActivityInput as Update, DesktopActivityKind,
-    DesktopActivityLastAction, DesktopActivityLocation, DesktopActivityOutcome,
+    DesktopActivityLastAction, DesktopActivityLocation, DesktopActivityOutcome, DesktopActivityPreview,
     DesktopActivityWindow as Window, DesktopActivityWindowCaption,
 };
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,8 @@ mod native;
 mod private_pipe;
 #[cfg(windows)]
 pub(crate) use self::ipc::{
-    apply, clear_transient, end, note_direct, note_drag_arrival, note_pointer_arrival,
-    note_posted_pointer, note_shared, present_transient,
+    apply, end, note_direct, note_drag_arrival, note_pointer_arrival, note_posted_pointer,
+    note_shared, owns_card, present_transient, update_visual_settings,
 };
 #[cfg(windows)]
 pub(crate) use hit_gate::suppress_hit_regions;
@@ -111,6 +111,8 @@ pub(super) struct PersistentCursor {
     pub(super) window: Option<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) private_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) preview_revision: Option<u64>,
     // Published with the window identity so it survives renderer lease handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_point: Option<RestingPoint>,
@@ -163,17 +165,15 @@ pub(super) struct TypedCue {
     pub(super) text: String,
 }
 
-fn valid_caption(caption: DesktopActivityWindowCaption) -> Option<DesktopActivityWindowCaption> {
-    let target = &caption.target;
+fn exact_window(target: &Window) -> bool {
     #[cfg(windows)]
-    if !crate::activity::native::same_window(target.window_id, target.pid, &target.identity) {
-        return None;
-    }
+    return crate::activity::native::same_window(target.window_id, target.pid, &target.identity);
     #[cfg(not(windows))]
-    if cursor_overlay::activity::identity_property(&target.identity, target.pid).is_none() {
-        return None;
-    }
-    Some(caption)
+    return cursor_overlay::activity::identity_property(&target.identity, target.pid).is_some();
+}
+
+fn valid_caption(caption: DesktopActivityWindowCaption) -> Option<DesktopActivityWindowCaption> {
+    exact_window(&caption.target).then_some(caption)
 }
 
 struct Pending {
@@ -202,6 +202,9 @@ pub(super) struct Session {
     committed_point_order: u64,
     private_revision: u64,
     private: PrivateDetails,
+    preview: Option<DesktopActivityPreview>,
+    preview_sequence: u64,
+    previews_allowed: bool,
     transient_sequence: u64,
 }
 
@@ -228,6 +231,9 @@ impl Session {
             committed_point_order: 0,
             private_revision: 0,
             private: PrivateDetails::default(),
+            preview: None,
+            preview_sequence: 0,
+            previews_allowed: true,
             transient_sequence: 0,
         }
     }
@@ -245,6 +251,14 @@ impl Session {
     fn clear_private(&mut self) {
         self.private = PrivateDetails::default();
         self.revise_private();
+        self.clear_preview();
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview = None;
+        if let Some(cursor) = &mut self.row.cursor {
+            cursor.preview_revision = None;
+        }
     }
 
     fn clear_typed(&mut self) {
@@ -369,6 +383,7 @@ impl Session {
                 self.row.point = point;
                 if !point {
                     self.clear_typed();
+                    self.clear_preview();
                     for pending in self.pending.values_mut() {
                         pending.action.position = None;
                         pending.action.position_frame = None;
@@ -389,6 +404,7 @@ impl Session {
                     self.latest_generation = generation;
                     self.status_sequence = 0;
                     self.last_clear_sequence = 0;
+                    self.preview_sequence = 0;
                     self.transient_sequence = 0;
                     self.clear_private();
                     self.committed_point_order = 0;
@@ -399,6 +415,7 @@ impl Session {
                         pointer: None,
                         window: None,
                         private_revision: None,
+                        preview_revision: None,
                         window_point: None,
                     });
                 } else if self.latest_generation != 0 {
@@ -469,6 +486,21 @@ impl Session {
                 self.status_sequence = sequence;
                 self.last_clear_sequence = sequence;
                 self.clear_private();
+            }
+            Update::PreviewUpdate { generation, sequence, preview } => {
+                let Some(cursor) = &mut self.row.cursor else {
+                    return Ok(false);
+                };
+                if !self.row.active
+                    || cursor.generation != generation
+                    || now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS
+                    || sequence <= self.preview_sequence.max(self.last_clear_sequence)
+                {
+                    return Ok(false);
+                }
+                self.preview_sequence = sequence;
+                self.preview = preview.filter(|_| self.previews_allowed && self.row.point);
+                cursor.preview_revision = self.preview.as_ref().map(|_| sequence);
             }
             Update::End { outcome } => {
                 return Ok(self.finish(outcome.into(), now));
@@ -718,6 +750,57 @@ mod tests {
                 && session.private.typed.is_none()
                 && session.private.last_action.is_none()
         );
+    }
+
+    fn preview(sequence: u64) -> Update {
+        Update::PreviewUpdate {
+            generation: 1,
+            sequence,
+            preview: Some(DesktopActivityPreview {
+                target: Window {
+                    window_id: 1,
+                    pid: 24,
+                    identity: "PiComputerUse.00000000000000000000000000000000:24:1".into(),
+                },
+                data: "UFJJVkFURV9QUkVWSUVX".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn preview_survives_metadata_and_expires_without_persisting_its_bytes() {
+        let mut session = persistent();
+        assert_eq!(session.apply(preview(2), 3), Ok(true));
+        assert_eq!(session.apply(start(4, DesktopActivityLocation::Desktop), 4), Ok(true));
+        assert_eq!(session.apply(Update::ActionEnd { id: 4, outcome: DesktopActivityOutcome::Completed }, 5), Ok(true));
+        assert_eq!(session.apply(status(1, 5, 100), 5), Ok(true));
+        let snapshot = serde_json::to_value(session.project(5)).unwrap();
+        assert_eq!(snapshot["cursor"]["preview_revision"], 2);
+        assert!(!snapshot.to_string().contains("UFJJVkFURV9QUkVWSUVX"));
+        assert!(session.preview.is_some());
+        assert_eq!(session.apply(preview(3), 5 + EXPIRE_MS), Ok(false));
+        assert!(session.preview.is_none());
+        assert!(session.project(5 + EXPIRE_MS).cursor.is_none());
+    }
+
+    #[test]
+    fn preview_cannot_cross_clear_settings_or_generation_boundaries() {
+        let mut session = persistent();
+        assert_eq!(session.apply(preview(2), 3), Ok(true));
+        assert_eq!(session.apply(Update::ClearStatus { generation: 1, sequence: 4 }, 5), Ok(true));
+        assert_eq!(session.apply(preview(3), 6), Ok(false));
+        assert!(session.preview.is_none());
+        assert_eq!(session.apply(preview(5), 7), Ok(true));
+        assert!(session.preview.is_some());
+        session.previews_allowed = false;
+        session.clear_preview();
+        assert_eq!(session.apply(preview(6), 8), Ok(true));
+        assert!(session.preview.is_none());
+        assert_eq!(session.apply(Update::End { outcome: DesktopActivityOutcome::Completed }, 9), Ok(true));
+        assert_eq!(session.apply(Update::Begin { intent: "New work".into(), generation: Some(2) }, 10), Ok(true));
+        session.previews_allowed = true;
+        assert_eq!(session.apply(preview(7), 11), Ok(false));
+        assert!(session.preview.is_none());
     }
 
     fn active() -> Session {

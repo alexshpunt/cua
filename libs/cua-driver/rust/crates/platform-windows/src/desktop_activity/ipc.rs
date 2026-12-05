@@ -46,7 +46,16 @@ impl Publications {
         });
         self.sessions
             .values_mut()
-            .map(|session| session.project(now))
+            .map(|session| {
+                if session
+                    .preview
+                    .as_ref()
+                    .is_some_and(|sample| !exact_window(&sample.target))
+                {
+                    session.clear_preview();
+                }
+                session.project(now)
+            })
             .filter(|row| row.active || !row.recent.is_empty())
             .chain(self.retired.iter().cloned())
             .collect()
@@ -315,10 +324,9 @@ impl Publisher {
         }
         let state = self.publications.lock().ok()?;
         let now = now();
-        let owner = state
-            .sessions
-            .values()
-            .find(|owner| private_pipe::current(&owner.row, now, expected))?;
+        let owner = state.sessions.values().find(|owner| {
+            private_pipe::current(&owner.row, now, expected, private_pipe::Lane::Metadata)
+        })?;
         let mut sample = owner.private.clone();
         if sample
             .typed
@@ -328,6 +336,22 @@ impl Publisher {
             sample.typed = None;
         }
         Some(sample)
+    }
+
+    fn lookup_preview(&self, expected: &private_pipe::Reference) -> Option<DesktopActivityPreview> {
+        if cua_driver_core::human_stop::stopped() {
+            return None;
+        }
+        let state = self.publications.lock().ok()?;
+        let now = now();
+        let owner = state.sessions.values().find(|owner| {
+            private_pipe::current(&owner.row, now, expected, private_pipe::Lane::Preview)
+        })?;
+        owner
+            .preview
+            .as_ref()
+            .filter(|sample| exact_window(&sample.target))
+            .cloned()
     }
 
     fn run(&'static self, rx: mpsc::Receiver<()>) {
@@ -340,9 +364,20 @@ impl Publisher {
         let mut last_geometry = 0;
         let mut rows = Vec::new();
         let mut coordinated = false;
-        let mut private = private_pipe::Cache::start(self.session, &self.id, move |expected| {
-            self.lookup(expected)
-        });
+        let mut private = private_pipe::Cache::start(
+            self.session,
+            &self.id,
+            private_pipe::Lane::Metadata,
+            move |expected| self.lookup(expected),
+            private_pipe::checked_details,
+        );
+        let mut previews = private_pipe::Cache::start(
+            self.session,
+            &self.id,
+            private_pipe::Lane::Preview,
+            move |expected| self.lookup_preview(expected),
+            private_pipe::decode_thumbnail,
+        );
         loop {
             let interval = if renderer
                 .as_ref()
@@ -392,6 +427,9 @@ impl Publisher {
                 if let Some(cache) = &mut private {
                     cache.clear();
                 }
+                if let Some(cache) = &mut previews {
+                    cache.clear();
+                }
                 last_scan = 0;
                 continue;
             }
@@ -410,9 +448,12 @@ impl Publisher {
                     if let Some(cache) = &mut private {
                         cache.refresh(now, &rows);
                     }
+                    if let Some(cache) = &mut previews {
+                        cache.refresh(now, &rows);
+                    }
                     last_scan = now;
                 }
-                renderer.render(&rows, coordinated, now, private.as_ref());
+                renderer.render(&rows, coordinated, now, private.as_ref(), previews.as_ref());
             }
         }
         // Drop every native surface before another process can acquire the lease.
@@ -421,7 +462,7 @@ impl Publisher {
     }
 }
 
-pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
+pub(crate) fn apply(owner: &str, mut update: Update) -> Result<bool, &'static str> {
     if matches!(
         update,
         Update::Begin {
@@ -429,6 +470,7 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
             ..
         } | Update::StatusUpdate { .. }
             | Update::ClearStatus { .. }
+            | Update::PreviewUpdate { .. }
     ) && !cua_driver_core::desktop_activity::persistent_cursor_enabled()
     {
         return Err("persistent_cursor_unavailable");
@@ -452,12 +494,22 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
         state.next_id += 1;
         state.sessions.insert(owner.to_owned(), Session::new(next));
     }
+    update.validate_fields()?;
+    if let Update::PreviewUpdate { preview, .. } = &mut update {
+        if preview
+            .as_ref()
+            .is_some_and(|sample| !exact_window(&sample.target))
+        {
+            *preview = None;
+        }
+    }
     let synchronous = matches!(
         update,
         Update::Begin { .. }
             | Update::End { .. }
             | Update::Configure { .. }
             | Update::ClearStatus { .. }
+            | Update::PreviewUpdate { preview: None, .. }
     );
     let changed = state
         .sessions
@@ -472,6 +524,19 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
         let _ = publisher.wake.try_send(());
     }
     Ok(changed)
+}
+
+pub(crate) fn owns_card(owner: &str) -> bool {
+    PUBLISHER
+        .get()
+        .and_then(Option::as_ref)
+        .and_then(|publisher| publisher.publications.lock().ok())
+        .and_then(|rows| {
+            rows.sessions.get(owner).map(|session| {
+                session.row.active && session.row.point && session.row.cursor.is_some()
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Route action details to the same persistent card. An explicitly scoped
@@ -535,14 +600,26 @@ pub(crate) fn present_transient(
     Some(status)
 }
 
-pub(crate) fn clear_transient(owner: &str) {
+pub(crate) fn update_visual_settings(
+    owner: &str,
+    settings: &cursor_overlay::activity::VisualSettings,
+) {
     let Some(publisher) = PUBLISHER.get().and_then(Option::as_ref) else {
         return;
     };
+    let mut cleared = false;
     if let Ok(mut state) = publisher.publications.lock() {
         if let Some(session) = state.sessions.get_mut(owner) {
             session.clear_typed();
+            session.previews_allowed = settings.observations && settings.previews();
+            if !session.previews_allowed {
+                cleared = session.preview.is_some();
+                session.clear_preview();
+            }
         }
+    }
+    if cleared {
+        let _ = publisher.publish();
     }
     let _ = publisher.wake.try_send(());
 }

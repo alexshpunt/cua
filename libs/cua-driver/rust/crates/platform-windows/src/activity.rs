@@ -321,6 +321,26 @@ fn clear_native(key: &str) -> Result<(), &'static str> {
     native::hide(key)?;
     Ok(())
 }
+/// Invalidate an old standalone frame when the persistent card takes its slot.
+pub(crate) fn relinquish_card(key: &str) {
+    let Some(gate) = state()
+        .lock()
+        .ok()
+        .and_then(|s| s.sessions.get(key).map(|s| s.commit.clone()))
+    else {
+        return;
+    };
+    let Ok(_commit) = gate.lock() else { return };
+    if let Ok(mut state) = state().lock() {
+        if let Some(session) = state.sessions.get_mut(key) {
+            session.floor = session.generation;
+            session.pending = None;
+        }
+    }
+    let _ = clear_native(key);
+    wake();
+}
+
 pub fn remove(key: &str) {
     let Some(gate) = state()
         .lock()

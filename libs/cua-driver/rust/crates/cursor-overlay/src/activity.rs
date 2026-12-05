@@ -294,6 +294,28 @@ impl VisualSettings {
 
 /// Decode only on the presentation worker; bound encoded bytes, decoder allocation and output size.
 pub fn decode_preview(image: &ActivityImage) -> Option<Pixmap> {
+    decode_image(image, 8192, 8192, 64 * 1024 * 1024)
+}
+
+/// The persistent thumbnail is already downscaled by the producing adapter.
+pub fn decode_thumbnail(data: String) -> Option<Pixmap> {
+    decode_image(
+        &ActivityImage {
+            data,
+            mime_type: "image/jpeg".into(),
+        },
+        320,
+        180,
+        1024 * 1024,
+    )
+}
+
+fn decode_image(
+    image: &ActivityImage,
+    max_width: u32,
+    max_height: u32,
+    allocation: u64,
+) -> Option<Pixmap> {
     use base64::Engine;
     if image.data.len() > MAX_IMAGE_BASE64 {
         return None;
@@ -308,9 +330,9 @@ pub fn decode_preview(image: &ActivityImage) -> Option<Pixmap> {
     };
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(max_width);
+    limits.max_image_height = Some(max_height);
+    limits.max_alloc = Some(allocation);
     reader.limits(limits);
     let image = reader.decode().ok()?.thumbnail(240, 160).to_rgba8();
     let (w, h) = image.dimensions();
