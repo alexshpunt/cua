@@ -1371,30 +1371,31 @@ mod visual_proof {
             ),
         ] {
             for scale in [100, 150] {
-                let mut desk = Pixmap::new(1_200, 815).unwrap();
+                let s = |n| scaled(n, scale);
+                let mut desk = Pixmap::new(s(1200) as u32, s(815) as u32).unwrap();
                 desk.fill(color(background));
-                fill(&mut desk, 16, 43, 1168, 756, document);
+                fill(&mut desk, s(16), s(43), s(1168), s(756), document);
                 // A synthetic document with real ink and rules tests translucency
                 // against busy content without capturing anyone's desktop.
                 for (i, y) in (90..780).step_by(23).enumerate() {
-                    fill(&mut desk, 41, y, 1085 - y % 100, 1, rule);
+                    fill(&mut desk, s(41), s(y), s(1085 - y % 100), 1, rule);
                     if i % 3 == 1 {
                         for (x, label) in [
                             (44, "Workspace  /  Quarterly notes"),
                             (373, "Build log  ·  16 tasks complete"),
                             (718, "Selection  ·  Windows artifacts"),
                         ] {
-                            line(&mut desk, label, x, y + 3, 300, 11, ink);
+                            line(&mut desk, label, s(x), s(y + 3), s(300), s(11), ink);
                         }
                     }
                 }
                 line(
                     &mut desk,
                     &format!("Production HUD · {scheme} desktop · {scale}% DPI"),
-                    17,
-                    10,
-                    1120,
-                    20,
+                    s(17),
+                    s(10),
+                    s(1120),
+                    s(20),
                     ink,
                 );
                 let raster = |bounds: ActivityRect, f: &dyn Fn(&mut Pixmap)| {
@@ -1425,8 +1426,8 @@ mod visual_proof {
                     inactive: 1,
                     ended: 1,
                 };
-                let width = List::width(scale, 1150);
-                let list_bounds = rect(1170 - width, 108, width, expanded.height()).unwrap();
+                let width = List::width(scale, s(1150));
+                let list_bounds = rect(s(1170) - width, s(108), width, expanded.height()).unwrap();
                 let list = raster(list_bounds, &|pixmap| List::paint(pixmap, &expanded));
                 assert_eq!(list.1.pixel(0, 0).unwrap().alpha(), 0);
                 assert!((225..=235).contains(&list.1.pixel(7, 42).unwrap().alpha()));
@@ -1439,9 +1440,10 @@ mod visual_proof {
                     rows: Vec::new(),
                     ..expanded
                 };
-                let drag_bounds = rect(list_bounds.x - 12, 640, width, collapsed.height()).unwrap();
+                let drag_bounds =
+                    rect(list_bounds.x - s(12), s(640), width, collapsed.height()).unwrap();
                 let drag = raster(drag_bounds, &|pixmap| List::paint(pixmap, &collapsed));
-                let work = rect(16, 43, 1168, 756).unwrap();
+                let work = rect(s(16), s(43), s(1168), s(756)).unwrap();
                 let area = CursorArea {
                     bounds: work,
                     scale,
@@ -1470,18 +1472,11 @@ mod visual_proof {
                 let mut cards: Vec<(ActivityRect, Pixmap)> = Vec::new();
                 let mut cursors = Vec::new();
                 for (pos, row, open, hover, opacity, detail) in [
-                    ((80, 160), atlas.clone(), true, false, 255, ""),
+                    ((s(80), s(160)), atlas.clone(), true, false, 255, ""),
                     // Put one peer on top of Atlas's card to exercise the stack.
+                    ((s(321), s(265)), beacon.clone(), false, true, 255, ""),
                     (
-                        (if scale == 150 { 427 } else { 321 }, 265),
-                        beacon.clone(),
-                        false,
-                        true,
-                        255,
-                        "",
-                    ),
-                    (
-                        (548, 403),
+                        (s(440), s(403)),
                         cairn.clone(),
                         true,
                         false,
@@ -1560,6 +1555,9 @@ mod visual_proof {
                 }
                 let (peer, peer_pixels) = &cursors[1];
                 let atlas_card = cards[0].0;
+                let inactive_card = cards[1].0;
+                assert!(atlas_card.x + (atlas_card.width as i32) < inactive_card.x);
+                assert!(inactive_card.x + (inactive_card.width as i32) < drag_bounds.x);
                 let ((sample_x, sample_y), cursor_pixel) = (0..peer.height)
                     .flat_map(|y| (0..peer.width).map(move |x| (x, y)))
                     .find_map(|(x, y)| {
@@ -1578,18 +1576,18 @@ mod visual_proof {
                     &mut desk,
                     "Expanded list · toggle hover",
                     list_bounds.x,
-                    79,
+                    s(79),
                     width,
-                    12,
+                    s(12),
                     ink,
                 );
                 line(
                     &mut desk,
                     "Collapsed list · dragging",
                     drag_bounds.x,
-                    611,
+                    s(611),
                     width,
-                    12,
+                    s(12),
                     ink,
                 );
                 // The fork Windows workflow already uploads this directory.
