@@ -9,7 +9,7 @@ use crate::activity::native::{
 };
 use crate::overlay::{WinSurface, WinZOrderEnforcer};
 use cua_driver_contract::activity_label_is_valid;
-use cursor_overlay::activity::{hud_text_width, paint_hud_tag, paint_hud_text, ActivityRect};
+use cursor_overlay::activity::{paint_hud_tag, paint_hud_text, ActivityRect, HudTextWeight};
 use cursor_overlay::{
     paint_compiled_theme_with_tint, session_fill_rgba, CursorVisualState, ReducedMotion,
     ZOrderEnforcer,
@@ -544,6 +544,7 @@ fn anchor(cursor: &PersistentCursor) -> Option<Anchor> {
 
 const GLIDE_MS: u64 = 160;
 const FADE_MS: u64 = 450;
+const INACTIVE_OPACITY: u8 = 153;
 
 #[derive(Default)]
 struct PersistentMark {
@@ -602,7 +603,7 @@ impl PersistentMark {
             age.saturating_sub(INACTIVE_MS).min(FADE_MS)
         };
         let opacity = if inactive {
-            255 - (59 * fade / FADE_MS) as u8
+            255 - (u64::from(255 - INACTIVE_OPACITY) * fade / FADE_MS) as u8
         } else {
             255
         };
@@ -673,9 +674,9 @@ impl CursorGlyph {
         let flip_y = bottom - y < s(42);
         let gap = s(23);
         let edge = s(5);
-        let detail_width = hud_text_width(&detail, s(11) as f32).ceil() as i32 + s(1);
-        let name_width =
-            (hud_text_width(name, s(13) as f32).ceil() as i32 + s(1)).clamp(s(11), s(132));
+        let detail_width = HudTextWeight::Regular.width(&detail, s(11) as f32).ceil() as i32 + s(1);
+        let name_width = (HudTextWeight::Semibold.width(name, s(13) as f32).ceil() as i32 + s(1))
+            .clamp(s(11), s(132));
         let padding = s(8) * 2 + s(7);
         let desired = padding + name_width + detail_width;
         let room_right = right - x - gap - edge;
@@ -732,27 +733,34 @@ impl CursorGlyph {
         let (x, y, w) = glyph.label;
         let opacity = f32::from(glyph.opacity) / 255.0;
         let [r, g, b, _] = glyph.color;
+        // A paler fill keeps the dark text readable as the tag and glyph fade together.
+        let tint = 38 + (65.0 * (1.0 - opacity)).round() as u16;
         if let Some(bounds) = Rect::from_xywh(x as f32, y as f32, w as f32, s(24) as f32) {
             paint_hud_tag(
                 pixmap,
                 bounds,
                 glyph.scale as f32 / 100.0,
-                [r, g, b].map(|c| ((u16::from(c) * 62 + 255 * 38) / 100) as u8),
+                [r, g, b].map(|c| ((u16::from(c) * (100 - tint) + 255 * tint) / 100) as u8),
                 [r, g, b].map(|c| ((u16::from(c) * 57 + 18 * 43) / 100) as u8),
                 opacity,
             );
         }
-        let ink = 238 + (17.0 * opacity).round() as u8;
         let text_x = x + s(8);
-        line(
-            pixmap,
-            &glyph.name,
-            text_x,
-            y + s(4),
-            glyph.name_width,
-            s(13),
-            [18, 24, 34, ink],
-        );
+        let size = s(13);
+        if let Some(bounds) = Rect::from_xywh(
+            text_x as f32,
+            (y + s(4)) as f32,
+            glyph.name_width as f32,
+            (size + size / 3) as f32,
+        ) {
+            HudTextWeight::Semibold.paint(
+                pixmap,
+                &glyph.name,
+                bounds,
+                size as f32,
+                [14, 18, 30, 250],
+            );
+        }
         let detail_x = text_x + glyph.name_width + s(7);
         line(
             pixmap,
@@ -761,7 +769,7 @@ impl CursorGlyph {
             y + s(6),
             x + w - s(8) - detail_x,
             s(11),
-            [29, 38, 51, ink],
+            [35, 40, 57, 245],
         );
         let heading = match (glyph.flip_x, glyph.flip_y) {
             (false, false) => 1.0,
@@ -1091,7 +1099,7 @@ mod visual_proof {
                     name,
                     "Inactive · 2m".into(),
                     session_fill_rgba(name),
-                    196,
+                    INACTIVE_OPACITY,
                     Monitor {
                         work: screen,
                         screen,
@@ -1149,10 +1157,10 @@ mod visual_proof {
                 );
                 let screen = rect(x, y, 500, 215).unwrap();
                 for ((dx, dy), (name, detail, opacity)) in
-                    [(42, 44), (186, 98), (83, 151)].into_iter().zip([
+                    [(42, 44), (231, 96), (83, 143)].into_iter().zip([
                         ("Alpha", "2s ago", 255),
                         ("Bravo", "15s ago", 255),
-                        ("Charlie", "Inactive · 2m", 196),
+                        ("Charlie", "Inactive · 2m", INACTIVE_OPACITY),
                     ])
                 {
                     let (bounds, glyph) = CursorGlyph::layout_on(

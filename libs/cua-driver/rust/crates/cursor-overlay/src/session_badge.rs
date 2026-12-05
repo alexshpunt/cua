@@ -77,19 +77,26 @@ pub const fn session_badge_extents() -> BadgeExtents {
     }
 }
 
+fn load_font(bytes: &'static [u8]) -> Option<fontdue::Font> {
+    fontdue::Font::from_bytes(
+        bytes,
+        fontdue::FontSettings {
+            scale: 40.0,
+            ..Default::default()
+        },
+    )
+    .ok()
+}
+
 pub(crate) fn font() -> Option<&'static fontdue::Font> {
     static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        fontdue::Font::from_bytes(
-            FONT_BYTES,
-            fontdue::FontSettings {
-                scale: 40.0,
-                ..Default::default()
-            },
-        )
-        .ok()
-    })
-    .as_ref()
+    FONT.get_or_init(|| load_font(FONT_BYTES)).as_ref()
+}
+
+pub(crate) fn semibold_font() -> Option<&'static fontdue::Font> {
+    static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
+    FONT.get_or_init(|| load_font(include_bytes!("../assets/Inter-SemiBold.ttf")))
+        .as_ref()
 }
 
 #[derive(Debug, Clone, Copy)]

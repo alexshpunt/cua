@@ -3,7 +3,7 @@
 
 //! Human-only activity metadata and bounded preview rendering. No capture or input authority.
 
-use crate::session_badge::{font, rounded_rect as rounded};
+use crate::session_badge::{font, rounded_rect as rounded, semibold_font};
 use serde::{Deserialize, Serialize};
 use tiny_skia::{Paint, Pixmap, PixmapPaint, Rect, Stroke, Transform};
 
@@ -468,9 +468,10 @@ pub fn paint_activity(
 const TEXT_MAX_WIDTH: f32 = 340.0;
 
 fn text_width(text: &str, size: f32) -> f32 {
-    let Some(font) = font() else {
-        return 0.0;
-    };
+    font().map_or(0.0, |font| text_advance(font, text, size))
+}
+
+fn text_advance(font: &fontdue::Font, text: &str, size: f32) -> f32 {
     text.chars()
         .map(|c| font.metrics(c, size).advance_width.round())
         .sum()
@@ -495,23 +496,67 @@ fn tail_to_width(text: &str, max: f32) -> (String, f32) {
 }
 
 fn caption(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, alpha: f32) {
+    let Some(font) = font() else { return };
     let (w, h) = (pixmap.width(), pixmap.height());
     if let Some(bounds) = Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
         rasterize_text(
+            font,
             pixmap,
             text,
             (x, y),
             bounds,
             11.0,
-            [231, 242, 250, 255],
-            alpha,
+            ([231, 242, 250, 255], alpha),
         );
     }
 }
 
-/// Measure text using the same advances as the HUD painter.
-pub fn hud_text_width(text: &str, size: f32) -> f32 {
-    text_width(text, size)
+#[derive(Clone, Copy)]
+pub enum HudTextWeight {
+    Regular,
+    Semibold,
+}
+
+impl HudTextWeight {
+    fn font(self) -> Option<&'static fontdue::Font> {
+        match self {
+            Self::Regular => font(),
+            Self::Semibold => semibold_font(),
+        }
+    }
+
+    /// Measure with the same advances the painter uses.
+    pub fn width(self, text: &str, size: f32) -> f32 {
+        self.font()
+            .map_or(0.0, |font| text_advance(font, text, size))
+    }
+
+    /// Paint one line in a HUD cell, with an ellipsis if the line exceeds its bounds.
+    pub fn paint(self, pixmap: &mut Pixmap, text: &str, bounds: Rect, size: f32, rgba: [u8; 4]) {
+        let Some(font) = self.font() else { return };
+        let mut line = text.to_owned();
+        if text_advance(font, text, size) > bounds.width() {
+            let mut remaining = bounds.width() - text_advance(font, "…", size);
+            line.clear();
+            for c in text.chars() {
+                remaining -= font.metrics(c, size).advance_width.round();
+                if remaining < 0.0 {
+                    break;
+                }
+                line.push(c);
+            }
+            line.push('…');
+        }
+        rasterize_text(
+            font,
+            pixmap,
+            &line,
+            (bounds.x(), bounds.y()),
+            bounds,
+            size,
+            (rgba, 1.0),
+        );
+    }
 }
 
 /// Paint a rounded HUD label with a soft shadow and one inset outline.
@@ -564,45 +609,18 @@ pub fn paint_hud_tag(
 
 /// Paint one line in a HUD cell. Keep columns separate and indicate clipped text with an ellipsis.
 pub fn paint_hud_text(pixmap: &mut Pixmap, text: &str, bounds: Rect, size: f32, rgba: [u8; 4]) {
-    let Some(font) = font() else {
-        return;
-    };
-    let mut line = text.to_owned();
-    if text_width(text, size) > bounds.width() {
-        let mut remaining = bounds.width() - text_width("…", size);
-        line.clear();
-        for c in text.chars() {
-            remaining -= font.metrics(c, size).advance_width.round();
-            if remaining < 0.0 {
-                break;
-            }
-            line.push(c);
-        }
-        line.push('…');
-    }
-    rasterize_text(
-        pixmap,
-        &line,
-        (bounds.x(), bounds.y()),
-        bounds,
-        size,
-        rgba,
-        1.0,
-    );
+    HudTextWeight::Regular.paint(pixmap, text, bounds, size, rgba);
 }
 
 fn rasterize_text(
+    font: &fontdue::Font,
     pixmap: &mut Pixmap,
     text: &str,
     (x, y): (f32, f32),
     bounds: Rect,
     size: f32,
-    [r, g, b, a]: [u8; 4],
-    opacity: f32,
+    ([r, g, b, a], opacity): ([u8; 4], f32),
 ) {
-    let Some(font) = font() else {
-        return;
-    };
     let opacity = opacity * (f32::from(a) / 255.0);
     let mut dx = x as i32;
     for c in text.chars() {

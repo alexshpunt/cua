@@ -30,3 +30,17 @@ only the embedded default is recolored to the stable session fill. Installed
 custom themes retain their authored colors. The shared floating motion is
 applied to the selected action animation. Delivery and target context is
 painted by the host-owned session badge and is not part of theme artifacts.
+
+## Cursor tag type
+
+The Windows desktop cursor uses the bundled Inter font. Its name uses the
+static semibold instance of the same font. To regenerate that instance from
+this directory:
+
+```bash
+SOURCE_DATE_EPOCH=1780934400 uv run --isolated --no-project --with fonttools==4.60.1 \
+  python -m fontTools.varLib.instancer Inter.ttf wght=600 opsz=14 \
+  --update-name-table -o Inter-SemiBold.ttf
+```
+
+Both fonts use [the bundled Open Font License](Inter-OFL.txt).
