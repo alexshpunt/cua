@@ -217,6 +217,7 @@ impl Renderer {
         for mark in self.cursors.values_mut() {
             mark.pressed = false;
             confirmed &= disable(&mut mark.hud);
+            confirmed &= disable(&mut mark.card);
         }
         if confirmed {
             if let Some(gate) = &mut self.gate {
@@ -439,6 +440,9 @@ impl Renderer {
         // Cards never obscure the CUA hotspot. Keep all cursor HWNDs above the list and cards.
         for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
             if let Some(card) = &mark.card {
+                if interact {
+                    enabled &= interaction::set_input(card.hwnd, true);
+                }
                 card.show(None);
             }
         }
@@ -518,13 +522,12 @@ fn row_content(agent: &Agent, now: u64, private: Option<&PrivateDetails>) -> Row
             };
             format!("{} · {status}", Kind::from(last.kind).label())
         });
-    let window = private
-        .and_then(|data| data.caption.as_ref())
-        .map(|caption| match (&caption.title, &caption.app) {
-            (Some(title), Some(app)) if title != app => format!("{title} · {app}"),
-            (Some(title), _) | (_, Some(title)) => title.clone(),
-            _ => String::new(),
-        })
+    let caption = private.and_then(|data| data.caption.as_ref());
+    let title = caption
+        .and_then(|caption| caption.title.clone())
+        .unwrap_or_default();
+    let app = caption
+        .and_then(|caption| caption.app.clone())
         .unwrap_or_default();
     let detail = private
         .and_then(|data| data.typed.as_ref())
@@ -534,7 +537,8 @@ fn row_content(agent: &Agent, now: u64, private: Option<&PrivateDetails>) -> Row
         name: display.map_or_else(|| agent.label.clone(), |display| display.name.clone()),
         pid: display.map(|display| display.pi_pid),
         intent: agent.intent.clone(),
-        window,
+        title,
+        app,
         action,
         detail,
         age: age.map(|age| age / 1_000),
@@ -922,7 +926,13 @@ impl PersistentMark {
             interaction::CLASS,
         );
         if let Some((bounds, card)) = card_layout.filter(|_| self.hud.is_some()) {
-            Hud::update(&mut self.card, bounds, card, Card::paint);
+            Hud::update_class(
+                &mut self.card,
+                bounds,
+                card,
+                Card::paint,
+                interaction::CLASS,
+            );
         } else {
             self.card = None;
         }
@@ -1225,7 +1235,8 @@ mod visual_proof {
             state,
             age: Some(age),
             intent: "Check the desktop fixture".into(),
-            window: format!("{title} · {app}"),
+            title: title.into(),
+            app: app.into(),
             action: action.into(),
             detail: String::new(),
             accent: session_fill_rgba(name),
@@ -1340,7 +1351,7 @@ mod visual_proof {
                     ((80, 160), atlas.clone(), true, false, 255, ""),
                     ((432, 138), beacon.clone(), false, true, 255, ""),
                     (
-                        (104, 495),
+                        (104, 454),
                         cairn.clone(),
                         true,
                         false,

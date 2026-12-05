@@ -74,10 +74,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         // WS_EX_TRANSPARENT is what makes this hit-through across threads.
         WM_NCHITTEST if passive(hwnd) => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE => {
             EVENTS.with(|slot| slot.borrow_mut().topology_changed = true);
             LRESULT(0)
         }
+        // A drag crossing onto another DPI is not a topology change. Layout uses
+        // the destination monitor's current scale rather than the suggested rect.
+        WM_DPICHANGED => LRESULT(0),
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let mut source = INPUT_MESSAGE_SOURCE::default();
             if !passive(hwnd)

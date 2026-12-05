@@ -38,7 +38,8 @@ pub(super) struct Row {
     pub name: String,
     pub pid: Option<u32>,
     pub intent: String,
-    pub window: String,
+    pub title: String,
+    pub app: String,
     pub action: String,
     pub detail: String,
     pub age: Option<u64>,
@@ -374,7 +375,7 @@ impl Card {
     ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
         let width = s(310).min(work.width as i32);
-        let height = s(141);
+        let height = s(160);
         if width < s(120) || height > work.height as i32 {
             return None;
         }
@@ -416,7 +417,7 @@ impl Card {
         text(
             pixmap,
             HudTextWeight::Semibold,
-            &row.identity(),
+            &row.name,
             s(23),
             s(8),
             right - s(29),
@@ -432,20 +433,17 @@ impl Card {
             s(11),
             SECONDARY,
         );
-        line(
-            pixmap,
-            row.state.label(),
-            s(23),
-            s(27),
-            w - s(46),
-            s(11),
-            SECONDARY,
+        let summary = row.pid.map_or_else(
+            || row.state.label().to_owned(),
+            |pid| format!("{} · Pi {pid}", row.state.label()),
         );
+        line(pixmap, &summary, s(23), s(27), w - s(46), s(11), SECONDARY);
         fill(pixmap, s(13), s(46), w - s(26), 1, BORDER);
         let fallback = |is_empty, label| if is_empty { label } else { "" };
         for (i, (heading, value, empty)) in [
             ("Intent", row.intent.as_str(), "Not set"),
-            ("Window", row.window.as_str(), "Not observed"),
+            ("Window", row.title.as_str(), "Not observed"),
+            ("App", row.app.as_str(), "Not observed"),
             ("Last action", row.action.as_str(), "No result yet"),
         ]
         .into_iter()
@@ -468,16 +466,16 @@ impl Card {
             );
         }
         if !row.detail.is_empty() {
-            if let Some(r) = rect(s(10), s(112), w - s(20), s(20)) {
+            if let Some(r) = rect(s(10), s(131), w - s(20), s(20)) {
                 rounded(pixmap, r, s(5), ROW, None);
             }
-            line(pixmap, &row.detail, s(15), s(115), w - s(30), s(11), TEXT);
+            line(pixmap, &row.detail, s(15), s(134), w - s(30), s(11), TEXT);
         } else if row.shared {
             line(
                 pixmap,
                 "Shared input",
                 s(14),
-                s(115),
+                s(134),
                 w - s(28),
                 s(11),
                 SHARED,
