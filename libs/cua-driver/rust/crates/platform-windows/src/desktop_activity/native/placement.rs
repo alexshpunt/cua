@@ -124,7 +124,7 @@ impl Placement {
 fn ranges(monitor: &Monitor, width: i32, height: i32) -> ((i32, i32), (i32, i32)) {
     let r = monitor.work;
     let margin = scaled(10, monitor.scale);
-    let axis = |origin, extent: u32, length| {
+    let axis = |origin: i32, extent: u32, length: i32| {
         let free = (extent as i32 - length).max(0);
         let pad = margin.min(free / 2);
         (origin + pad, free - 2 * pad)

@@ -9,7 +9,7 @@
 //! exclusive request lock. It must keep the gate until its HWNDs are passive.
 //! This ordering also protects an action during renderer election and handoff.
 
-use cua_driver_core::tool::{DesktopInputGuardFuture, ToolResult};
+use cua_driver_core::{protocol::ToolResult, tool::DesktopInputGuardFuture};
 use serde_json::json;
 use std::fs::{File, OpenOptions};
 use std::path::Path;

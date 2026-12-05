@@ -198,6 +198,7 @@ pub(super) struct Session {
     order: u64,
     latest_generation: u64,
     status_sequence: u64,
+    last_clear_sequence: u64,
     committed_point_order: u64,
     private_revision: u64,
     private: PrivateDetails,
@@ -223,6 +224,7 @@ impl Session {
             order: 0,
             latest_generation: 0,
             status_sequence: 0,
+            last_clear_sequence: 0,
             committed_point_order: 0,
             private_revision: 0,
             private: PrivateDetails::default(),
@@ -386,6 +388,7 @@ impl Session {
                     }
                     self.latest_generation = generation;
                     self.status_sequence = 0;
+                    self.last_clear_sequence = 0;
                     self.transient_sequence = 0;
                     self.clear_private();
                     self.committed_point_order = 0;
@@ -464,6 +467,7 @@ impl Session {
                     return Ok(false);
                 }
                 self.status_sequence = sequence;
+                self.last_clear_sequence = sequence;
                 self.clear_private();
             }
             Update::End { outcome } => {

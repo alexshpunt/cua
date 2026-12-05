@@ -54,13 +54,21 @@ impl Tool for PresentAgentActivityTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         let key = resolve_cursor_key(&args);
         let transport = owner(&args).map(str::to_owned);
-        let scoped = args.get("desktop_generation");
-        let desktop_generation = scoped
-            .and_then(Value::as_u64)
-            .filter(|generation| (1..=9_007_199_254_740_991).contains(generation));
-        if scoped.is_some() && desktop_generation.is_none() {
-            return failure("invalid_activity_generation");
-        }
+        let scope = match (args.get("desktop_generation"), args.get("desktop_sequence")) {
+            (None, None) => None,
+            (Some(generation), Some(sequence)) => {
+                let bounded = |value: &Value| {
+                    value
+                        .as_u64()
+                        .filter(|value| (1..=9_007_199_254_740_991).contains(value))
+                };
+                let Some(scope) = bounded(generation).zip(bounded(sequence)) else {
+                    return failure("invalid_activity_generation");
+                };
+                Some(scope)
+            }
+            _ => return failure("invalid_activity_generation"),
+        };
         let event: cursor_overlay::activity::ActivityEvent = match serde_json::from_value(args) {
             Ok(event) => event,
             Err(_) => return failure("invalid_activity"),
@@ -70,11 +78,11 @@ impl Tool for PresentAgentActivityTool {
             return failure(code);
         }
         if let Some(status) = transport.as_deref().and_then(|owner| {
-            crate::desktop_activity::present_transient(owner, &key, desktop_generation, &event)
+            crate::desktop_activity::present_transient(owner, &key, scope, &event)
         }) {
             return presented(status, generation);
         }
-        if desktop_generation.is_some() {
+        if scope.is_some() {
             return presented("stale", generation);
         }
         match crate::activity::present(&key, event) {

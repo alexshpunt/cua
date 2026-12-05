@@ -5517,6 +5517,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "desktop_sequence": {
+            "description": "Desktop status sequence at the time of the cue. A clear revokes cues with earlier sequences.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
           "generation": {
             "description": "Monotonically increasing publication number within the session. A generation not newer than the latest accepted one is reported as stale.",
             "maximum": 9007199254740991,

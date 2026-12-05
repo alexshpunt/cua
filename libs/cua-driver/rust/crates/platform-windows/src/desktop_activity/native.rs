@@ -241,7 +241,7 @@ impl Renderer {
             && self
                 .gate
                 .as_mut()
-                .is_some_and(interaction::Gate::try_interact);
+                .is_some_and(|gate| gate.held() && gate.try_interact());
         if !interact {
             self.suppressing = false;
             self.suppress();
@@ -257,6 +257,9 @@ impl Renderer {
         if events.topology_changed {
             interact = false;
             self.suppress();
+            if self.suppressing {
+                return;
+            }
         }
         if interact {
             for press in events.presses {
@@ -279,10 +282,10 @@ impl Renderer {
             return;
         }
         self.last_render_at = now;
-        self.input_enabled = interact;
+        let list_visible = rows.iter().any(|row| row.panel);
         let mut list_rows = rows
             .iter()
-            .filter(|row| row.panel)
+            .filter(|_| list_visible)
             .map(|row| row_content(row, now, private.and_then(|cache| cache.sample(row))))
             .collect::<Vec<_>>();
         list_rows.sort_by_key(|row| {
@@ -418,9 +421,18 @@ impl Renderer {
         }
         let active_surfaces =
             self.panel.is_some() || self.cursors.values().any(|mark| mark.hud.is_some());
+        // Create and prove capture exclusion before acquiring a gate for new HWNDs.
+        // An input call must not wait on a renderer that has no live hit region.
+        if active_surfaces && !interact && controls && !events.topology_changed {
+            interact = self
+                .gate
+                .as_mut()
+                .is_some_and(interaction::Gate::try_interact);
+        }
+        let mut enabled = true;
         if let Some(panel) = &self.panel {
             if interact {
-                interaction::set_input(panel.hwnd, true);
+                enabled &= interaction::set_input(panel.hwnd, true);
             }
             panel.show(None);
         }
@@ -433,14 +445,15 @@ impl Renderer {
         for mark in rows.iter().filter_map(|row| self.cursors.get(&row.id)) {
             if let Some(hud) = &mark.hud {
                 if interact {
-                    interaction::set_input(hud.hwnd, true);
+                    enabled &= interaction::set_input(hud.hwnd, true);
                 }
                 hud.show(None);
             }
         }
-        if !active_surfaces {
+        if !active_surfaces || !enabled {
             self.suppress();
         }
+        self.input_enabled = interact && active_surfaces && enabled;
     }
 }
 

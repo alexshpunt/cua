@@ -398,7 +398,7 @@ pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
 /// Route action details to the same persistent card. An explicitly scoped
 /// request never falls back to a standalone card when its generation is gone.
 pub(crate) fn present_transient(
-    owner: &str, key: &str, generation: Option<u64>,
+    owner: &str, key: &str, scope: Option<(u64, u64)>,
     event: &cursor_overlay::activity::ActivityEvent,
 ) -> Option<&'static str> {
     use cursor_overlay::activity::{ActivityKind, ActivitySource, TTL_MS};
@@ -406,10 +406,12 @@ pub(crate) fn present_transient(
     let mut state = publisher.publications.lock().ok()?;
     let session = state.sessions.get_mut(owner)?;
     let cursor = session.row.cursor.as_ref().filter(|_| session.row.active && session.row.point)?;
-    if generation.is_some_and(|generation| generation != cursor.generation) { return Some("stale"); }
     // Older adapters do not tag the transient request; suppress the extra card
     // but do not assign an uncorrelated private payload to this generation.
-    if generation.is_none() { return Some("disabled"); }
+    let Some((generation, sequence)) = scope else { return Some("disabled"); };
+    if generation != cursor.generation || sequence < session.last_clear_sequence {
+        return Some("stale");
+    }
     if event.generation <= session.transient_sequence { return Some("stale"); }
     session.transient_sequence = event.generation;
     let now = now();

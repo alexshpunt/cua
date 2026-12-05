@@ -443,6 +443,8 @@ pub struct PresentAgentActivityInput {
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_sequence: Option<u64>,
     pub kind: AgentActivityKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AgentActivitySource>,
@@ -467,9 +469,14 @@ impl ToolInput for PresentAgentActivityInput {
     }
     fn validate(&self) -> Result<(), String> {
         if !(1..=MAX_GENERATION).contains(&self.generation)
-            || self
-                .desktop_generation
-                .is_some_and(|generation| !(1..=MAX_GENERATION).contains(&generation))
+            || match (self.desktop_generation, self.desktop_sequence) {
+                (None, None) => false,
+                (Some(generation), Some(sequence)) => {
+                    !(1..=MAX_GENERATION).contains(&generation)
+                        || !(1..=MAX_GENERATION).contains(&sequence)
+                }
+                _ => true,
+            }
         {
             return Err("invalid_generation".into());
         }
