@@ -14,6 +14,11 @@ pub fn enabled() -> bool {
     cfg!(windows) && std::env::var("CUA_DESKTOP_ACTIVITY").is_ok_and(|value| value == "1")
 }
 
+/// Pi-owned drivers can transfer glyph ownership to the shared renderer.
+pub fn persistent_cursor_enabled() -> bool {
+    enabled() && std::env::var("CUA_PERSISTENT_DESKTOP_CURSOR").is_ok_and(|value| value == "1")
+}
+
 pub fn take_id(args: &mut Value) -> Option<u64> {
     if !enabled() {
         return None;

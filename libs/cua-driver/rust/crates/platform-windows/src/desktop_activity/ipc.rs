@@ -227,8 +227,15 @@ impl Publisher {
         let mut last_publish = 0;
         let mut dirty = false;
         let mut last_lease_attempt = 0;
+        let mut last_scan = 0;
+        let mut rows = Vec::new();
         loop {
-            let interval = if self.visible_here.load(Ordering::Relaxed) {
+            let interval = if renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.animating())
+            {
+                16
+            } else if self.visible_here.load(Ordering::Relaxed) {
                 70
             } else {
                 HEARTBEAT_MS
@@ -259,6 +266,8 @@ impl Publisher {
             if !self.visible_here.load(Ordering::Relaxed) {
                 renderer = None;
                 lease = None;
+                rows.clear();
+                last_scan = 0;
                 continue;
             }
             if lease.is_none() && now.saturating_sub(last_lease_attempt) >= 250 {
@@ -279,8 +288,11 @@ impl Publisher {
                 }
             }
             if let Some(renderer) = &mut renderer {
-                let rows = self.rows(now);
-                renderer.render(&rows, rows.iter().any(|row| row.panel));
+                if now.saturating_sub(last_scan) >= 70 {
+                    rows = self.rows(now);
+                    last_scan = now;
+                }
+                renderer.render(&rows, rows.iter().any(|row| row.panel), now);
             }
         }
         // Drop every native surface before another process can acquire the lease.
@@ -290,6 +302,16 @@ impl Publisher {
 }
 
 pub(crate) fn apply(owner: &str, update: Update) -> Result<bool, &'static str> {
+    if matches!(
+        update,
+        Update::Begin {
+            generation: Some(_),
+            ..
+        } | Update::StatusUpdate { .. }
+    ) && !cua_driver_core::desktop_activity::persistent_cursor_enabled()
+    {
+        return Err("persistent_cursor_unavailable");
+    }
     let publisher = PUBLISHER
         .get_or_init(init)
         .as_ref()
@@ -348,7 +370,7 @@ fn note(shared: bool, position: Option<(i32, i32)>) {
     };
     if let Ok(mut state) = publisher.publications.lock() {
         if let Some(session) = state.sessions.get_mut(&call.owner) {
-            session.note(&call, shared, position);
+            session.note(&call, shared, position, now());
         }
     }
     let _ = publisher.wake.try_send(());
@@ -361,16 +383,36 @@ pub(crate) fn note_direct() {
     note(false, None);
 }
 
-/// Publish only when Windows reports the intended point in physical desktop pixels.
+/// Publish a point proven by the native posted-message coordinate transform.
+pub(crate) fn note_posted_pointer(x: i32, y: i32) {
+    if cua_driver_core::desktop_activity::persistent_cursor_enabled() {
+        note(false, Some((x, y)));
+    }
+}
+
 pub(crate) fn note_pointer_arrival(x: i32, y: i32) {
+    note_physical_arrival(x, y, 0);
+}
+
+/// SendInput absolute coordinates can round to a neighboring desktop pixel.
+pub(crate) fn note_drag_arrival(x: i32, y: i32) {
+    if cua_driver_core::desktop_activity::persistent_cursor_enabled() {
+        note_physical_arrival(x, y, 1);
+    }
+}
+
+fn note_physical_arrival(x: i32, y: i32, tolerance: u32) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
     if cua_driver_core::desktop_activity::current().is_none() {
         return;
     }
     let mut point = POINT::default();
-    if unsafe { GetPhysicalCursorPos(&mut point) }.is_ok() && (point.x, point.y) == (x, y) {
-        note(true, Some((x, y)));
+    if unsafe { GetPhysicalCursorPos(&mut point) }.is_ok()
+        && point.x.abs_diff(x) <= tolerance
+        && point.y.abs_diff(y) <= tolerance
+    {
+        note(true, Some((point.x, point.y)));
     }
 }
 
@@ -398,6 +440,7 @@ mod tests {
                 .apply(
                     Update::Begin {
                         intent: "Check a scratch window".into(),
+                        generation: None,
                     },
                     2,
                 )

@@ -168,8 +168,12 @@ fn desktop_activity_schema() -> Value {
         "required":["operation"],
         "additionalProperties":false,
         "properties":{
-            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end"],"description":"Activity lifecycle or presentation update."},
+            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end","status_update"],"description":"Activity lifecycle or presentation update."},
             "label":{"type":"string","minLength":1,"maxLength":48,"description":"Public name of the agent, shown on the desktop."},
+            "generation":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Persistent lifecycle generation, strictly increasing between begins."},
+            "sequence":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Strictly increasing status number within a generation."},
+            "name":{"type":"string","minLength":1,"maxLength":48,"description":"Public agent name without PID."},
+            "pi_pid":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Pi process ID for display only, not a Windows liveness or ownership proof."},
             "panel":{"type":"boolean","description":"Show the shared desktop activity panel."},
             "outline":{"type":"boolean","description":"Outline the exact window while the agent acts."},
             "point":{"type":"boolean","description":"Mark the last native-confirmed physical pointer position."},

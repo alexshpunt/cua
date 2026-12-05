@@ -143,6 +143,23 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
     (current, client)
 }
 
+// The LPARAM carries two signed words. Don't claim a visual receipt for a
+// clipped coordinate, a failed mapping, a reparented window, or DPI virtualization.
+fn posted_point_proven(root: HWND, target: HWND, client: POINT, screen: POINT) -> bool {
+    if cua_driver_core::desktop_activity::current().is_none()
+        || !crate::dpi::current_thread_uses_per_monitor_v2()
+        || i16::try_from(client.x).is_err()
+        || i16::try_from(client.y).is_err()
+        || (target != root
+            && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(root, target) }.as_bool())
+    {
+        return false;
+    }
+    let mut mapped = client;
+    unsafe { ClientToScreen(target, &mut mapped) }.as_bool()
+        && (mapped.x, mapped.y) == (screen.x, screen.y)
+}
+
 /// Post a click at **client-area** coordinates of `root_hwnd`.
 ///
 /// Resolves to the deepest child HWND at the click point before posting,
@@ -176,7 +193,12 @@ pub fn post_click_screen(
     let root_hwnd = HWND(root as *mut _);
     let screen_pt = POINT { x: sx, y: sy };
     let (target, client) = deepest_child(root_hwnd, screen_pt);
-    post_click_on(target, client.x, client.y, count, button, modifiers)
+    let proven = posted_point_proven(root_hwnd, target, client, screen_pt);
+    post_click_on(target, client.x, client.y, count, button, modifiers)?;
+    if proven && count > 0 && posted_point_proven(root_hwnd, target, client, screen_pt) {
+        crate::desktop_activity::note_posted_pointer(sx, sy);
+    }
+    Ok(())
 }
 
 /// Prefix of the error when posted pointer input cannot reach the window at the point.
@@ -439,8 +461,13 @@ pub fn post_drag_screen(
             sleep(Duration::from_millis(step_delay_ms));
         }
     }
+    let screen = POINT { x: sx_to, y: sy_to };
+    let proven = posted_point_proven(root_hwnd, target, c_to, screen);
     unsafe {
         PostMessageW(Some(target), up_msg, wfree, make_lparam(c_to.x, c_to.y))?;
+    }
+    if proven {
+        crate::desktop_activity::note_posted_pointer(sx_to, sy_to);
     }
     if let Some(keys) = held.as_mut() {
         keys.posted(steps + 3);
@@ -468,7 +495,11 @@ pub fn post_wheel_screen(root: u64, sx: i32, sy: i32, delta_x: i32, delta_y: i32
     use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
     const WHEEL_DELTA: i32 = 120;
     let root_hwnd = HWND(root as *mut _);
-    let (target, _) = deepest_child(root_hwnd, POINT { x: sx, y: sy });
+    let screen = POINT { x: sx, y: sy };
+    let (target, client) = deepest_child(root_hwnd, screen);
+    let proven = i16::try_from(sx).is_ok()
+        && i16::try_from(sy).is_ok()
+        && posted_point_proven(root_hwnd, target, client, screen);
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
         anyhow::bail!(msg);
     }
@@ -488,6 +519,9 @@ pub fn post_wheel_screen(root: u64, sx: i32, sy: i32, delta_x: i32, delta_y: i32
     // Windows counts a wheel turn away from the user (content up) as positive.
     wheel(WM_MOUSEWHEEL, delta_y, -WHEEL_DELTA)?;
     wheel(WM_MOUSEHWHEEL, delta_x, WHEEL_DELTA)?;
+    if proven && (delta_x != 0 || delta_y != 0) {
+        crate::desktop_activity::note_posted_pointer(sx, sy);
+    }
     Ok(())
 }
 
@@ -1485,6 +1519,7 @@ pub fn send_drag_synthesized(
     if !release_accepted || !modifiers_accepted {
         bail!("The established drag reader did not confirm an inserted release; inspect the target before retrying.");
     }
+    crate::desktop_activity::note_drag_arrival(sx_to, sy_to);
     Ok(read)
 }
 

@@ -1160,6 +1160,11 @@ thread_local! {
 /// painted and nothing stale to erase — skip the present entirely).
 #[cfg(target_os = "windows")]
 fn composite_dirty(map: &RenderMap) -> Option<DirtyRect> {
+    // A Pi-owned driver still runs the local cursor state machine (including
+    // native presentation timing), but never paints a competing glyph.
+    if cua_driver_core::desktop_activity::persistent_cursor_enabled() {
+        return None;
+    }
     let screen = &map.platform;
     let (w, h) = (screen.virt_w.max(1), screen.virt_h.max(1));
     SURFACE.with(|cell| {

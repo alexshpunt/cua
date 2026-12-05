@@ -16,11 +16,16 @@ mod ipc;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-pub(crate) use self::ipc::{apply, end, note_direct, note_pointer_arrival, note_shared};
+pub(crate) use self::ipc::{
+    apply, end, note_direct, note_drag_arrival, note_pointer_arrival, note_posted_pointer,
+    note_shared,
+};
 
 const LIMIT: usize = 8;
 const RECENT_MS: u64 = 20_000;
 const STALE_MS: u64 = 2_000;
+pub(super) const INACTIVE_MS: u64 = 120_000;
+pub(super) const EXPIRE_MS: u64 = 600_000;
 
 macro_rules! labels {
     ($name:ident from $input:ident {$($variant:ident => $label:literal),+ $(,)?}
@@ -84,12 +89,38 @@ pub(super) struct Agent {
     pub(super) panel: bool,
     pub(super) outline: bool,
     pub(super) point: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cursor: Option<PersistentCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct PersistentCursor {
+    pub(super) generation: u64,
+    pub(super) last_activity_ms: u64,
+    pub(super) display: Option<DisplayIdentity>,
+    pub(super) pointer: Option<(i32, i32)>,
+    pub(super) window: Option<Window>,
+}
+
+impl PersistentCursor {
+    pub(super) fn activity_age(&self, now: u64) -> (u64, bool) {
+        let age = now.saturating_sub(self.last_activity_ms);
+        (age, age >= INACTIVE_MS)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct DisplayIdentity {
+    pub(super) name: String,
+    pub(super) pi_pid: u32,
 }
 
 struct Pending {
     action: Action,
     order: u64,
     shared: Option<Weak<()>>,
+    // Physical desktop pixels, ordered by when native execution confirmed the point.
+    point: Option<(u64, (i32, i32))>,
 }
 
 impl Pending {
@@ -104,6 +135,9 @@ pub(super) struct Session {
     row: Agent,
     pending: BTreeMap<u64, Pending>,
     order: u64,
+    latest_generation: u64,
+    status_sequence: u64,
+    committed_point_order: u64,
 }
 
 impl Session {
@@ -119,9 +153,13 @@ impl Session {
                 panel: false,
                 outline: false,
                 point: false,
+                cursor: None,
             },
             pending: BTreeMap::new(),
             order: 0,
+            latest_generation: 0,
+            status_sequence: 0,
+            committed_point_order: 0,
         }
     }
 
@@ -152,12 +190,32 @@ impl Session {
         }
         self.row.active = false;
         self.row.intent.clear();
+        self.row.cursor = None;
         self.add_recent(Kind::SessionEnded, outcome, now, false);
         true
     }
 
+    fn expire_anchor(&mut self, now: u64) {
+        if let Some(cursor) = &mut self.row.cursor {
+            if now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS {
+                cursor.pointer = None;
+                cursor.window = None;
+                for pending in self.pending.values_mut() {
+                    pending.point = None;
+                }
+            }
+        }
+    }
+
+    fn touch(&mut self, now: u64) {
+        if let Some(cursor) = &mut self.row.cursor {
+            cursor.last_activity_ms = now;
+        }
+    }
+
     fn apply(&mut self, update: Update, now: u64) -> Result<bool, &'static str> {
         update.validate_fields()?;
+        self.expire_anchor(now);
         match update {
             Update::Configure {
                 label,
@@ -176,16 +234,65 @@ impl Session {
                     }
                 }
             }
-            Update::Begin { intent } => {
+            Update::Begin { intent, generation } => {
                 if self.row.label.is_empty() {
                     return Err("activity_unconfigured");
                 }
                 if self.row.active {
                     return Err("activity_already_active");
                 }
+                if let Some(generation) = generation {
+                    if generation <= self.latest_generation {
+                        return Ok(false);
+                    }
+                    self.latest_generation = generation;
+                    self.status_sequence = 0;
+                    self.committed_point_order = 0;
+                    self.row.cursor = Some(PersistentCursor {
+                        generation,
+                        last_activity_ms: now,
+                        display: None,
+                        pointer: None,
+                        window: None,
+                    });
+                } else if self.latest_generation != 0 {
+                    return Ok(false);
+                }
                 self.row.active = true;
                 self.row.intent = intent.trim().to_owned();
                 self.add_recent(Kind::SessionStarted, Outcome::Completed, now, false);
+            }
+            Update::StatusUpdate {
+                generation,
+                sequence,
+                name,
+                pi_pid,
+                intent,
+                window,
+            } => {
+                let Some(cursor) = &mut self.row.cursor else {
+                    return Ok(false);
+                };
+                if cursor.generation != generation || sequence <= self.status_sequence {
+                    return Ok(false);
+                }
+                if window.as_ref().is_some_and(|window| {
+                    cursor_overlay::activity::identity_property(&window.identity, window.pid)
+                        .is_none()
+                }) {
+                    return Err("invalid_activity_window");
+                }
+                self.status_sequence = sequence;
+                cursor.display = Some(DisplayIdentity {
+                    name: name.trim().to_owned(),
+                    pi_pid,
+                });
+                if let Some(intent) = intent {
+                    self.row.intent = intent.trim().to_owned();
+                }
+                if window.is_some() && now.saturating_sub(cursor.last_activity_ms) < EXPIRE_MS {
+                    cursor.window = window;
+                }
             }
             Update::End { outcome } => {
                 return Ok(self.finish(outcome.into(), now));
@@ -209,6 +316,9 @@ impl Session {
                 }) {
                     return Err("invalid_activity_window");
                 }
+                if location == DesktopActivityLocation::Desktop {
+                    self.touch(now);
+                }
                 self.order += 1;
                 self.pending.insert(
                     id,
@@ -223,6 +333,7 @@ impl Session {
                         },
                         order: self.order,
                         shared: None,
+                        point: None,
                     },
                 );
             }
@@ -230,6 +341,17 @@ impl Session {
                 let Some(entry) = self.pending.remove(&id) else {
                     return Ok(false);
                 };
+                if entry.action.location == Location::Desktop {
+                    self.touch(now);
+                    if let (Some(cursor), Some((order, point)), DesktopActivityOutcome::Completed) =
+                        (&mut self.row.cursor, entry.point, outcome)
+                    {
+                        if order > self.committed_point_order {
+                            self.committed_point_order = order;
+                            cursor.pointer = Some(point);
+                        }
+                    }
+                }
                 self.add_recent(
                     entry.action.kind,
                     outcome.into(),
@@ -247,10 +369,12 @@ impl Session {
         call: &cua_driver_core::desktop_activity::Call,
         shared: bool,
         position: Option<(i32, i32)>,
+        now: u64,
     ) {
         if call.alive.strong_count() == 0 {
             return;
         }
+        self.expire_anchor(now);
         let Some(entry) = self.pending.get_mut(&call.id) else {
             return;
         };
@@ -262,7 +386,15 @@ impl Session {
         } else if call.independent_lane && entry.action.delivery == Delivery::Unknown {
             entry.action.delivery = Delivery::Direct;
         }
-        if position.is_some() && self.row.point {
+        if let Some(cursor) = &mut self.row.cursor {
+            if let Some(position) = position
+                .filter(|_| matches!(entry.action.kind, Kind::Click | Kind::Drag | Kind::Scroll))
+            {
+                self.order += 1;
+                entry.point = Some((self.order, position));
+                cursor.last_activity_ms = now;
+            }
+        } else if position.is_some() && self.row.point {
             entry.action.position = position;
             #[cfg(windows)]
             {
@@ -277,7 +409,20 @@ impl Session {
         self.row
             .recent
             .retain(|entry| now.saturating_sub(entry.at_ms) < RECENT_MS);
+        self.expire_anchor(now);
         let mut row = self.row.clone();
+        if row
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS)
+        {
+            // Keep the internal generation for a future operation, not a visible row.
+            row.active = false;
+            row.panel = false;
+            row.recent.clear();
+            row.cursor = None;
+            return row;
+        }
         if let Some(entry) = self
             .pending
             .values()
@@ -301,11 +446,24 @@ impl Session {
 
 /// A vanished publisher keeps recent entries but cannot keep an active row or cues.
 fn expire(row: &mut Agent, seen: u64, now: u64) {
+    if row
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS)
+    {
+        row.active = false;
+        row.action = None;
+        row.cursor = None;
+        row.panel = false;
+        row.recent.clear();
+        return;
+    }
     let age = now.saturating_sub(seen);
     if age >= STALE_MS && row.active {
         row.intent.clear();
         row.active = false;
         row.action = None;
+        row.cursor = None;
         row.outline = false;
         row.point = false;
         row.panel = false;
@@ -346,7 +504,8 @@ mod tests {
         assert_eq!(
             session.apply(
                 Update::Begin {
-                    intent: "Check the app".into()
+                    intent: "Check the app".into(),
+                    generation: None,
                 },
                 1
             ),
@@ -383,7 +542,7 @@ mod tests {
             independent_lane: false,
             alive: Arc::downgrade(&alive),
         };
-        session.note(&call, true, Some((-10, 15)));
+        session.note(&call, true, Some((-10, 15)), 3);
         let shown = session.project(4).action.unwrap();
         assert_eq!(shown.location, Location::Desktop);
         assert_eq!(shown.delivery, Delivery::Shared);
@@ -426,6 +585,169 @@ mod tests {
         assert!(!shown.active);
         assert!(shown.action.is_none());
         assert_eq!(shown.recent[0].outcome, Outcome::Interrupted);
+    }
+
+    fn begin(generation: u64) -> Update {
+        Update::Begin {
+            intent: "Inspect scratch window".into(),
+            generation: Some(generation),
+        }
+    }
+
+    fn persistent() -> Session {
+        let mut session = active();
+        session.finish(Outcome::Completed, 2);
+        assert_eq!(session.apply(begin(1), 3), Ok(true));
+        session
+    }
+
+    fn status(generation: u64, sequence: u64, window_id: u64) -> Update {
+        Update::StatusUpdate {
+            generation,
+            sequence,
+            name: "Scratch agent".into(),
+            pi_pid: 800,
+            intent: None,
+            window: Some(Window {
+                window_id,
+                pid: 72,
+                identity: "PiComputerUse.0123456789abcdef0123456789abcdef:72:1".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn ends_the_generation_and_never_accepts_old_status_or_position_into_the_next() {
+        let mut session = persistent();
+        assert_eq!(session.apply(status(1, 2, 100), 4), Ok(true));
+        assert_eq!(session.apply(status(1, 1, 101), 5), Ok(false));
+        assert_eq!(
+            session.project(5).cursor.unwrap().window.unwrap().window_id,
+            100
+        );
+        assert_eq!(
+            session.apply(start(10, DesktopActivityLocation::Desktop), 6),
+            Ok(true)
+        );
+        assert!(session.finish(Outcome::Completed, 7));
+        assert!(session.project(7).cursor.is_none());
+        assert_eq!(session.apply(status(1, 3, 102), 7), Ok(false));
+        assert_eq!(session.apply(begin(1), 8), Ok(false));
+        assert_eq!(session.apply(begin(2), 8), Ok(true));
+        assert_eq!(session.apply(status(1, 4, 102), 9), Ok(false));
+        assert_eq!(
+            session.apply(
+                Update::ActionEnd {
+                    id: 10,
+                    outcome: DesktopActivityOutcome::Completed
+                },
+                9
+            ),
+            Ok(false)
+        );
+        let cursor = session.project(9).cursor.unwrap();
+        assert!(cursor.window.is_none() && cursor.pointer.is_none());
+        assert_eq!(session.apply(status(2, 1, 103), 10), Ok(true));
+    }
+
+    #[test]
+    fn only_a_delivered_native_pointer_candidate_can_replace_the_resting_point() {
+        let mut session = persistent();
+        assert_eq!(session.apply(status(1, 1, 100), 4), Ok(true));
+        let alive = Arc::new(());
+        for (index, outcome) in [
+            DesktopActivityOutcome::Completed,
+            DesktopActivityOutcome::Refused,
+            DesktopActivityOutcome::Unknown,
+            DesktopActivityOutcome::Interrupted,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = index as u64 + 1;
+            let tick = id * 10;
+            assert_eq!(
+                session.apply(start(id, DesktopActivityLocation::Desktop), tick),
+                Ok(true)
+            );
+            let call = cua_driver_core::desktop_activity::Call {
+                owner: String::new(),
+                id,
+                independent_lane: false,
+                alive: Arc::downgrade(&alive),
+            };
+            session.note(
+                &call,
+                index % 2 != 0,
+                Some((-15 + index as i32, 123)),
+                tick + 1,
+            );
+            let projected = session.project(tick + 1);
+            assert_eq!(
+                projected.action.unwrap().position,
+                None,
+                "old HUD never draws a duplicate"
+            );
+            assert_eq!(
+                projected.cursor.unwrap().pointer,
+                (index != 0).then_some((-15, 123))
+            );
+            assert_eq!(
+                session.apply(Update::ActionEnd { id, outcome }, tick + 2),
+                Ok(true)
+            );
+            assert_eq!(
+                session.project(tick + 2).cursor.unwrap().pointer,
+                Some((-15, 123))
+            );
+        }
+        assert_eq!(session.apply(status(1, 2, 101), 45), Ok(true));
+        let cursor = session.project(45).cursor.unwrap();
+        assert_eq!(cursor.pointer, Some((-15, 123)));
+        assert_eq!(cursor.window.unwrap().window_id, 101);
+    }
+
+    #[test]
+    fn publisher_heartbeats_do_not_delay_inactivity_or_expiry_even_during_an_action() {
+        let mut session = persistent();
+        assert_eq!(session.apply(status(1, 1, 100), 4), Ok(true));
+        assert_eq!(
+            session.apply(start(9, DesktopActivityLocation::Desktop), 5),
+            Ok(true)
+        );
+        let idle = 5 + INACTIVE_MS;
+        let expired = 5 + EXPIRE_MS;
+        assert_eq!(
+            session
+                .project(idle - 1)
+                .cursor
+                .unwrap()
+                .activity_age(idle - 1),
+            (119_999, false)
+        );
+        assert_eq!(
+            session.project(idle).cursor.unwrap().activity_age(idle),
+            (120_000, true)
+        );
+        assert_eq!(session.apply(status(1, 2, 101), expired - 1), Ok(true));
+        let mut from_live_publisher = session.project(expired - 1);
+        assert!(from_live_publisher.active);
+        expire(&mut from_live_publisher, expired - 1, expired);
+        assert!(!from_live_publisher.active && from_live_publisher.cursor.is_none());
+        assert!(!session.project(expired).active);
+        assert_eq!(
+            session.apply(
+                Update::ActionEnd {
+                    id: 9,
+                    outcome: DesktopActivityOutcome::Completed
+                },
+                expired + 1
+            ),
+            Ok(true)
+        );
+        let revived = session.project(expired + 1).cursor.unwrap();
+        assert_eq!(revived.activity_age(expired + 1), (0, false));
+        assert!(revived.window.is_none() && revived.pointer.is_none());
     }
 
     #[test]

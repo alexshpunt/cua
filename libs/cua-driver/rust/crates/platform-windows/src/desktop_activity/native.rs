@@ -3,14 +3,17 @@
 
 //! Owner-thread presentation for the elected desktop worker.
 
-use super::{Action, Agent, Delivery, Location};
+use super::{Action, Agent, Delivery, Location, PersistentCursor, INACTIVE_MS};
 use crate::activity::native::{
     create_protected_hud, exact_window_frame, flush_capture_exclusion, register_protected_hud_class,
 };
 use crate::overlay::{WinSurface, WinZOrderEnforcer};
 use cua_driver_contract::activity_label_is_valid;
 use cursor_overlay::activity::{paint_hud_text, ActivityRect};
-use cursor_overlay::{session_fill_rgba, ZOrderEnforcer};
+use cursor_overlay::{
+    paint_compiled_theme_with_tint, session_fill_rgba, CursorVisualState, ReducedMotion,
+    ZOrderEnforcer,
+};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
@@ -144,6 +147,10 @@ pub(super) struct Renderer {
     panel: Option<Hud<Panel>>,
     cues: HashMap<String, Cues>,
     applications: HashMap<String, Option<String>>,
+    cursors: HashMap<String, PersistentMark>,
+    animating: bool,
+    motion_checked_at: u64,
+    reduce_motion: bool,
 }
 
 impl Renderer {
@@ -157,7 +164,11 @@ impl Renderer {
         Some(Self::default())
     }
 
-    pub(super) fn render(&mut self, rows: &[Agent], panel: bool) {
+    pub(super) fn animating(&self) -> bool {
+        self.animating
+    }
+
+    pub(super) fn render(&mut self, rows: &[Agent], panel: bool, now: u64) {
         unsafe {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -168,7 +179,7 @@ impl Renderer {
         let mut used_applications = HashSet::new();
         let layout = (panel && !rows.is_empty())
             .then(|| {
-                Panel::layout(rows, |action| {
+                Panel::layout(rows, now, |action| {
                     let window = action
                         .window
                         .as_ref()
@@ -222,7 +233,9 @@ impl Renderer {
                 cue.outline = Default::default();
             }
             let dot = action.position.filter(|&(x, y)| {
-                frame.is_none_or(|(_, r)| action.position_frame == Some(r) && contains(r, x, y))
+                agent.cursor.is_none()
+                    && frame
+                        .is_none_or(|(_, r)| action.position_frame == Some(r) && contains(r, x, y))
             });
             if let Some((bounds, mark)) = dot.filter(|_| agent.point).and_then(|(x, y)| {
                 PointMark::layout(x, y, &agent.label, action.kind.label(), color)
@@ -234,11 +247,36 @@ impl Renderer {
             anchored.push((agent.id.as_str(), action, frame));
         }
         self.cues.retain(|id, _| used.contains(id.as_str()));
-        // Batch the composition barrier across new surfaces; avoid one DWM wait per cue edge.
-        let pending =
-            self.panel.as_ref().is_some_and(Hud::pending) || self.cues.values().any(Cues::pending);
+        if self.motion_checked_at == 0 || now.saturating_sub(self.motion_checked_at) >= 1_000 {
+            self.motion_checked_at = now;
+            self.reduce_motion = reduce_motion_requested();
+        }
+        let mut resting = Vec::new();
+        self.animating = false;
+        for row in rows.iter().filter(|row| row.active && row.point) {
+            let Some(cursor) = &row.cursor else { continue };
+            let Some(anchor) = anchor(cursor) else {
+                continue;
+            };
+            let mark = self.cursors.entry(row.id.clone()).or_default();
+            if mark.update(row, cursor, anchor, now, self.reduce_motion) {
+                self.animating |= mark.animating;
+                resting.push((row.id.as_str(), cursor, anchor));
+            }
+        }
+        self.cursors
+            .retain(|id, _| resting.iter().any(|(key, _, _)| id == key));
+
+        // New protected HWNDs stay hidden until the compositor commits exclusion.
+        let pending = self.panel.as_ref().is_some_and(Hud::pending)
+            || self.cues.values().any(Cues::pending)
+            || self
+                .cursors
+                .values()
+                .any(|mark| mark.hud.as_ref().is_some_and(Hud::pending));
         if pending && !flush_capture_exclusion() {
             self.cues.clear();
+            self.cursors.clear();
             self.panel = None;
             return;
         }
@@ -255,6 +293,13 @@ impl Renderer {
             }
             if let Some(point) = &cue.point {
                 point.show(target);
+            }
+        }
+        for (id, cursor, expected) in resting {
+            if expected.window_frame.is_some() && anchor(cursor) != Some(expected) {
+                self.cursors.remove(id);
+            } else if let Some(hud) = &self.cursors[id].hud {
+                hud.show(None);
             }
         }
         if let Some(panel) = &self.panel {
@@ -446,6 +491,260 @@ impl PointMark {
     }
 }
 
+fn reduce_motion_requested() -> bool {
+    let mut enabled = windows::core::BOOL(0);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut windows::core::BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_err()
+            || !enabled.as_bool()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Anchor {
+    point: (i32, i32),
+    window_frame: Option<ActivityRect>,
+}
+
+fn anchor(cursor: &PersistentCursor) -> Option<Anchor> {
+    let anchor = if let Some(point) = cursor.pointer {
+        Anchor {
+            point,
+            window_frame: None,
+        }
+    } else {
+        let w = cursor.window.as_ref()?;
+        let hwnd = HWND(w.window_id as *mut _);
+        if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+            return None;
+        }
+        let frame = exact_window_frame(w.window_id, w.pid, &w.identity)?;
+        Anchor {
+            point: (
+                frame.x + frame.width as i32 / 2,
+                frame.y + frame.height as i32 / 2,
+            ),
+            window_frame: Some(frame),
+        }
+    };
+    monitor(
+        POINT {
+            x: anchor.point.0,
+            y: anchor.point.1,
+        },
+        false,
+    )?;
+    Some(anchor)
+}
+
+const GLIDE_MS: u64 = 160;
+const FADE_MS: u64 = 450;
+
+#[derive(Default)]
+struct PersistentMark {
+    hud: Option<Hud<CursorGlyph>>,
+    generation: u64,
+    from: (i32, i32),
+    to: (i32, i32),
+    since: u64,
+    animating: bool,
+}
+
+impl PersistentMark {
+    fn position(&self, now: u64) -> (i32, i32) {
+        let t = (now.saturating_sub(self.since) as f64 / GLIDE_MS as f64).min(1.0);
+        let t = 1.0 - (1.0 - t).powi(3);
+        let lerp =
+            |from, to| (f64::from(from) + (f64::from(to) - f64::from(from)) * t).round() as i32;
+        (lerp(self.from.0, self.to.0), lerp(self.from.1, self.to.1))
+    }
+
+    fn update(
+        &mut self,
+        row: &Agent,
+        cursor: &PersistentCursor,
+        anchor: Anchor,
+        now: u64,
+        reduced: bool,
+    ) -> bool {
+        if self.generation != cursor.generation || reduced {
+            self.generation = cursor.generation;
+            self.from = anchor.point;
+            self.to = anchor.point;
+        } else if self.to != anchor.point {
+            self.from = self.position(now);
+            self.to = anchor.point;
+            self.since = now;
+        }
+        let mut position = self.position(now);
+        // Missing monitor space is not a new destination. Do not glide through it.
+        if monitor(
+            POINT {
+                x: position.0,
+                y: position.1,
+            },
+            false,
+        )
+        .is_none()
+        {
+            self.from = self.to;
+            position = self.to;
+        }
+        let (age, inactive) = cursor.activity_age(now);
+        let fade = if reduced {
+            FADE_MS
+        } else {
+            age.saturating_sub(INACTIVE_MS).min(FADE_MS)
+        };
+        let opacity = if inactive {
+            255 - (97 * fade / FADE_MS) as u8
+        } else {
+            255
+        };
+        self.animating = position != self.to || (inactive && fade < FADE_MS);
+        let (name, pid) = cursor
+            .display
+            .as_ref()
+            .map_or((row.label.as_str(), None), |id| {
+                (id.name.as_str(), Some(id.pi_pid))
+            });
+        let state = if inactive {
+            format!("Inactive · {}s", age / 1_000)
+        } else {
+            format!("{}s since activity", age / 1_000)
+        };
+        let Some((bounds, glyph)) = CursorGlyph::layout(
+            position,
+            name,
+            pid.map_or(state.clone(), |pid| format!("{pid} · {state}")),
+            session_fill_rgba(&row.id),
+            opacity,
+        ) else {
+            return false;
+        };
+        Hud::update(&mut self.hud, bounds, glyph, CursorGlyph::paint);
+        self.hud.is_some()
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CursorGlyph {
+    tip: (i32, i32),
+    label: (i32, i32, i32),
+    flip_x: bool,
+    flip_y: bool,
+    name: String,
+    detail: String,
+    scale: u32,
+    color: [u8; 4],
+    opacity: u8,
+}
+
+impl CursorGlyph {
+    fn layout(
+        (x, y): (i32, i32),
+        name: &str,
+        detail: String,
+        color: [u8; 4],
+        opacity: u8,
+    ) -> Option<(ActivityRect, Self)> {
+        let Monitor { screen, scale, .. } = monitor(POINT { x, y }, false)?;
+        let s = |n| scaled(n, scale);
+        let right = screen.x + screen.width as i32;
+        let bottom = screen.y + screen.height as i32;
+        let flip_x = right - x < s(42);
+        let flip_y = bottom - y < s(42);
+        let label_w = s(168).min(screen.width as i32);
+        let label_x = if right - x >= label_w + s(35) {
+            x + s(35)
+        } else {
+            x - label_w - s(12)
+        }
+        .clamp(screen.x, right - label_w);
+        let label_y = if flip_y { y - s(30) } else { y + s(12) }
+            .clamp(screen.y, (bottom - s(30)).max(screen.y));
+        // A fixed-size surface can move across the monitor without replacing
+        // its HWND (and repeating the capture-exclusion composition barrier).
+        let width = s(260).min(screen.width as i32);
+        let height = s(96).min(screen.height as i32);
+        let left = (x - s(48)).min(label_x).clamp(screen.x, right - width);
+        let top = (y - s(48)).min(label_y).clamp(screen.y, bottom - height);
+        Some((
+            rect(left, top, width, height)?,
+            Self {
+                tip: (x - left, y - top),
+                label: (label_x - left, label_y - top, label_w),
+                flip_x,
+                flip_y,
+                name: name.to_owned(),
+                detail,
+                scale,
+                color,
+                opacity,
+            },
+        ))
+    }
+
+    fn paint(pixmap: &mut Pixmap, glyph: &Self) {
+        let s = |n| scaled(n, glyph.scale);
+        let (x, y, w) = glyph.label;
+        let faded = |[r, g, b, a]: [u8; 4]| {
+            [
+                r,
+                g,
+                b,
+                (u16::from(a) * u16::from(glyph.opacity) / 255) as u8,
+            ]
+        };
+        fill(pixmap, x, y, w, s(30), faded(BACKGROUND));
+        fill(pixmap, x, y, s(2), s(30), faded(glyph.color));
+        line(
+            pixmap,
+            &glyph.name,
+            x + s(7),
+            y + s(1),
+            w - s(14),
+            s(12),
+            faded(TEXT),
+        );
+        line(
+            pixmap,
+            &glyph.detail,
+            x + s(7),
+            y + s(15),
+            w - s(14),
+            s(10),
+            faded(MUTED),
+        );
+        let heading = match (glyph.flip_x, glyph.flip_y) {
+            (false, false) => 1.0,
+            (true, false) => 3.0,
+            (true, true) => 5.0,
+            (false, true) => 7.0,
+        } * std::f32::consts::FRAC_PI_4;
+        let visual = CursorVisualState {
+            reduced_motion: ReducedMotion::On,
+            ..Default::default()
+        };
+        paint_compiled_theme_with_tint(
+            pixmap,
+            &cursor_overlay::embedded_default_theme(),
+            &visual,
+            glyph.tip.0 as f32,
+            glyph.tip.1 as f32,
+            heading,
+            glyph.scale as f32 / 100.0,
+            f32::from(glyph.opacity) / 255.0,
+            Some(glyph.color),
+        );
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct PanelAgent {
     name: String,
@@ -469,6 +768,7 @@ struct Panel {
 impl Panel {
     fn layout<'a>(
         rows: &'a [Agent],
+        now: u64,
         mut target_name: impl FnMut(&'a Action) -> Option<String>,
     ) -> Option<(ActivityRect, Self)> {
         let Monitor { work, scale, .. } = monitor(POINT { x: 0, y: 0 }, true)?;
@@ -528,6 +828,22 @@ impl Panel {
                         )
                     },
                 );
+                let (status, route) = agent.cursor.as_ref().map_or((status, route.clone()), |c| {
+                    let age = now.saturating_sub(c.last_activity_ms);
+                    let age_text = format!("{}s since activity", age / 1_000);
+                    (
+                        if age >= INACTIVE_MS {
+                            "Inactive"
+                        } else {
+                            status
+                        },
+                        if route.is_empty() || age >= INACTIVE_MS {
+                            age_text
+                        } else {
+                            format!("{route}  ·  {age_text}")
+                        },
+                    )
+                });
                 PanelAgent {
                     name: agent.label.clone(),
                     purpose: agent.intent.clone(),

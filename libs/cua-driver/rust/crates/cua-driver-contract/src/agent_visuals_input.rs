@@ -21,6 +21,18 @@ pub enum DesktopActivityInput {
     },
     Begin {
         intent: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+    },
+    StatusUpdate {
+        generation: u64,
+        sequence: u64,
+        name: String,
+        pi_pid: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window: Option<DesktopActivityWindow>,
     },
     End {
         outcome: DesktopActivityOutcome,
@@ -110,9 +122,28 @@ impl DesktopActivityInput {
             Self::Configure { label, .. } if !activity_label_is_valid(label, 48) => {
                 Err("invalid_activity_label")
             }
-            Self::Begin { intent } if !activity_label_is_valid(intent, 120) => {
-                Err("invalid_activity_intent")
+            Self::Begin {
+                generation: Some(generation),
+                ..
             }
+            | Self::StatusUpdate { generation, .. }
+                if !(1..=MAX_GENERATION).contains(generation) =>
+            {
+                Err("invalid_activity_generation")
+            }
+            Self::StatusUpdate { sequence, .. } if !(1..=MAX_GENERATION).contains(sequence) => {
+                Err("invalid_activity_sequence")
+            }
+            Self::StatusUpdate { name, pi_pid, .. }
+                if !activity_label_is_valid(name, 48) || *pi_pid == 0 =>
+            {
+                Err("invalid_activity_identity")
+            }
+            Self::Begin { intent, .. }
+            | Self::StatusUpdate {
+                intent: Some(intent),
+                ..
+            } if !activity_label_is_valid(intent, 120) => Err("invalid_activity_intent"),
             Self::End { outcome }
                 if !matches!(
                     outcome,
@@ -128,10 +159,17 @@ impl DesktopActivityInput {
             }
             Self::ActionStart {
                 location,
+                window: Some(_),
+                ..
+            } if *location != DesktopActivityLocation::Desktop => Err("invalid_activity_window"),
+            Self::ActionStart {
                 window: Some(window),
                 ..
-            } if *location != DesktopActivityLocation::Desktop
-                || !(1..=MAX_GENERATION).contains(&window.window_id)
+            }
+            | Self::StatusUpdate {
+                window: Some(window),
+                ..
+            } if !(1..=MAX_GENERATION).contains(&window.window_id)
                 || window.pid == 0
                 || window.identity.len() > 128 =>
             {
