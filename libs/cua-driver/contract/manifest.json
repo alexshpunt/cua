@@ -35,6 +35,12 @@
             ],
             "type": "string"
           },
+          "generation": {
+            "description": "Persistent lifecycle generation, strictly increasing between begins.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
           "id": {
             "description": "Adapter action identifier scoped to this transport.",
             "maximum": 9007199254740991,
@@ -83,6 +89,12 @@
             ],
             "type": "string"
           },
+          "name": {
+            "description": "Public agent name without PID.",
+            "maxLength": 48,
+            "minLength": 1,
+            "type": "string"
+          },
           "operation": {
             "description": "Activity lifecycle or presentation update.",
             "enum": [
@@ -90,7 +102,8 @@
               "begin",
               "end",
               "action_start",
-              "action_end"
+              "action_end",
+              "status_update"
             ],
             "type": "string"
           },
@@ -112,9 +125,21 @@
             "description": "Show the shared desktop activity panel.",
             "type": "boolean"
           },
+          "pi_pid": {
+            "description": "Pi process ID for display only, not a Windows liveness or ownership proof.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
           "point": {
             "description": "Mark the last native-confirmed physical pointer position.",
             "type": "boolean"
+          },
+          "sequence": {
+            "description": "Strictly increasing status number within a generation.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
           },
           "window": {
             "additionalProperties": false,
