@@ -470,13 +470,15 @@ impl Renderer {
         }
         self.cues.retain(|id, _| used.contains(id.as_str()));
         let mut resting = HashSet::new();
+        let mut frames = Vec::new();
+        let mut card_bounds = Vec::new();
         for row in rows.iter().filter(|row| row.active && row.point) {
             let Some(cursor) = &row.cursor else { continue };
             let Some(point) = cursor.resting_point() else {
                 continue;
             };
             let mark = self.cursors.entry(row.id.clone()).or_default();
-            if mark.update(
+            if let Some(frame) = mark.prepare(
                 row,
                 cursor,
                 point,
@@ -488,10 +490,23 @@ impl Renderer {
                 interact.then_some(pointer).flatten(),
             ) {
                 self.animating |= mark.animating;
-                resting.insert(row.id.as_str());
+                let id = row.id.as_str();
+                resting.insert(id);
+                if let Some((full, _, _)) = &frame.card {
+                    card_bounds.push(*full);
+                }
+                frames.push((id, frame));
             }
         }
         self.cursors.retain(|id, _| resting.contains(id.as_str()));
+        // Use the entire expanded footprint so tags don't hop mid-reveal, and
+        // use this frame's geometry rather than whichever HWND was updated first.
+        for (id, frame) in frames {
+            self.cursors
+                .get_mut(id)
+                .expect("prepared mark")
+                .present(frame, &card_bounds);
+        }
 
         // New protected HWNDs stay hidden until the compositor commits exclusion.
         let pending = self.panel.as_ref().is_some_and(Hud::pending)
@@ -523,8 +538,11 @@ impl Renderer {
                 point.show(target);
             }
         }
-        let active_surfaces =
-            self.panel.is_some() || self.cursors.values().any(|mark| mark.tag.is_some());
+        let active_surfaces = self.panel.is_some()
+            || self
+                .cursors
+                .values()
+                .any(|mark| mark.tag.is_some() || mark.card.is_some());
         // Create and prove capture exclusion before acquiring a gate for new HWNDs.
         // An input call must not wait on a renderer that has no live hit region.
         if active_surfaces && !interact && controls && !events.topology_changed {
@@ -941,6 +959,11 @@ struct PersistentMark {
     animating: bool,
 }
 
+struct MarkFrame {
+    tag: TagLayout,
+    card: Option<(ActivityRect, View, Card)>,
+}
+
 impl PersistentMark {
     fn press(&mut self, press: interaction::Press) {
         if press.down {
@@ -959,7 +982,7 @@ impl PersistentMark {
         (lerp(self.from.0, self.to.0), lerp(self.from.1, self.to.1))
     }
 
-    fn update(
+    fn prepare(
         &mut self,
         row: &Agent,
         cursor: &PersistentCursor,
@@ -970,10 +993,8 @@ impl PersistentMark {
         preview: Option<&RenderPreview>,
         controls: bool,
         pointer: Option<(i32, i32)>,
-    ) -> bool {
-        let Some(destination_monitor) = monitor(point.position(), MONITOR_DEFAULTTONEAREST) else {
-            return false;
-        };
+    ) -> Option<MarkFrame> {
+        let destination_monitor = monitor(point.position(), MONITOR_DEFAULTTONEAREST)?;
         let (destination, destination_area) = place_cursor(point, destination_monitor);
         if self.generation != cursor.generation {
             self.generation = cursor.generation;
@@ -1031,7 +1052,8 @@ impl PersistentMark {
         };
         let (glyph_bounds, glyph) = CursorGlyph::layout_on(position, marks, area);
         Hud::update(&mut self.glyph, glyph_bounds, glyph, CursorGlyph::paint);
-        let tag = CursorTag::layout_on(
+        self.glyph.as_ref()?;
+        let tag = TagLayout::new(
             position,
             &card_row.name,
             detail,
@@ -1040,16 +1062,16 @@ impl PersistentMark {
             controls.then(|| TagControl::new(sample.amount, hovered)),
             area,
         );
-        let card_layout = tag
-            .as_ref()
-            .filter(|_| sample.amount > 0.0 && self.glyph.is_some())
-            .and_then(|(label, _)| {
+        let card = tag
+            .bounds(&[])
+            .filter(|_| sample.amount > 0.0)
+            .and_then(|label| {
                 let display = monitor(position, MONITOR_DEFAULTTONEAREST)?;
                 let preview = preview
                     .filter(|sample| exact_window(&sample.target))
                     .map(|sample| paint::Thumbnail::Ready(sample.pixmap.clone()));
                 Card::layout(
-                    *label,
+                    label,
                     display.work,
                     area.scale,
                     card_row,
@@ -1058,9 +1080,15 @@ impl PersistentMark {
                         .preview_revision
                         .map(|_| preview.unwrap_or(paint::Thumbnail::Pending)),
                 )
-                .and_then(|(full, card)| card.view(full, sample).map(|view| (view, card)))
+                .and_then(|(full, card)| card.view(full, sample).map(|view| (full, view, card)))
             });
-        if let Some((bounds, tag)) = tag.filter(|_| self.glyph.is_some()) {
+        Some(MarkFrame { tag, card })
+    }
+
+    fn present(&mut self, frame: MarkFrame, card_bounds: &[ActivityRect]) {
+        let positioned = frame.tag.place(card_bounds);
+        let tag_hidden = positioned.is_none();
+        if let Some((bounds, tag)) = positioned {
             Hud::update_class(
                 &mut self.tag,
                 bounds,
@@ -1069,14 +1097,14 @@ impl PersistentMark {
                 interaction::CLASS,
             );
         } else {
+            self.pressed = false;
             self.tag = None;
         }
-        if let Some((view, card)) = card_layout.filter(|_| self.tag.is_some()) {
+        if let Some((_, view, card)) = frame.card.filter(|_| tag_hidden || self.tag.is_some()) {
             Hud::update_frame(&mut self.card, view, card, Card::paint_frame);
         } else {
             self.card = None;
         }
-        self.glyph.is_some()
     }
 }
 
@@ -1153,8 +1181,16 @@ struct CursorTag {
     control: Option<TagControl>,
 }
 
-impl CursorTag {
-    fn layout_on(
+/// A tag can move independently of the glyph and of its card's reveal anchor.
+struct TagLayout {
+    candidates: [Option<ActivityRect>; 4],
+    tag: CursorTag,
+    padding: i32,
+    priority: i32,
+}
+
+impl TagLayout {
+    fn new(
         (x, y): (i32, i32),
         name: &str,
         detail: String,
@@ -1165,12 +1201,13 @@ impl CursorTag {
             bounds: screen,
             scale,
         }: CursorArea,
-    ) -> Option<(ActivityRect, Self)> {
+    ) -> Self {
         let s = |n| scaled(n, scale);
         let right = screen.x + screen.width as i32;
         let bottom = screen.y + screen.height as i32;
         let gap = s(23);
         let edge = s(5);
+        let label_h = s(24);
         let detail_width = if detail.is_empty() {
             0
         } else {
@@ -1183,31 +1220,27 @@ impl CursorTag {
         let desired = padding + name_width + detail_width;
         let room_right = right - x - gap - edge;
         let room_left = x - screen.x - gap - edge;
-        let use_right = room_right >= desired || (room_left < desired && room_right >= room_left);
-        let label_w = desired.min(if use_right { room_right } else { room_left });
-        let priority = if inactive { detail_width } else { 0 };
-        let name_width = name_width.min((label_w - padding - priority).max(s(10)));
-        if label_w - padding < s(10) {
-            return None;
-        }
-        let label_x = if use_right {
-            x + gap
-        } else {
-            x - gap - label_w
+        let prefer_right =
+            room_right >= desired || (room_left < desired && room_right >= room_left);
+        let prefer_below = bottom - y >= label_h + s(17) + edge;
+        let candidate = |on_right, below| {
+            let w = desired.min(if on_right { room_right } else { room_left });
+            if w - padding < s(10) || screen.height as i32 <= label_h + edge * 2 {
+                return None;
+            }
+            let left = if on_right { x + gap } else { x - gap - w };
+            let top = if below { y + s(17) } else { y - label_h - s(7) }
+                .clamp(screen.y + edge, bottom - label_h - edge);
+            rect(left, top, w, label_h)
         };
-        let label_h = s(24);
-        if screen.height as i32 <= label_h + edge * 2 {
-            return None;
-        }
-        let label_y = if bottom - y >= label_h + s(17) + edge {
-            y + s(17)
-        } else {
-            y - label_h - s(7)
-        }
-        .clamp(screen.y + edge, bottom - label_h - edge);
-        Some((
-            rect(label_x, label_y, label_w, label_h)?,
-            Self {
+        Self {
+            candidates: [
+                candidate(prefer_right, prefer_below),
+                candidate(!prefer_right, prefer_below),
+                candidate(prefer_right, !prefer_below),
+                candidate(!prefer_right, !prefer_below),
+            ],
+            tag: CursorTag {
                 name_width,
                 name: name.to_owned(),
                 detail,
@@ -1216,7 +1249,46 @@ impl CursorTag {
                 inactive,
                 control,
             },
-        ))
+            padding,
+            priority: if inactive { detail_width } else { 0 },
+        }
+    }
+
+    fn bounds(&self, cards: &[ActivityRect]) -> Option<ActivityRect> {
+        let clearance = scaled(6, self.tag.scale);
+        self.candidates.into_iter().flatten().find(|tag| {
+            cards.iter().all(|card| {
+                tag.x + tag.width as i32 <= card.x - clearance
+                    || card.x + card.width as i32 + clearance <= tag.x
+                    || tag.y + tag.height as i32 <= card.y - clearance
+                    || card.y + card.height as i32 + clearance <= tag.y
+            })
+        })
+    }
+
+    fn place(mut self, cards: &[ActivityRect]) -> Option<(ActivityRect, CursorTag)> {
+        let bounds = self.bounds(cards)?;
+        let name_room = bounds.width as i32 - self.padding - self.priority;
+        self.tag.name_width = self
+            .tag
+            .name_width
+            .min(name_room.max(scaled(10, self.tag.scale)));
+        Some((bounds, self.tag))
+    }
+}
+
+impl CursorTag {
+    #[cfg(test)]
+    fn layout_on(
+        position: (i32, i32),
+        name: &str,
+        detail: String,
+        appearance: CursorAppearance,
+        inactive: bool,
+        control: Option<TagControl>,
+        area: CursorArea,
+    ) -> Option<(ActivityRect, Self)> {
+        TagLayout::new(position, name, detail, appearance, inactive, control, area).place(&[])
     }
 
     fn paint(pixmap: &mut Pixmap, tag: &Self) {
@@ -1234,7 +1306,11 @@ impl CursorTag {
             pigments.tag,
             pigments.edge,
         );
-        let ink = [14, 18, 30, 255];
+        let ink = if tag.inactive {
+            [62, 70, 83, 255]
+        } else {
+            [14, 18, 30, 255]
+        };
         let mut text_x = s(8);
         if tag.inactive {
             let mut dot = PathBuilder::new();
@@ -1434,6 +1510,17 @@ mod visual_proof {
             })
             .expect("Opaque pointer body");
         assert_eq!(inactive.pixels()[body].alpha(), 255);
+        let dark_outline = |image: &Pixmap| {
+            image
+                .pixels()
+                .iter()
+                .any(|pixel| pixel.alpha() >= 128 && pixel.blue() < pixel.alpha() / 2)
+        };
+        assert!(!dark_outline(&active));
+        assert!(
+            dark_outline(&inactive),
+            "The white rim remains legible over white content"
+        );
     }
 
     #[test]
@@ -1611,8 +1698,9 @@ mod visual_proof {
                 let mut tags = Vec::new();
                 for (pos, row, open, hover, opacity, detail) in [
                     ((s(80), s(160)), atlas.clone(), true, false, 255, ""),
-                    // Put one peer on top of Atlas's card to exercise the stack.
-                    ((s(321), s(265)), beacon.clone(), false, true, 255, ""),
+                    // The peer's default tag crosses Atlas's card edge, but the
+                    // upper candidate has room. Its actual cursor stays on the card.
+                    ((s(379), s(205)), beacon.clone(), false, true, 255, ""),
                     (
                         (s(440), s(403)),
                         cairn.clone(),
@@ -1627,7 +1715,7 @@ mod visual_proof {
                         opacity,
                     };
                     let (bounds, glyph) = CursorGlyph::layout_on(pos, appearance, area);
-                    let (label, tag) = CursorTag::layout_on(
+                    let tag = TagLayout::new(
                         pos,
                         &row.name,
                         detail.into(),
@@ -1635,12 +1723,10 @@ mod visual_proof {
                         row.state == State::Inactive,
                         Some(TagControl::new(f64::from(u8::from(open)), hover)),
                         area,
-                    )
-                    .unwrap();
-                    tags.push(raster(label, &|pixmap| CursorTag::paint(pixmap, &tag)));
+                    );
                     if open {
                         let (card, content) = Card::layout(
-                            label,
+                            tag.bounds(&[]).unwrap(),
                             work,
                             scale,
                             row.clone(),
@@ -1659,8 +1745,15 @@ mod visual_proof {
                         assert_eq!(edge.alpha(), backing.alpha());
                         assert!(edge.blue() < backing.blue(), "Soft shadow inside the panel");
                         if opacity != 255 {
-                            let (plain, _) =
-                                Card::layout(label, work, scale, row, opacity, None).unwrap();
+                            let (plain, _) = Card::layout(
+                                tag.bounds(&[]).unwrap(),
+                                work,
+                                scale,
+                                row,
+                                opacity,
+                                None,
+                            )
+                            .unwrap();
                             assert!(card.height >= plain.height + scaled(89, scale) as u32);
                             let active: &(ActivityRect, Pixmap) = &cards[0];
                             let ink = |surface: &Pixmap| {
@@ -1679,8 +1772,35 @@ mod visual_proof {
                         }
                         cards.push(painted);
                     }
+                    tags.push(tag);
                     cursors.push(raster(bounds, &|pixmap| CursorGlyph::paint(pixmap, &glyph)));
                 }
+                let card_bounds: Vec<_> = cards.iter().map(|(bounds, _)| *bounds).collect();
+                let atlas_card = card_bounds[0];
+                let preferred = tags[1].bounds(&[]).unwrap();
+                assert!(paint::contains(
+                    atlas_card,
+                    (preferred.x + s(4), preferred.y + s(10))
+                ));
+                assert!(!paint::contains(
+                    atlas_card,
+                    (
+                        preferred.x + preferred.width as i32 - s(4),
+                        preferred.y + s(10)
+                    )
+                ));
+                assert!(
+                    tags[1].bounds(&[work]).is_none(),
+                    "All candidates covered: no tag"
+                );
+                let tags: Vec<_> = tags
+                    .into_iter()
+                    .map(|tag| tag.place(&card_bounds).expect("Free fixture placement"))
+                    .map(|(label, tag)| raster(label, &|pixmap| CursorTag::paint(pixmap, &tag)))
+                    .collect();
+                let peer_tag = tags[1].0;
+                assert_ne!(peer_tag, preferred);
+                assert!(peer_tag.y + peer_tag.height as i32 + s(6) <= atlas_card.y);
                 for layer in HUD_STACK {
                     match layer {
                         HudLayer::List => {
@@ -1699,7 +1819,6 @@ mod visual_proof {
                     }
                 }
                 let (peer, peer_pixels) = &cursors[1];
-                let atlas_card = cards[0].0;
                 let inactive_card = cards[1].0;
                 assert!(atlas_card.x + (atlas_card.width as i32) < inactive_card.x);
                 assert!(inactive_card.x + (inactive_card.width as i32) < drag_bounds.x);
@@ -1717,21 +1836,9 @@ mod visual_proof {
                     Some(cursor_pixel),
                     "The cursor paints above the other agent's card"
                 );
-                let (peer_tag, peer_tag_pixels) = &tags[1];
-                let (x, y) = (peer_tag.x + s(8), peer_tag.y + s(20));
-                assert!(
-                    paint::contains(atlas_card, (x, y)),
-                    "Peer tag must overlap the card"
-                );
-                let tag_pixel = peer_tag_pixels.pixel(s(8) as u32, s(20) as u32).unwrap();
-                assert_eq!(tag_pixel.alpha(), 255);
-                let stacked = desk.pixel(x as u32, y as u32).unwrap();
-                let card_pixel = cards[0]
-                    .1
-                    .pixel((x - atlas_card.x) as u32, (y - atlas_card.y) as u32)
-                    .unwrap();
-                assert!(stacked.blue().abs_diff(card_pixel.blue()) <= 8);
-                assert_ne!(stacked, tag_pixel, "The peer tag paints below the card");
+                for (left, top) in [(list_bounds.x, s(79)), (drag_bounds.x, s(611))] {
+                    fill(&mut desk, left - s(4), top - s(2), s(180), s(19), document);
+                }
                 line(
                     &mut desk,
                     "Expanded list · toggle hover",

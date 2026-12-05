@@ -40,8 +40,8 @@ impl Pigments {
             tint(blend(lab.l, 0.70), blend(chroma, chroma * 0.25))
         };
         Self {
-            tag: tint(blend(tag_l, 0.70), blend(0.06, 0.015)),
-            edge: tint(0.60, blend(0.06, 0.015)),
+            tag: tint(blend(tag_l, 0.82), blend(0.06, 0.012)),
+            edge: tint(0.60, blend(0.06, 0.012)),
             pointer: [r, g, b, 255],
         }
     }
@@ -131,7 +131,7 @@ mod tests {
             assert_eq!(a, 255);
             assert!((Lab::from_srgb(active.tag).l - 0.88).abs() < 0.003);
             assert!((Lab::from_srgb(active.edge).l - 0.60).abs() < 0.003);
-            assert!((Lab::from_srgb(inactive.tag).l - 0.70).abs() < 0.003);
+            assert!((Lab::from_srgb(inactive.tag).l - 0.82).abs() < 0.003);
             assert!((muted.l - 0.70).abs() < 0.003);
             assert!((muted.a - original.a * 0.25).abs() < 0.004);
             assert!((muted.b - original.b * 0.25).abs() < 0.004);

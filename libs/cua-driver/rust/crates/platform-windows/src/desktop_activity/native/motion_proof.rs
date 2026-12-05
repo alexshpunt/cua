@@ -306,10 +306,39 @@ fn paint_card_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
                         "Cropped card has rounded corners"
                     );
                     let center = surface.pixel(s(6) as u32, height / 2).unwrap();
-                    assert!(
-                        (246..=248).contains(&center.alpha()),
-                        "Card backing is dense even mid-reveal"
-                    );
+                    match (close, index) {
+                        (true, 2) => assert!(
+                            (160..246).contains(&center.alpha()),
+                            "Backing starts to fade as the card nears its tag"
+                        ),
+                        (true, 3) => {
+                            assert!(
+                                (1..=64).contains(&center.alpha()),
+                                "The closing capsule must not remain dark"
+                            );
+                            assert!(
+                                surface.pixels().iter().all(|pixel| pixel.alpha() < 80),
+                                "The rim must fade with the backing and shadow"
+                            );
+                        }
+                        _ => assert!(
+                            (246..=248).contains(&center.alpha()),
+                            "Card backing is dense even mid-reveal"
+                        ),
+                    }
+                    if lane < 2 && index == 1 {
+                        let accent = surface.pixel(s(14) as u32, s(14) as u32).unwrap();
+                        assert!(
+                            accent.blue() > center.blue() + 40,
+                            "The title accent leads the card in either direction"
+                        );
+                    }
+                    if lane < 2 && index == 4 {
+                        let image_bottom = height - s(14) as u32;
+                        let x = s(80) as u32;
+                        assert_eq!(surface.pixel(x, image_bottom - 1).unwrap().alpha(), 255);
+                        assert_eq!(surface.pixel(x, image_bottom).unwrap().alpha(), 247);
+                    }
                     if lane == 3 {
                         let blue = surface
                             .pixel(s(80) as u32, full.height - s(24) as u32)
@@ -401,7 +430,13 @@ fn paint_list_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
         let (mut current, mut content, _) = run(&mut place, 0, None, false, false, None);
         let initial_anchor = anchor(current);
         let header = content.header(current.bounds.width as i32).height;
-        let local = local_center(content.toggle(current.bounds.width as i32).unwrap());
+        let toggle = content.toggle(current.bounds.width as i32).unwrap();
+        assert_eq!(
+            toggle.x + toggle.width as i32,
+            current.bounds.width as i32 - s(8),
+            "Toggle and row cards share a right edge"
+        );
+        let local = local_center(toggle);
         for (index, opening) in [false, true].into_iter().enumerate() {
             let at = (local.0, local.1 + current.header_offset());
             assert_eq!(
@@ -559,15 +594,28 @@ fn card_reversal_and_reduced_motion() {
     );
     assert!(
         reveal.sample(false, 440, false) == half,
-        "Reversal changes neither curve instantly"
+        "Reversal preserves all three curves"
     );
     assert!(reveal.sample(false, 460, false).amount < half.amount);
-    let closing = reveal.sample(false, 440 + REVEAL_MS / 2, false);
+    let now = 440 + REVEAL_MS / 2;
+    let closing = reveal.sample(false, now, false);
     assert!(closing.amount > 0.0 && closing.content == 0.0);
-    assert!(reveal.sample(false, 440 + REVEAL_MS, false) == RevealFrame::default());
-    assert!(!reveal.animating(440 + REVEAL_MS));
-    assert!(reveal.sample(true, 700, true) == RevealFrame::OPEN);
-    assert!(reveal.sample(false, 700, true) == RevealFrame::default());
+    assert!(
+        reveal.sample(true, now, false) == closing,
+        "Reopening an already faded card preserves all three curves"
+    );
+    let full = rect(0, 0, 310, 270).unwrap();
+    let faded = View::card(full, false, closing).unwrap();
+    let recovering = View::card(full, false, reveal.sample(true, now + 40, false)).unwrap();
+    assert!(faded.backing < recovering.backing && recovering.backing < 255);
+
+    let end = now + REVEAL_MS;
+    assert!(reveal.sample(true, end, false) == RevealFrame::OPEN);
+    reveal.sample(false, end, false);
+    assert!(reveal.sample(false, end + REVEAL_MS, false) == RevealFrame::default());
+    assert!(!reveal.animating(end + REVEAL_MS));
+    assert!(reveal.sample(true, 900, true) == RevealFrame::OPEN);
+    assert!(reveal.sample(false, 900, true) == RevealFrame::default());
     assert_eq!(
         cursor_fade(INACTIVE_MS, true, true),
         (INACTIVE_OPACITY, false)

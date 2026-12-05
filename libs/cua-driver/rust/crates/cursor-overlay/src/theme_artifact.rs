@@ -721,6 +721,25 @@ fn draw_frame(
         };
         let transform = compiled_transform(command.transform).post_concat(outer_transform);
         let opacity = command.opacity * alpha;
+        if default_glow < 1.0 && command.fill == Some(crate::theme::DEFAULT_CURSOR_FILL) {
+            if let Some(stroke) = command.stroke {
+                // Add a one-DIP dark hairline below the authored white stroke.
+                // Keep it independent from the tinted body and crossfade with the halo.
+                let extra_width = 2.0 * crate::theme::CANVAS_SIZE / crate::theme::DISPLAY_SIZE;
+                target.stroke_path(
+                    &path,
+                    &vector_paint([48, 53, 62, 204], opacity * (1.0 - default_glow), None),
+                    &Stroke {
+                        width: stroke.width + extra_width,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    },
+                    transform,
+                    None,
+                );
+            }
+        }
         if let Some(fill) = command.fill {
             target.fill_path(
                 &path,

@@ -233,17 +233,24 @@ impl Panel {
         }
     }
 
-    fn backing(&self, pixmap: &mut Pixmap, clip: &mut Mask, header_alpha: u8) {
+    fn backing(
+        &self,
+        pixmap: &mut Pixmap,
+        clip: &mut Mask,
+        header_alpha: u8,
+        body_alpha: u8,
+        shadow_above: bool,
+    ) {
         pixmap.fill(Color::TRANSPARENT);
         round_clip(clip, self.bounds, self.radius);
 
         let depth = self.shadow_depth.min(self.bounds.height as i32);
-        let edge = if self.above {
+        let edge = if shadow_above {
             self.bounds.y
         } else {
             self.bounds.y + self.bounds.height as i32
         };
-        let inner = if self.above {
+        let inner = if shadow_above {
             edge + depth
         } else {
             edge - depth
@@ -271,11 +278,11 @@ impl Panel {
                 pixmap.fill_rect(r, &shade(alpha), Transform::identity(), Some(clip));
             }
         };
-        if header_alpha == BODY_ALPHA {
-            draw(pixmap, self.bounds.y, self.bounds.height as i32, BODY_ALPHA);
+        if header_alpha == body_alpha {
+            draw(pixmap, self.bounds.y, self.bounds.height as i32, body_alpha);
         } else {
             draw(pixmap, self.header_y, self.header_height(), header_alpha);
-            draw(pixmap, self.body_y, self.body_height(), BODY_ALPHA);
+            draw(pixmap, self.body_y, self.body_height(), body_alpha);
         }
     }
 
@@ -466,6 +473,7 @@ pub(super) struct List {
 impl List {
     const HEADER: i32 = 53;
     const ROW_HEIGHT: i32 = 52;
+    const ROW_INSET: i32 = 8;
 
     pub(super) fn width(scale: u32, work_width: u32) -> i32 {
         scaled(364, scale).min(work_width as i32)
@@ -505,7 +513,8 @@ impl List {
         if !self.controls {
             return None;
         }
-        rect(width - s(36), s(13), s(24), s(24))
+        let size = s(24);
+        rect(width - s(Self::ROW_INSET) - size, s(13), size, size)
     }
 
     #[cfg(test)]
@@ -534,7 +543,7 @@ impl List {
         if list.body && panel.body_height() > 0 && view.foreground > 0 {
             list.paint_rows(foreground, w, panel.body_source_y());
         }
-        panel.backing(pixmap, clip, LIST_HEADER_ALPHA);
+        panel.backing(pixmap, clip, LIST_HEADER_ALPHA, BODY_ALPHA, panel.above);
         let border = if list.feedback == Feedback::Drag {
             [139, 196, 255, 255]
         } else {
@@ -612,7 +621,8 @@ impl List {
             } else {
                 (INACTIVE_TEXT, INACTIVE_SECONDARY, SHARED_QUIET)
             };
-            if let Some(r) = rect(s(8), y, w - s(16), s(47)) {
+            let inset = s(Self::ROW_INSET);
+            if let Some(r) = rect(inset, y, w - 2 * inset, s(47)) {
                 rounded(pixmap, r, s(7), ROW);
             }
             fill(pixmap, s(11), y + s(8), s(4), s(30), row.accent());
@@ -761,7 +771,7 @@ impl Card {
         let row_bottom = Self::last_row(&row, &route);
         let text_height = s(Self::HEADER) + s(row_bottom + 20);
         let image_top = s(Self::HEADER) + s(row_bottom + 40);
-        let image_overhead = image_top + s(10);
+        let image_overhead = image_top + lead;
         let image_size = |thumb: &Thumbnail, room: i32| {
             let (iw, ih) = match thumb {
                 Thumbnail::Pending => (16.0, 9.0),
@@ -840,11 +850,7 @@ impl Card {
     }
 
     pub(super) fn view(&self, full: ActivityRect, sample: RevealFrame) -> Option<View> {
-        let mut view = View::card(full, self.above, sample)?;
-        if self.above {
-            view.header_y = full.height as i32 - scaled(Self::HEADER, self.scale);
-        }
-        Some(view)
+        View::card(full, self.above, sample)
     }
 
     #[cfg(test)]
@@ -869,13 +875,17 @@ impl Card {
         let panel = Panel::new(view, card.scale, h);
         foreground.fill(Color::TRANSPARENT);
         if view.foreground > 0 {
-            card.paint_header(foreground, w, view.header_y, panel.above);
+            card.paint_header(foreground, w, view.header_y);
             if panel.body_height() > 0 {
                 card.paint_body(foreground, w, panel.body_source_y(), clip);
             }
         }
-        panel.backing(pixmap, clip, BODY_ALPHA);
-        panel.foreground(pixmap, foreground, clip, [view.foreground; 2], BORDER);
+        let fade = |alpha: u8| ((u16::from(alpha) * u16::from(view.backing) + 127) / 255) as u8;
+        let backing = fade(BODY_ALPHA);
+        panel.backing(pixmap, clip, backing, backing, card.above);
+        let mut border = BORDER;
+        border[3] = fade(border[3]);
+        panel.foreground(pixmap, foreground, clip, [view.foreground; 2], border);
     }
 
     fn quiet_fraction(&self) -> f32 {
@@ -889,7 +899,7 @@ impl Card {
         })
     }
 
-    fn paint_header(&self, pixmap: &mut Pixmap, w: i32, y: i32, above: bool) {
+    fn paint_header(&self, pixmap: &mut Pixmap, w: i32, y: i32) {
         let s = |n| scaled(n, self.scale);
         let row = &self.row;
         let lead = s(23);
@@ -933,14 +943,7 @@ impl Card {
             detail_size,
             detail,
         );
-        fill(
-            pixmap,
-            s(14),
-            y + if above { s(1) } else { s(44) },
-            w - 2 * s(14),
-            1,
-            BORDER,
-        );
+        fill(pixmap, s(14), y + s(44), w - 2 * s(14), 1, BORDER);
     }
 
     fn paint_body(&self, pixmap: &mut Pixmap, w: i32, y: i32, clip: &mut Mask) {
