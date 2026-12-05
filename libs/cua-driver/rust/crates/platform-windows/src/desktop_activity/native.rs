@@ -1426,7 +1426,8 @@ mod visual_proof {
                     inactive: 1,
                     ended: 1,
                 };
-                let width = List::width(scale, s(1150));
+                let work = rect(s(16), s(43), s(1168), s(756)).unwrap();
+                let width = List::width(scale, work.width);
                 let list_bounds = rect(s(1170) - width, s(108), width, expanded.height()).unwrap();
                 let list = raster(list_bounds, &|pixmap| List::paint(pixmap, &expanded));
                 assert_eq!(list.1.pixel(0, 0).unwrap().alpha(), 0);
@@ -1443,7 +1444,6 @@ mod visual_proof {
                 let drag_bounds =
                     rect(list_bounds.x - s(12), s(640), width, collapsed.height()).unwrap();
                 let drag = raster(drag_bounds, &|pixmap| List::paint(pixmap, &collapsed));
-                let work = rect(s(16), s(43), s(1168), s(756)).unwrap();
                 let area = CursorArea {
                     bounds: work,
                     scale,
