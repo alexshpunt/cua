@@ -105,7 +105,7 @@ fn pipe_name(session: u32, publisher: &str, lane: Lane) -> String {
 
 /// The exact token user can connect; a Windows session match is checked on
 /// each connection. No default DACL, inherited HANDLE or remote clients.
-fn server(name: &str, lane: Lane) -> Option<NamedPipeServer> {
+fn server(name: &str, lane: Lane, first: bool) -> Option<NamedPipeServer> {
     let mut token = HANDLE::default();
     let mut buffer = [0usize; 32];
     let mut size = 0;
@@ -144,8 +144,8 @@ fn server(name: &str, lane: Lane) -> Option<NamedPipeServer> {
             bInheritHandle: windows::core::BOOL(0),
         };
         let result = ServerOptions::new()
-            .first_pipe_instance(true)
-            .max_instances(1)
+            .first_pipe_instance(first)
+            .max_instances(2)
             .reject_remote_clients(true)
             .in_buffer_size(METADATA_FRAME as u32 + 2)
             .out_buffer_size(lane.max_frame() as u32 + 2)
@@ -191,20 +191,30 @@ async fn write_frame<T: Serialize>(
 }
 
 async fn serve<W: Serialize>(
-    mut pipe: NamedPipeServer,
+    name: &str,
     session: u32,
     lane: Lane,
     lookup: impl Fn(&Reference) -> Option<W>,
 ) {
+    let Some(mut listener) = server(name, lane, true) else {
+        return;
+    };
     loop {
-        if pipe.connect().await.is_err() {
+        if listener.connect().await.is_err() {
             break;
         }
+        // A disconnected pipe retains completed overlapped reads in Mio. A
+        // new handle prevents the previous client's EOF from ending this reply.
+        // Keep one listener open so the name and ACL stay owned between clients.
+        let Some(next) = server(name, lane, false) else {
+            break;
+        };
+        let mut pipe = std::mem::replace(&mut listener, next);
         let mut peer = 0;
         if unsafe { GetNamedPipeClientSessionId(HANDLE(pipe.as_raw_handle()), &mut peer) }.is_ok()
             && peer == session
         {
-            // Wait for the client to read/close before disconnect discards unread bytes.
+            // Closing the handle can discard buffered bytes. Wait for the client to finish.
             let _ = tokio::time::timeout(TIMEOUT, async {
                 let requested: Reference = read_frame(&mut pipe, METADATA_FRAME).await?;
                 let sample = lookup(&requested);
@@ -214,7 +224,6 @@ async fn serve<W: Serialize>(
             })
             .await;
         }
-        let _ = pipe.disconnect();
     }
 }
 
@@ -301,9 +310,6 @@ impl<S: Send + 'static> Cache<S> {
                     return;
                 };
                 runtime.block_on(async {
-                    let Some(pipe) = server(&name, lane) else {
-                        return;
-                    };
                     let querying = async {
                         while let Some(reference) = requests.recv().await {
                             if let Ok(Some(sample)) =
@@ -315,7 +321,7 @@ impl<S: Send + 'static> Cache<S> {
                             }
                         }
                     };
-                    tokio::select! { _ = serve(pipe, session, lane, lookup) => {}, _ = querying => {} }
+                    tokio::select! { _ = serve(&name, session, lane, lookup) => {}, _ = querying => {} }
                 });
             })
             .ok()?;
@@ -370,5 +376,55 @@ impl<S: Send + 'static> Cache<S> {
 
     pub(super) fn sample(&self, row: &Agent) -> Option<&S> {
         self.entries.get(&row.id)?.sample.as_ref()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    #[tokio::test]
+    async fn private_pipes_deliver_full_replies_to_successive_clients() {
+        let pid = std::process::id();
+        let mut session = 0;
+        unsafe { ProcessIdToSessionId(pid, &mut session) }.unwrap();
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let publisher = format!("{pid}-{:032x}", u128::from_ne_bytes(nonce));
+
+        for (lane, size) in [(Lane::Metadata, 128), (Lane::Preview, 14_400)] {
+            let name = pipe_name(session, &publisher, lane);
+            let lookup = |reference: &Reference| {
+                Some(format!("{}:{}", reference.revision, "x".repeat(size)))
+            };
+            let verify = async {
+                for revision in 1..=4 {
+                    let request = Reference {
+                        row: format!("{publisher}/00"),
+                        generation: 1,
+                        revision,
+                    };
+                    let answer: Option<String> = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        query(session, &request, lane),
+                    )
+                    .await
+                    .expect("client did not complete its local exchange");
+                    let expected_prefix = format!("{revision}:");
+                    assert!(
+                        answer.is_some_and(|body| body.len() == size + expected_prefix.len()
+                            && body.starts_with(&expected_prefix)),
+                        "reply {revision} on the {size}-byte lane was missing, stale or short"
+                    );
+                    // Let the server observe the previous client closing before the next open.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = serve(&name, session, lane, lookup) => panic!("pipe listener stopped"),
+                _ = verify => {}
+            }
+        }
     }
 }
