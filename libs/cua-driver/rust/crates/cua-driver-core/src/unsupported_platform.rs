@@ -68,30 +68,33 @@ mod tests {
 
     #[tokio::test]
     async fn advertises_contract_tools_that_refuse() {
-        let registry = registry(Platform::Linux, "Linux");
-        let list = registry.tools_list();
-        let names: Vec<&str> = list["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|tool| tool["name"].as_str())
-            .collect();
-        for contract in cua_driver_contract::manifest().tools {
-            assert_eq!(
-                names.iter().filter(|name| **name == contract.name).count(),
-                1,
-                "{}",
-                contract.name
+        let manifest = cua_driver_contract::manifest();
+        for (platform, label) in [(Platform::Linux, "Linux"), (Platform::Windows, "Windows")] {
+            let registry = registry(platform, label);
+            let list = registry.tools_list();
+            let names: Vec<&str> = list["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect();
+            for contract in &manifest.tools {
+                assert_eq!(
+                    names.iter().filter(|name| **name == contract.name).count(),
+                    usize::from(contract.platforms.contains(&platform)),
+                    "{label}: {}",
+                    contract.name
+                );
+            }
+            assert!(!names.contains(&"type_text_chars"));
+            let result = registry.invoke("list_apps", serde_json::json!({})).await;
+            assert_eq!(result.is_error, Some(true));
+            assert!(
+                serde_json::to_string(&result).unwrap().contains(&format!(
+                    "list_apps: {label} implementation is only available when compiled for {label}."
+                )),
+                "{result:?}"
             );
         }
-        assert!(!names.contains(&"type_text_chars"));
-        let result = registry.invoke("list_apps", serde_json::json!({})).await;
-        assert_eq!(result.is_error, Some(true));
-        assert!(
-            serde_json::to_string(&result).unwrap().contains(
-                "list_apps: Linux implementation is only available when compiled for Linux."
-            ),
-            "{result:?}"
-        );
     }
 }
