@@ -51,8 +51,7 @@ pub trait Driver: Send + Sync {
     /// Whether this Space is reached through `cua-relay` (`/m/<machine-id>`),
     /// so a `browser_type` of the password crosses a hop this build cannot
     /// yet seal (S1; unlike teleport's bundle upload, a driver call is not a
-    /// byte blob this layer can wrap). `false` (a direct or Fleet-gateway
-    /// connection) by default, so a test double need not implement it.
+    /// byte blob this layer can wrap). `false` (a direct connection) by default, so a test double need not implement it.
     async fn is_relay_routed(&self) -> bool {
         false
     }
@@ -193,6 +192,14 @@ fn str_at<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
     v.pointer(path).and_then(Value::as_str)
 }
 
+/// cua-driver sends a window id above 2^53 - 1 as its decimal string so
+/// JSON-double clients keep it exact (#5617); smaller ids are integers.
+fn window_id(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 async fn call_ok(d: &dyn Driver, tool: &str, args: Value, secret: &str) -> KvResult<Value> {
     let r = d.call(tool, args).await.map_err(|e| match e {
         KvError::Backend(m) if !secret.is_empty() => KvError::Backend(m.replace(secret, "***")),
@@ -228,10 +235,10 @@ async fn open_own_tab(d: &dyn Driver, session: &str, url: &str) -> KvResult<(Str
             .and_then(|ws| {
                 ws.iter().find(|x| {
                     x.get("pid").and_then(Value::as_i64) == Some(pid)
-                        && x.get("window_id").and_then(Value::as_i64).is_some()
+                        && x.get("window_id").and_then(window_id).is_some()
                 })
             })
-            .and_then(|x| x.get("window_id").and_then(Value::as_i64));
+            .and_then(|x| x.get("window_id").and_then(window_id));
         if window.is_some() {
             break;
         }

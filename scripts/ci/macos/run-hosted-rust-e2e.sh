@@ -28,9 +28,12 @@ SCREEN_CAPTURE_APPROVALS="${HOME}/Library/Group Containers/group.com.apple.repla
 SCREEN_CAPTURE_CLIENT="com.trycua.driver.local"
 KEYCHAIN_PASSWORD=""
 DAEMON_STARTED=0
+DAEMON_LOG="${BOOTSTRAP_DIR}/daemon-output.log"
 TRUSTED_IDENTITY=""
 WATCHDOG_PID=""
-RUN_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# `log show --start` reads local time as "YYYY-MM-DD HH:MM:SS"; an ISO-8601
+# "...Z" stamp makes it fail with "Failed conversion" and write no log at all.
+RUN_START="$(date +'%Y-%m-%d %H:%M:%S')"
 ORIGINAL_KEYCHAINS=()
 
 run_bounded() {
@@ -96,6 +99,10 @@ capture_diagnostics() {
   pgrep -lf 'cua-driver-local|tccd|WindowServer' \
     > "${BOOTSTRAP_DIR}/relevant-processes.txt" 2>&1
   launchctl print "gui/$(id -u)" > "${BOOTSTRAP_DIR}/launchd-gui.txt" 2>&1
+  # Crash reports the daemon wrote during this run (newer than the phase file).
+  find "${HOME}/Library/Logs/DiagnosticReports" -maxdepth 1 \
+    -name 'cua-driver*' -newer "${BOOTSTRAP_DIR}/phase.txt" \
+    -exec cp {} "${BOOTSTRAP_DIR}/" \; 2>/dev/null
   if [[ -x "${INSTALLED_BIN}" ]]; then
     "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status \
       > "${BOOTSTRAP_DIR}/daemon-status.txt" 2>&1
@@ -169,8 +176,10 @@ capture_command_output() {
 # Manual dispatch, or the stable Cua Driver tag release gate. Pull request
 # events never seed hosted TCC state.
 if [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch ]]; then
-  [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/tags/cua-driver-rs-v* ]] \
-    || fail "runs only from workflow_dispatch or a stable cua-driver-rs tag release gate"
+  [[ ( "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/tags/cua-driver-rs-v* ) \
+      || ( "${GITHUB_EVENT_NAME:-}" == schedule && "${GITHUB_REF:-}" == refs/heads/main ) \
+      || ( "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main ) ]] \
+    || fail "runs only from workflow_dispatch, a stable cua-driver-rs tag release gate, the nightly schedule on main, or the post-merge push to main"
 fi
 [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] \
   || fail "requires a GitHub-hosted runner"
@@ -374,6 +383,8 @@ codesign --verify --deep --strict "${LOCAL_APP}"
 # macOS 15+ separately reminds each responsible app before direct capture,
 # even when Screen Recording is granted. The hosted image pre-approves its
 # runner agent, but this signed app is the responsible ScreenCaptureKit client.
+# The driver reads this bundle-identifier entry as recorded consent; without
+# it, implicit captures refuse with direct_capture_consent_required (CUA-1792).
 echo "[CAPTURE] Suppressing the app-specific private-window-picker reminder"
 mark_phase "screen-capture-approval"
 mkdir -p "$(dirname "${SCREEN_CAPTURE_APPROVALS}")"
@@ -399,7 +410,10 @@ bash "${TCC_SEEDER}" \
 
 echo "[DAEMON] Launching the installed app in unrestricted disposable-worker mode"
 mark_phase "daemon-start"
-open -n -g "${LOCAL_APP}" --args \
+# `open` drops the daemon's stdout and stderr unless told where to put them.
+# They hold the reason a daemon exits or stops answering, so keep both.
+: > "${DAEMON_LOG}"
+open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
   --socket "${DAEMON_SOCKET}" \
   serve \
   --permission-mode unrestricted \
@@ -433,6 +447,25 @@ grep -Fq "${SOURCE_SHA}" "${BOOTSTRAP_DIR}/driver-config.json" \
 "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" list_apps '{}' \
   > "${BOOTSTRAP_DIR}/driver-list-apps.json"
 
+# Record what a daemon that stopped answering is doing before it is restarted:
+# a stack sample of each matching process, and its open sockets. A restart
+# erases this, and without it a wedged daemon cannot be told from a crash.
+capture_wedged_daemon() {
+  local daemon_pid
+  local seen=0
+  for daemon_pid in $(pgrep -f "cua-driver-local --socket ${DAEMON_SOCKET} serve" 2>/dev/null); do
+    seen=1
+    printf '%s daemon pid %s still running; sampling it\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${daemon_pid}"
+    run_bounded 30 /usr/bin/sample "${daemon_pid}" 5 -file \
+      "${BOOTSTRAP_DIR}/daemon-wedged-sample-${daemon_pid}.txt" >/dev/null 2>&1 || true
+  done
+  if [[ "${seen}" == 0 ]]; then
+    printf '%s no daemon process is running (it exited)\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  fi
+}
+
 watch_daemon() {
   local daemon_status
   while sleep 3; do
@@ -452,8 +485,9 @@ watch_daemon() {
       printf '%s daemon remained unavailable or not unrestricted; restarting\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '%s\n' "${daemon_status}"
+      capture_wedged_daemon
       "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" stop >/dev/null 2>&1 || true
-      open -n -g "${LOCAL_APP}" --args \
+      open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
         --socket "${DAEMON_SOCKET}" \
         serve \
         --permission-mode unrestricted \

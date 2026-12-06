@@ -172,7 +172,7 @@ export function quad(p0, p1, p2) {
   };
 }
 
-// The Cua Driver bezier formula (bezier.rs `build_motion_bezier`): handles
+// The Cua Driver bezier formula (cua-cursor-motion `cua_path` in path.rs): handles
 // along the chord plus a perpendicular deflection split by `arcFlow`.
 export function cuaBezier(
   a,
@@ -252,8 +252,8 @@ export function catmullRom(points, alpha = 0.5) {
 }
 
 // ---------------------------------------------------------------------------
-// Dubins (arc-straight-arc) planner: a JS port of cursor-overlay's
-// path_planner.rs, used to reproduce today's Cua Driver glide.
+// Dubins (arc-straight-arc) planner: a JS port of
+// cua-cursor-motion dubins.rs, used to reproduce today's Cua Driver glide.
 // ---------------------------------------------------------------------------
 
 const mod2pi = (x) => {

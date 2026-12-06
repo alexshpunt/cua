@@ -171,7 +171,9 @@ class BaseDriver:
                 tool="list_windows",
                 details={"response": _bounded_repr(result)},
             )
-        return windows
+        # cua-driver sends a window id above 2**53 - 1 as its decimal string
+        # so JSON-double clients keep it exact (#5617); restore the int.
+        return [_with_int_window_id(window) for window in windows]
 
     def find_window(
         self,
@@ -215,14 +217,24 @@ class BaseDriver:
         return windows[0]
 
     def window_state(self, target: WindowTarget) -> WindowSnapshot:
-        state = self.call(
-            "get_window_state",
-            pid=target.pid,
-            window_id=target.window_id,
-            session=self.session,
-            include_accessibility_tree=True,
-            include_screenshot=False,
-        )
+        read = {
+            "pid": target.pid,
+            "window_id": target.window_id,
+            "session": self.session,
+            "include_accessibility_tree": True,
+            "include_screenshot": False,
+        }
+        try:
+            # Since cua-driver 0.35 the default read is lean (markdown only,
+            # 250 nodes). Actions need the structured elements of a complete
+            # walk, so ask for the full response.
+            state = self.call("get_window_state", **read, full_output=True)
+        except DriverError as error:
+            # Drivers before 0.35 always return the full response and refuse
+            # the unknown argument.
+            if "unknown argument full_output" not in repr(error.details):
+                raise
+            state = self.call("get_window_state", **read)
         raw_elements = state.get("elements")
         if not isinstance(raw_elements, list):
             raise DriverError(
@@ -673,3 +685,11 @@ def _snapshot_summary(snapshot: WindowSnapshot) -> dict[str, Any]:
         "element_count": len(snapshot.elements),
         "elements_complete": snapshot.elements_complete,
     }
+
+
+def _with_int_window_id(window: Any) -> Any:
+    if isinstance(window, dict):
+        window_id = window.get("window_id")
+        if isinstance(window_id, str) and window_id.strip().isdigit():
+            return {**window, "window_id": int(window_id)}
+    return window

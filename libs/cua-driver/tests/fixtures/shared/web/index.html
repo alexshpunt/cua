@@ -72,6 +72,7 @@
              aria-label="txt-input" placeholder="type here"
              autocapitalize="off" autocorrect="off" spellcheck="false" />
       <span class="mirror" id="lbl-input-mirror" data-cua-id="lbl-input-mirror">mirror=</span>
+      <span hidden id="lbl-input-payload" data-cua-id="lbl-input-payload"></span>
       <input type="number" id="number-input" data-cua-id="number-input"
              aria-label="number-input" value="42" autofocus />
     </div>
@@ -220,6 +221,10 @@
 
   $('txt-input').addEventListener('input', e => {
     $('lbl-input-mirror').textContent = `mirror=${e.target.value}`;
+    // Event-driven editors consume the inserted payload, not the field value.
+    if (e.data && e.inputType === 'insertText') {
+      $('lbl-input-payload').textContent += e.data;
+    }
   });
 
   $('keyboard-input').addEventListener('keydown', e => {
@@ -325,6 +330,26 @@
       window.__CUA_E2E_FIXTURE_JOURNAL_URL || '';
     if (!journalUrl) return;
 
+    const collapsedLayout = element => {
+      const style = getComputedStyle(element);
+      const root = document.documentElement.getBoundingClientRect();
+      return {
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        devicePixelRatio: window.devicePixelRatio,
+        readyState: document.readyState,
+        rootRect: { x: root.x, y: root.y, width: root.width, height: root.height },
+        scrollStyle: {
+          display: style.display,
+          visibility: style.visibility,
+          position: style.position,
+          width: style.width,
+          height: style.height,
+          overflowY: style.overflowY,
+        },
+      };
+    };
+
     let queued = false;
     const publish = () => {
       queued = false;
@@ -337,6 +362,10 @@
           // Scroll-event mirrors can lag the actual DOM offset.
           entry.scrollTop = element.scrollTop;
           entry.clientHeight = element.clientHeight;
+          // A fixed-height scroller with no height means the page has no
+          // layout; record what the host renderer reports so the harness
+          // can explain the collapse.
+          if (element.clientHeight === 0) entry.layout = collapsedLayout(element);
         }
         state[element.dataset.cuaId] = entry;
       });

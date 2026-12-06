@@ -6,13 +6,13 @@
 #   Cargo.lock         cargo metadata --locked (resolves, never writes)
 #   pnpm-lock.yaml     pnpm install --frozen-lockfile --lockfile-only, and the
 #                      file must come back byte-identical (pnpm version from
-#                      the package.json "packageManager" field)
+#                      the package.json "packageManager" field, run through
+#                      corepack; a missing pin fails)
 #   package-lock.json  npm install --package-lock-only, compared on the
 #                      dependency graph (versions, sources, integrity, ranges)
 #   uv.lock            uv lock --check
 #
 # Every lockfile is restored afterwards: the check never leaves changes.
-# libs/fleet is a read-only mirror and is skipped.
 #
 # Usage: scripts/ci/check-lockfiles.sh [--list] [--kind cargo|pnpm|npm|uv]...
 #
@@ -63,12 +63,12 @@ wanted() {
   return 1
 }
 
-# Tracked and new (not ignored) lockfiles, outside the mirror and build dirs.
+# Tracked and new (not ignored) lockfiles, outside build dirs.
 discover() {
   git ls-files --cached --others --exclude-standard -- \
     '*Cargo.lock' '*pnpm-lock.yaml' '*package-lock.json' '*uv.lock' \
     '*bun.lock' '*bun.lockb' '*yarn.lock' |
-    grep -Ev '(^|/)(node_modules|target)/|^libs/fleet/' | sort -u
+    grep -Ev '(^|/)(node_modules|target)/' | sort -u
 }
 
 allowed() {
@@ -79,7 +79,7 @@ fix_command() {
   local dir="$1" kind="$2"
   case "$kind" in
     cargo) echo "(cd $dir && cargo update --workspace)" ;;
-    pnpm) echo "(cd $dir && pnpm install --lockfile-only --ignore-scripts)" ;;
+    pnpm) echo "(cd $dir && PATH=\"$PNPM_SHIM_DIR:\$PATH\" pnpm install --lockfile-only --ignore-scripts)" ;;
     npm) echo "(cd $dir && npm install --package-lock-only --ignore-scripts)" ;;
     uv) echo "uv lock --project $dir" ;;
   esac
@@ -99,20 +99,15 @@ with_restore() {
   return $rc
 }
 
-pnpm_cmd() {
-  local dir="$1" pm want have
-  pm="$(node -e 'try{process.stdout.write(require(process.argv[1]).packageManager||"")}catch{}' "$ROOT/$dir/package.json" 2>/dev/null)"
-  want=""
-  case "$pm" in pnpm@*) want="${pm#pnpm@}"; want="${want%%+*}" ;; esac
-  have="$(pnpm --version 2>/dev/null || true)"
-  if [ -n "$want" ] && [ "$want" != "$have" ]; then
-    echo "npx --yes pnpm@$want"
-  elif [ -n "$have" ]; then
-    echo "pnpm"
-  else
-    echo "npx --yes pnpm@9"
-  fi
-}
+# pnpm at the version each package pins (packageManager), through corepack: the
+# shim directory goes first on PATH, so a machine pnpm of another major never
+# rewrites a lockfile. A package without a pin, or a version that cannot be
+# activated, fails with a message (see scripts/ci/lib/pnpm/pnpm).
+PNPM_SHIM_DIR="$ROOT/scripts/ci/lib/pnpm"
+export PATH="$PNPM_SHIM_DIR:$PATH"
+
+# CUA_CHECK_LOCKFILES_PNPM and CUA_CHECK_LOCKFILES_RETRY_DELAY exist for scripts/ci/tests/test_check_lockfiles.py.
+pnpm_cmd() { echo "${CUA_CHECK_LOCKFILES_PNPM:-pnpm}"; }
 
 # The dependency graph of a package-lock.json, for a comparison that ignores
 # npm-version-specific metadata (root "repository", key order, ...).
@@ -159,9 +154,28 @@ check_one() {
       ;;
     pnpm)
       command -v node >/dev/null || { echo "node not found" >"$TMP/log"; return 3; }
-      # shellcheck disable=SC2046
-      with_restore "$lock" $(pnpm_cmd "$dir") install --frozen-lockfile --lockfile-only \
-        --ignore-scripts --config.confirmModulesPurge=false || return 1
+      # Drift is a verdict pnpm gives: ERR_PNPM_OUTDATED_LOCKFILE, or a rewritten lockfile. Any other
+      # non-zero exit (registry or corepack hiccup, a killed process) says nothing about the lockfile.
+      # Retry it, and if it persists report it as a tool failure, never as drift: a flaky run once
+      # blocked a release PR with "drifted" and an empty log although the lockfile was fine.
+      local attempt=1 prc
+      while :; do
+        # shellcheck disable=SC2046
+        with_restore "$lock" $(pnpm_cmd "$dir") install --frozen-lockfile --lockfile-only \
+          --ignore-scripts --config.confirmModulesPurge=false
+        prc=$?
+        [ $prc -eq 0 ] && break
+        if grep -q 'ERR_PNPM_OUTDATED_LOCKFILE' "$TMP/log" || ! cmp -s "$TMP/original" "$TMP/after"; then
+          echo "pnpm exited $prc" >>"$TMP/log"
+          return 1
+        fi
+        if [ $attempt -ge 3 ]; then
+          echo "pnpm exited $prc without a lockfile verdict after $attempt attempts: a tool or network failure, not drift; rerun the check" >>"$TMP/log"
+          return 3
+        fi
+        attempt=$((attempt + 1))
+        sleep "$(( ${CUA_CHECK_LOCKFILES_RETRY_DELAY:-5} * attempt ))"
+      done
       cmp -s "$TMP/original" "$TMP/after" || {
         echo "pnpm rewrote the lockfile (it is not in pnpm's canonical form)" >>"$TMP/log"
         return 1

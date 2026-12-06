@@ -30,9 +30,9 @@ class GeneratedOptionsTests(unittest.TestCase):
 
         from cua_driver import CuaDriver
 
-        # Released callers pass these by keyword; the helpers behind them are private.
+        # Released callers pass these by keyword; embedded is an additive keyword-only option.
         self.assertEqual(str(inspect.signature(CuaDriver.connect)), "(socket_path)")
-        self.assertEqual(str(inspect.signature(CuaDriver.create)), "(options=None)")
+        self.assertEqual(str(inspect.signature(CuaDriver.create)), "(options=None, *, embedded=False)")
 
     def test_action_target_is_public_and_uses_the_generated_contract(self) -> None:
         import cua_driver
@@ -62,6 +62,7 @@ class GeneratedOptionsTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ClickInput(x=10.0, y=20.0)
         for name in (
+            "ActionCommit",
             "AppInfo", "ClickPosition", "ElementFrame", "GetWindowStateInput",
             "InputDeliveryMode", "ListAppsInput", "ListAppsOutput", "ListWindowsInput",
             "ListWindowsOutput", "SnapshotImage", "WindowBounds", "WindowElement",
@@ -94,6 +95,17 @@ class GeneratedOptionsTests(unittest.TestCase):
         self.assertTrue(
             EmbeddedDriverHostOptions(**required, no_overlay=True).no_overlay
         )
+
+    def test_embedded_diagnostics_record_is_public(self) -> None:
+        from cua_driver import EmbeddedDriverDiagnostics
+
+        diagnostics = EmbeddedDriverDiagnostics(
+            lifecycle_phase="startup",
+            exit_code=7,
+            stderr_tail="failed",
+            stderr_truncated=False,
+        )
+        self.assertEqual(diagnostics.exit_code, 7)
 
 
 @unittest.skipUnless(LIBRARY.exists(), "host-native UniFFI library is not staged")
@@ -131,7 +143,7 @@ while True:
             if request["method"] == "metadata":
                 result = {
                     "driver_version": "0.10.0",
-                    "contract_version": "0.8.0",
+                    "contract_version": "0.9.0",
                     "tools_list_schema_version": "1",
                     "capability_version": "1",
                     "mcp_protocol_version": "2025-06-18",
@@ -219,7 +231,7 @@ except FileNotFoundError:
                         if request["method"] == "metadata":
                             result = {
                                 "driver_version": "0.12.6",
-                                "contract_version": "0.8.0",
+                                "contract_version": "0.9.0",
                                 "tools_list_schema_version": "1",
                                 "capability_version": "1",
                                 "mcp_protocol_version": "2025-06-18",
@@ -287,10 +299,8 @@ except FileNotFoundError:
             driver = CuaDriver.connect(socket_path)
             expected_methods = {
                 "start_session",
-                "escalate_session",
                 "get_session",
                 "list_sessions",
-                "get_session_state",
                 "end_session",
                 "get_desktop_state",
                 "get_screen_size",
@@ -399,7 +409,7 @@ except FileNotFoundError:
         from cua_driver import CuaDriver, DriverExecutionMode
 
         async def scenario() -> None:
-            driver = CuaDriver.create()
+            driver = CuaDriver.create(embedded=True)
             self.assertEqual(driver.execution_mode(), DriverExecutionMode.EMBEDDED)
             self.assertEqual(driver.socket_path(), "")
             self.assertTrue(driver.is_available())

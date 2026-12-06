@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Structured refusals for the browser-tool surface.
 //!
 //! The exact-or-refused contract means most failure paths are not
@@ -9,6 +12,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::action_record::EscalationKind;
 use crate::protocol::ToolResult;
 
 /// Closed vocabulary of browser refusal codes. Additive-only: renaming
@@ -64,6 +68,11 @@ pub enum BrowserRefusalCode {
     /// The live top-level document left the origin set approved in the
     /// capability manifest. Further browser input is paused.
     BrowserOriginOutsideScope,
+    /// The request cannot be completed without bringing the browser in
+    /// front of the user's work, and the caller did not pass
+    /// `delivery_mode:"foreground"`. Uses the driver-wide wire code shared by
+    /// every background refusal.
+    BackgroundUnavailable,
 }
 
 impl BrowserRefusalCode {
@@ -86,6 +95,31 @@ impl BrowserRefusalCode {
             Self::BrowserInputIncomplete => "browser_input_incomplete",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
+            Self::BackgroundUnavailable => "background_unavailable",
+        }
+    }
+
+    /// What a caller does next after an action refused with this code.
+    pub fn escalation(self) -> Option<EscalationKind> {
+        match self {
+            Self::BrowserConsentRequired
+            | Self::BrowserConsentRevoked
+            | Self::BrowserOriginOutsideScope => Some(EscalationKind::RequestPermission),
+            Self::BrowserRequiresSetup
+            | Self::BrowserRouteUnavailable
+            | Self::BrowserEndpointOwnerMismatch
+            | Self::BrowserReconnectExhausted => Some(EscalationKind::PrepareSession),
+            Self::BrowserBindingAmbiguous
+            | Self::BrowserBindingStale
+            | Self::BrowserWrongTargetRefused
+            | Self::BrowserTabRequired
+            | Self::BrowserTabNotFound
+            | Self::BrowserRefStale
+            | Self::BrowserInputTrustUnavailable
+            | Self::BrowserActionUnavailable => Some(EscalationKind::RefreshPageState),
+            // A delivered prefix is reported as `effect: partial` with its
+            // delivered count; verification decides whether to stop.
+            Self::BrowserInputIncomplete | Self::BackgroundUnavailable => None,
         }
     }
 }
@@ -305,6 +339,10 @@ mod tests {
             (
                 BrowserRefusalCode::BrowserOriginOutsideScope,
                 "browser_origin_outside_scope",
+            ),
+            (
+                BrowserRefusalCode::BackgroundUnavailable,
+                "background_unavailable",
             ),
         ];
         for (code, wire) in all {
