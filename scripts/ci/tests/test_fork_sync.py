@@ -113,6 +113,16 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(git(self.remote, "rev-parse", FORK), before)
         self.assertEqual(git(self.remote, "branch", "--list", BRANCH), "")
 
+    def test_invalid_candidate_argument_has_an_annotation_instead_of_a_traceback(self) -> None:
+        result = self.sync(self.work, "publish", "--branch", BRANCH, "--sha", "deadbeef")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(
+            "::error title=Upstream sync::publish and land require a full candidate commit SHA",
+            result.stderr,
+        )
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(git(self.remote, "rev-parse", FORK), self.before)
+
     def test_no_upstream_changes_creates_no_candidate(self) -> None:
         reply = self.run_sync(self.work, "prepare", "--branch", BRANCH)
         self.assertFalse(reply["changed"])
@@ -171,3 +181,25 @@ class ForkSync(unittest.TestCase):
             "::error title=Upstream sync::Fork main no longer mirrors upstream", result.stderr
         )
         self.assertEqual(git(self.remote, "rev-parse", "main"), local)
+
+    def test_mirror_ledger_fast_forwards_only_authoritative_evidence(self) -> None:
+        git(self.upstream, "switch", "-c", "image-doctor-ledger")
+        base = commit(self.upstream, "doctor.json", "first upstream report")
+        git(self.upstream, "push", str(self.remote), "image-doctor-ledger")
+        head = commit(self.upstream, "doctor.json", "latest upstream report")
+        result = self.run_sync(self.work, "mirror-ledger")
+        self.assertEqual(result, {"changed": True, "upstream": head})
+        self.assertEqual(git(self.remote, "rev-parse", "image-doctor-ledger"), head)
+        self.assertEqual(git(self.remote, "rev-parse", "image-doctor-ledger^"), base)
+        self.assertFalse(self.run_sync(self.work, "mirror-ledger")["changed"])
+
+        git(self.work, "switch", "-c", "image-doctor-ledger", "origin/image-doctor-ledger")
+        fork_only = commit(self.work, "fork-report.json", "not upstream evidence")
+        git(self.work, "push", "origin", "image-doctor-ledger")
+        commit(self.upstream, "doctor.json", "another upstream report")
+        refusal = self.sync(self.work, "mirror-ledger")
+        self.assertEqual(refusal.returncode, 1)
+        self.assertIn(
+            "::error title=Upstream sync::Fork image-doctor-ledger diverged", refusal.stderr
+        )
+        self.assertEqual(git(self.remote, "rev-parse", "image-doctor-ledger"), fork_only)

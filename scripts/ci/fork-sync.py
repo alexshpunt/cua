@@ -13,6 +13,7 @@ import sys
 UPSTREAM = "https://github.com/trycua/cua.git"
 FORK_BRANCH = "pi-computer-use"
 MIRROR_BRANCH = "main"
+LEDGER_BRANCH = "image-doctor-ledger"
 CANDIDATE_PREFIX = "automation/upstream-"
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 
@@ -35,8 +36,8 @@ def ancestor(older: str, newer: str) -> bool:
     return result.returncode == 0
 
 
-def upstream_tip(url: str) -> str:
-    git("fetch", "--no-tags", url, f"refs/heads/{MIRROR_BRANCH}")
+def upstream_tip(url: str, branch: str = MIRROR_BRANCH) -> str:
+    git("fetch", "--no-tags", url, f"refs/heads/{branch}")
     return revision("FETCH_HEAD")
 
 
@@ -129,6 +130,21 @@ def mirror_main(upstream_url: str) -> dict:
     return {"changed": True, "upstream": upstream, "mirror": mirror}
 
 
+def mirror_ledger(upstream_url: str) -> dict:
+    """Use upstream's actual doctor reports, never synthesize or waive evidence."""
+    fetch_fork(LEDGER_BRANCH)
+    before = revision(remote_ref(LEDGER_BRANCH))
+    upstream = upstream_tip(upstream_url, LEDGER_BRANCH)
+    if before == upstream:
+        return {"changed": False, "upstream": upstream}
+    if not ancestor(before, upstream):
+        raise RuntimeError(
+            f"Fork {LEDGER_BRANCH} diverged; cannot mirror upstream without rewriting history"
+        )
+    git("push", "origin", f"{upstream}:refs/heads/{LEDGER_BRANCH}")
+    return {"changed": True, "upstream": upstream}
+
+
 def report(message: str) -> None:
     if os.environ.get("GITHUB_ACTIONS") == "true":
         message = "::error title=Upstream sync::" + message.replace("%", "%25").replace(
@@ -137,15 +153,23 @@ def report(message: str) -> None:
     print(message, file=sys.stderr)
 
 
+class SyncArguments(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        report(message)
+        self.exit(2)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "publish", "land", "mirror-main"])
+    parser = SyncArguments(description=__doc__)
+    parser.add_argument(
+        "action", choices=["prepare", "publish", "land", "mirror-main", "mirror-ledger"]
+    )
     parser.add_argument("--upstream", default=UPSTREAM)
     parser.add_argument("--branch")
     parser.add_argument("--sha")
     args = parser.parse_args()
 
-    if args.action != "mirror-main":
+    if args.action in {"prepare", "publish", "land"}:
         if not args.branch or not args.branch.startswith(CANDIDATE_PREFIX):
             parser.error(f"candidate branches must start with {CANDIDATE_PREFIX}")
         git("check-ref-format", "--branch", args.branch)
@@ -160,14 +184,16 @@ def main() -> None:
         result = publish(args.branch, args.sha)
     elif args.action == "land":
         result = land(args.branch, args.sha)
-    else:
+    elif args.action == "mirror-main":
         result = mirror_main(args.upstream)
+    else:
+        result = mirror_ledger(args.upstream)
     print(json.dumps(result))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         report(str(error))
         sys.exit(1)

@@ -42,7 +42,9 @@ jobs:
           printf '%s\n' "$result"
           jq -r 'to_entries[] | "\(.key)=\(.value)"' <<< "$result" >> "$GITHUB_OUTPUT"
           if [[ $(jq -r .changed <<< "$result") == true ]]; then
-            git bundle create "$RUNNER_TEMP/candidate.bundle" "refs/heads/$branch" "^$GITHUB_SHA"
+            git bundle create "$RUNNER_TEMP/candidate.bundle" "refs/heads/$branch" "^$GITHUB_SHA" || {
+              echo '::error title=Upstream sync::Could not bundle the prepared candidate'; exit 1;
+            }
             echo "bundle=candidate-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.candidate.outputs.changed == 'true'
@@ -75,13 +77,17 @@ jobs:
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           [[ -n "$GH_TOKEN" ]] || { echo '::error title=Upstream sync::Missing FORK_SYNC_TOKEN; see docs/FORK.md'; exit 1; }
-          git bundle verify "$RUNNER_TEMP/candidate.bundle"
-          git fetch --no-tags "$RUNNER_TEMP/candidate.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH"
-          gh auth setup-git
+          git bundle verify "$RUNNER_TEMP/candidate.bundle" || {
+            echo '::error title=Upstream sync::The candidate bundle did not verify'; exit 1;
+          }
+          git fetch --no-tags "$RUNNER_TEMP/candidate.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH" || {
+            echo '::error title=Upstream sync::Could not fetch the candidate branch from its bundle'; exit 1;
+          }
+          gh auth setup-git || { echo '::error title=Upstream sync::Could not configure fork push authentication'; exit 1; }
           python3 scripts/ci/fork-sync.py publish --branch "$BRANCH" --sha "$SHA"
 
   quick:
-    needs: [prepare, publish]
+    needs: [prepare, publish, mirror_ledger]
     uses: ./.github/workflows/ci-quick.yml
     with:
       source_sha: ${{ needs.prepare.outputs.sha }}
@@ -124,25 +130,31 @@ jobs:
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           [[ -n "$GH_TOKEN" ]] || { echo '::error title=Upstream sync::Missing FORK_SYNC_TOKEN; see docs/FORK.md'; exit 1; }
-          gh auth setup-git
+          gh auth setup-git || { echo '::error title=Upstream sync::Could not configure fork push authentication'; exit 1; }
           python3 scripts/ci/fork-sync.py land --branch "$BRANCH" --sha "$SHA"
 
-  explain_failed_gate:
-    needs: [prepare, publish, quick, windows_build, windows_e2e]
+  explain_failure:
+    needs: [prepare, publish, quick, windows_build, windows_e2e, land, mirror_main, mirror_ledger]
     if: >-
-      always() && !cancelled() && needs.publish.result == 'success'
-      && (needs.quick.result != 'success' || needs.windows_build.result != 'success' || needs.windows_e2e.result != 'success')
+      always() && !cancelled() && (contains(needs.*.result, 'failure') || (needs.publish.result == 'success'
+      && (needs.quick.result != 'success' || needs.windows_build.result != 'success' || needs.windows_e2e.result != 'success')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Report the gate verdict for the alert
+      - name: Point the failure alert to the failed stage
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
+          PREPARE: ${{ needs.prepare.result }}
+          PUBLISH: ${{ needs.publish.result }}
           QUICK: ${{ needs.quick.result }}
           WINDOWS_BUILD: ${{ needs.windows_build.result }}
           WINDOWS_E2E: ${{ needs.windows_e2e.result }}
+          LAND: ${{ needs.land.result }}
+          MIRROR: ${{ needs.mirror_main.result }}
+          LEDGER: ${{ needs.mirror_ledger.result }}
         run: |
-          echo "::error title=Upstream sync::Candidate $SHA was not landed: Quick=$QUICK, Windows build=$WINDOWS_BUILD, Windows E2E=$WINDOWS_E2E."
+          # Also covers infrastructure failures before the scripts could run.
+          echo "::error title=Upstream sync::Candidate ${SHA:-not prepared}: prepare=$PREPARE, publish=$PUBLISH, Quick=$QUICK, Windows build=$WINDOWS_BUILD, Windows E2E=$WINDOWS_E2E, land=$LAND, main mirror=$MIRROR, evidence mirror=$LEDGER. See the failed stage for details."
           exit 1
 
   mirror_main:
@@ -162,5 +174,22 @@ jobs:
           [[ -n "$GH_TOKEN" ]] || { echo '::error title=Upstream sync::Missing FORK_SYNC_TOKEN; see docs/FORK.md'; exit 1; }
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          gh auth setup-git
+          gh auth setup-git || { echo '::error title=Upstream sync::Could not configure fork push authentication'; exit 1; }
           python3 scripts/ci/fork-sync.py mirror-main
+
+  mirror_ledger:
+    if: github.repository == 'alexshpunt/cua' && github.ref == 'refs/heads/pi-computer-use'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch and fast-forward the upstream image-doctor evidence
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+        run: |
+          [[ -n "$GH_TOKEN" ]] || { echo '::error title=Upstream sync::Missing FORK_SYNC_TOKEN; see docs/FORK.md'; exit 1; }
+          gh auth setup-git || { echo '::error title=Upstream sync::Could not configure fork push authentication'; exit 1; }
+          python3 scripts/ci/fork-sync.py mirror-ledger
