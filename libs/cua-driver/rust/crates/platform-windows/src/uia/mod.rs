@@ -1537,6 +1537,8 @@ mod tests {
             depth: 0,
             parent_element_index: None,
             in_web_content: false,
+            actionable: true,
+            states: UiaStates::default(),
         };
         assert_eq!(
             format_node_line(&toggle),
@@ -1854,6 +1856,8 @@ mod tests {
             depth: 2,
             parent_element_index: None,
             in_web_content: false,
+            actionable: false,
+            states: UiaStates::default(),
         }
     }
 
