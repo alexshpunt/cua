@@ -2858,10 +2858,7 @@ impl ToolRegistry {
         }
         crate::tool_activity::note_tool_activity();
         let activity_identity = activity_id.and_then(|id| {
-            let owner = args
-                .get("_transport_session_id")
-                .and_then(Value::as_str)
-                .or(runtime_session.as_deref())?;
+            let owner = identity.owner()?;
             Some((owner.to_owned(), id))
         });
         let invoke = crate::desktop_activity::scope(
