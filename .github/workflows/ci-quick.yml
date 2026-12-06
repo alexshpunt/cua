@@ -10,8 +10,8 @@ name: "CI: Quick"
 # builds. It also runs on its own, so the gate sees a quick failure even when no heavy workflow starts.
 # Nothing here builds, signs or reaches a service: only deterministic checks, so it cannot flake.
 #
-# It runs once per commit, not once per workflow: the first run that passes saves a marker in the cache
-# (key `ci-quick-pass-<sha>`); every other `quick` job restores it first and finishes in seconds. Jobs
+# It runs once per head and base, not once per workflow: the first run that passes saves a marker
+# (`ci-quick-pass-<head>-<base>`); every other `quick` job restores it first and finishes in seconds. Jobs
 # that start before the marker exists simply run the checks themselves, so a race costs time, never
 # correctness. Only a pass is cached; a failure always fails the run that saw it.
 
@@ -34,6 +34,15 @@ on:
   pull_request:
   merge_group:
   workflow_call:
+    inputs:
+      source_sha:
+        description: "Exact candidate commit for fork synchronization; pull requests and the merge queue use the event commit."
+        type: string
+        required: false
+      base_sha:
+        description: "Exact parent of the fork synchronization candidate."
+        type: string
+        required: false
     outputs:
       skip:
         description: "'true' when the area map says the calling workflow is not needed for this change."
@@ -129,21 +138,36 @@ jobs:
 
   quick:
     name: quick
-    if: github.event_name == 'pull_request' || (github.event_name == 'merge_group' && vars.CI_QUEUE_RUNS == 'true')
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'merge_group' && vars.CI_QUEUE_RUNS == 'true')
+      || (github.repository == 'alexshpunt/cua' && inputs.source_sha != '')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      QUICK_SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+      QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || inputs.base_sha }}
     steps:
-      - name: Skip when this commit already passed
+      - name: Validate the Quick comparison
+        shell: bash
+        run: |
+          if [[ ! "$QUICK_SOURCE_SHA" =~ ^[0-9a-f]{40}$ || ! "$QUICK_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::CI: Quick needs exact source and base commit SHAs'
+            exit 1
+          fi
+      - name: Skip when this comparison already passed
         id: marker
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ci-quick-pass
-          key: ci-quick-pass-${{ github.sha }}
+          key: ci-quick-pass-${{ env.QUICK_SOURCE_SHA }}-${{ env.QUICK_BASE_SHA }}
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         if: steps.marker.outputs.cache-hit != 'true'
         with:
+          ref: ${{ env.QUICK_SOURCE_SHA }}
           fetch-depth: 0
           filter: blob:none
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.marker.outputs.cache-hit != 'true'
         with:
@@ -162,7 +186,8 @@ jobs:
       - name: Install crane (only when the docs image refs are checked)
         if: steps.marker.outputs.cache-hit != 'true'
         run: |
-          if python3 bin/ci --list --quick --no-install 2>&1 | grep -q '^  docs-image-refs '; then
+          plan=$(python3 bin/ci --list --quick --no-install --base "$QUICK_BASE_SHA")
+          if grep -q '^  docs-image-refs ' <<< "$plan"; then
             go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
             echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
           fi
@@ -175,13 +200,13 @@ jobs:
         # skip, when a tool is missing on the runner.
         env:
           CUA_CI_REQUIRE_TOOLS: "1"
-        run: python3 bin/ci --quick --no-install
+        run: python3 bin/ci --quick --no-install --base "$QUICK_BASE_SHA"
       - name: Write the pass marker
         if: steps.marker.outputs.cache-hit != 'true'
-        run: echo "${{ github.sha }}" > "${{ runner.temp }}/ci-quick-pass"
+        run: printf '%s %s\n' "$QUICK_SOURCE_SHA" "$QUICK_BASE_SHA" > "$RUNNER_TEMP/ci-quick-pass"
       - name: Remember that this commit passed
         if: steps.marker.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ci-quick-pass
-          key: ci-quick-pass-${{ github.sha }}
+          key: ci-quick-pass-${{ env.QUICK_SOURCE_SHA }}-${{ env.QUICK_BASE_SHA }}
