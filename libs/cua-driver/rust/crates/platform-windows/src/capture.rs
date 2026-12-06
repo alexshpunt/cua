@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Window screenshot via PrintWindow + GDI BitBlt on Windows.
+//! Window screenshot via PrintWindow + GDI BitBlt on Windows, with a DXGI
+//! Desktop Duplication fast path for fullscreen Direct3D windows.
 //!
 //! `PW_RENDERFULLCONTENT` (0x2) renders the window contents even if it is
 //! occluded or off-screen for GDI-backed surfaces. The result is encoded as
 //! base64 PNG in memory.
+//!
+//! ## Fullscreen Direct3D fast path
+//!
+//! A fullscreen, flip-model Direct3D swap chain — the presentation mode used
+//! by Unity / Unreal games — is scanned out by the display controller instead
+//! of being composed into the window's DWM redirection surface. DWM keeps only
+//! the last composed copy, so PrintWindow (and a BitBlt from the window DC)
+//! can return a stale frame while the display keeps updating. Windows that
+//! fully cover a monitor are therefore captured from the real display image
+//! through DXGI Desktop Duplication first ([`crate::dxgi_duplication`]); the
+//! PrintWindow / WGC / BitBlt ladder below still covers every other window,
+//! and every failure of the duplication path.
 //!
 //! ## UWP / DirectComposition fallback (CUA-542)
 //!
@@ -644,92 +657,113 @@ pub(crate) fn screenshot_window_click_target(
 /// Capture a window overview with one PNG encoding after optional pixel resize.
 /// Returns final PNG and original physical frame dimensions for input mapping.
 pub fn screenshot_window_overview(hwnd: u64, max_dim: u32) -> Result<(Vec<u8>, u32, u32)> {
-    screenshot_window_encoded(hwnd, |pixels, w, h| {
-        let png = cua_driver_core::image_utils::encode_bgra_to_png_resized(pixels, w, h, max_dim)?;
-        Ok((png, w, h))
-    })
-    .map(|(overview, _, _)| overview)
+    screenshot_window_read(hwnd, max_dim, None, false).map(|(png, w, h, _)| (png, w, h))
 }
 
-/// Capture one region of a window, in its physical pixels, with one PNG encoding of
-/// that region only after optional resize. Returns the PNG, the window's physical
-/// frame size and the region as clamped to the frame.
-pub fn screenshot_window_region(
+/// Encode only the requested rectangle, or the full window when no crop was
+/// requested. Return the original frame size and the clamped rectangle.
+pub(crate) fn screenshot_window_read(
     hwnd: u64,
     max_dim: u32,
-    region: cua_driver_core::image_utils::PixelRegion,
-) -> Result<(Vec<u8>, u32, u32, cua_driver_core::image_utils::PixelRegion)> {
-    screenshot_window_encoded(hwnd, move |pixels, w, h| {
-        let Some(inside) = region.within(w, h) else {
-            bail!("crop_outside_window: the crop does not overlap the {w}x{h} window");
+    region: Option<cua_driver_core::image_utils::PixelRegion>,
+    minimized_peek: bool,
+) -> Result<(
+    Vec<u8>,
+    u32,
+    u32,
+    Option<cua_driver_core::image_utils::PixelRegion>,
+)> {
+    screenshot_window_encoded(hwnd, minimized_peek, move |pixels, w, h| {
+        use cua_driver_core::image_utils::{crop_bgra, encode_bgra_to_png_resized};
+
+        let (png, applied_crop) = if let Some(region) = region {
+            let Some(inside) = region.within(w, h) else {
+                bail!("crop_outside_window: the crop does not overlap the {w}x{h} window");
+            };
+            let cropped = crop_bgra(pixels, w, h, inside)?;
+            (
+                encode_bgra_to_png_resized(&cropped, inside.width, inside.height, max_dim)?,
+                Some(inside),
+            )
+        } else {
+            (encode_bgra_to_png_resized(pixels, w, h, max_dim)?, None)
         };
-        let cropped = cua_driver_core::image_utils::crop_bgra(pixels, w, h, inside)?;
-        let png = cua_driver_core::image_utils::encode_bgra_to_png_resized(
-            &cropped,
-            inside.width,
-            inside.height,
-            max_dim,
-        )?;
-        Ok((png, w, h, inside))
+        Ok((png, w, h, applied_crop))
     })
     .map(|(capture, _, _)| capture)
 }
 
 fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
-    screenshot_window_encoded(hwnd, cua_driver_core::image_utils::encode_bgra_to_png)
+    screenshot_window_encoded(
+        hwnd,
+        false,
+        cua_driver_core::image_utils::encode_bgra_to_png,
+    )
 }
 
 fn screenshot_window_encoded<T>(
     hwnd: u64,
+    minimized_peek: bool,
     encode: impl Fn(&[u8], u32, u32) -> Result<T> + Copy,
 ) -> Result<(T, bool, Option<FrameGeometry>)> {
-    match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd, encode) } {
-        Ok(capture) => Ok(capture),
-        Err(primary_error) => {
-            let message = primary_error.to_string();
-            // Every route already ran for a black frame; another try returns the same frame.
+    if minimized_peek {
+        anyhow::ensure!(
+            unsafe { invisible_peek_window(HWND(hwnd as *mut _)) },
+            "minimized peek is no longer invisible; refusing to capture"
+        );
+    }
+    let primary_error = match unsafe {
+        screenshot_window_bytes_with_occlusion_unsafe(hwnd, minimized_peek, encode)
+    } {
+        Ok(capture) => return Ok(capture),
+        Err(error) => {
+            let message = error.to_string();
+            // The minimized guard refuses before every capture path. The
+            // black-frame guard has already exhausted the fallback ladder.
             if message.contains("minimized window") || message.contains(BLACK_FRAME) {
-                return Err(primary_error);
+                return Err(error);
             }
-            // A freshly restored DirectComposition window can temporarily have
-            // no usable GDI surface even though DWM is already rendering it.
-            // WGC reads the compositor-owned frame and is therefore the right
-            let wgc = if compositor_running() {
-                screenshot_window_via_wgc_checked(hwnd)
-            } else {
-                Err(anyhow::anyhow!("no desktop compositor in this session"))
-            };
-            match wgc {
-                Ok((pixels, width, height, geometry)) => {
-                    Ok((encode(&pixels, width, height)?, false, Some(geometry)))
-                }
-                Err(wgc_error) => {
-                    // Headless/virtualized Windows sessions can expose DWM but
-                    // no WGC-compatible hardware device. Once a window is
-                    // visible, a desktop-region crop remains a truthful final
-                    // fallback; report whether another window covered it.
-                    let target = HWND(hwnd as *mut _);
-                    let occluded = unsafe { target_is_obscured(target) };
-                    match unsafe { screenshot_via_screen_region(target) } {
-                        Ok((pixels, _, _, _)) if is_mostly_black_bgra(&pixels) => {
-                            Err(primary_error.context(format!(
-                                "{BLACK_FRAME}: Windows.Graphics.Capture fallback failed: {wgc_error}; \
-                                 the desktop-region fallback returned a black frame"
-                            )))
-                        }
-                        Ok((pixels, width, height, geometry)) => Ok((
-                            encode(&pixels, width as u32, height as u32)?,
-                            occluded,
-                            Some(geometry),
-                        )),
-                        Err(screen_error) => Err(primary_error.context(format!(
-                            "Windows.Graphics.Capture fallback failed: {wgc_error}; \
-                             desktop-region fallback failed: {screen_error}"
-                        ))),
-                    }
-                }
-            }
+            error
         }
+    };
+    // Read the compositor-owned frame for layered overlays and windows
+    // whose GDI surface is unavailable (for example during restoration).
+    let wgc = if compositor_running() {
+        screenshot_window_via_wgc_checked(hwnd)
+    } else {
+        Err(anyhow::anyhow!("no desktop compositor in this session"))
+    };
+    let wgc_error = match wgc {
+        Ok((pixels, width, height, geometry)) => {
+            return Ok((encode(&pixels, width, height)?, false, Some(geometry)));
+        }
+        Err(error) => error,
+    };
+    if minimized_peek {
+        return Err(primary_error.context(format!(
+            "Windows.Graphics.Capture fallback failed for minimized peek: {wgc_error}"
+        )));
+    }
+    // If WGC is unavailable, the desktop crop is still a valid observation
+    // of what's on screen. Report whether another window covered the target.
+    let target = HWND(hwnd as *mut _);
+    let occluded = unsafe { target_is_obscured(target) };
+    match unsafe { screenshot_via_screen_region(target) } {
+        Ok((pixels, _, _, _)) if is_mostly_black_bgra(&pixels) => {
+            Err(primary_error.context(format!(
+                "{BLACK_FRAME}: Windows.Graphics.Capture fallback failed: {wgc_error}; \
+                 the desktop-region fallback returned a black frame"
+            )))
+        }
+        Ok((pixels, width, height, geometry)) => Ok((
+            encode(&pixels, width as u32, height as u32)?,
+            occluded,
+            Some(geometry),
+        )),
+        Err(screen_error) => Err(primary_error.context(format!(
+            "Windows.Graphics.Capture fallback failed: {wgc_error}; \
+             desktop-region fallback failed: {screen_error}"
+        ))),
     }
 }
 
@@ -757,13 +791,236 @@ unsafe fn window_monitor_dpi(hwnd: HWND) -> u32 {
     GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).map_or(0, |_| x)
 }
 
+/// Capture a window that fully covers one monitor straight from the display
+/// output via DXGI Desktop Duplication.
+///
+/// A fullscreen, flip-model Direct3D swap chain (the presentation mode Unity /
+/// Unreal games use) is scanned out by the display controller instead of being
+/// composed into the window's DWM redirection surface. DWM keeps only an old
+/// composed copy, so PrintWindow — and a BitBlt from the window DC — can return
+/// a stale frame while the display keeps updating. Desktop Duplication reads
+/// the real display image.
+///
+/// The monitor image is cropped to the same DWM frame the other paths return,
+/// so `bitmap_to_screen` maps its pixels. Returns `None` unless the target is
+/// shown, unmoved and uncovered both before and after the capture, it covers
+/// exactly one monitor, and duplication succeeds, so the caller keeps the
+/// PrintWindow / WGC / BitBlt ladder for every other case.
+unsafe fn screenshot_via_dxgi_duplication(
+    hwnd: HWND,
+) -> Option<(Vec<u8>, i32, i32, FrameGeometry)> {
+    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
+    use windows::Win32::Foundation::RECT;
+
+    let (window, dwm) = window_geometry(hwnd).ok()?;
+    let frame = window.cropped(dwm);
+    let window_rect = RECT {
+        left: window.left,
+        top: window.top,
+        right: window.left + window.width,
+        bottom: window.top + window.height,
+    };
+    if !covers_its_monitor(hwnd, window_rect) {
+        return None;
+    }
+    let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |overlay| {
+        let overlay = overlay.map(|hwnd| HWND(*hwnd as *mut _));
+        if !duplication_shows_target(hwnd, frame, overlay) {
+            anyhow::bail!("the window is hidden, moved or covered");
+        }
+        let captured = crate::dxgi_duplication::capture_output_covered_by(window_rect)?;
+        if !duplication_shows_target(hwnd, frame, overlay) {
+            anyhow::bail!("the window was hidden, moved or covered during the capture");
+        }
+        Ok((captured, ResidualCheck::Clean))
+    });
+    let captured = match captured {
+        Ok((captured, _)) => captured,
+        Err(error) => {
+            tracing::debug!(
+                target: "cua-driver",
+                "screenshot: DXGI Desktop Duplication fast path unavailable: {error:#}"
+            );
+            return None;
+        }
+    };
+    let monitor = FrameGeometry::from_bounds((
+        captured.desktop_rect.left,
+        captured.desktop_rect.top,
+        captured.desktop_rect.right,
+        captured.desktop_rect.bottom,
+    ))?;
+    let pixels = crop_bgra(
+        &captured.bgra,
+        captured.width,
+        captured.height,
+        monitor,
+        frame,
+    )?;
+    tracing::debug!(
+        target: "cua-driver",
+        "screenshot: captured window via DXGI Desktop Duplication ({}x{})",
+        frame.width,
+        frame.height
+    );
+    Some((pixels, frame.width, frame.height, frame))
+}
+
+/// Cut `frame` (screen coordinates) out of a tightly packed BGRA image of
+/// `source`. `None` when the image is not `source`-sized or `frame` is not
+/// inside it.
+fn crop_bgra(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    source: FrameGeometry,
+    frame: FrameGeometry,
+) -> Option<Vec<u8>> {
+    if source.width as u32 != width
+        || source.height as u32 != height
+        || pixels.len() != width as usize * height as usize * 4
+    {
+        return None;
+    }
+    let x = usize::try_from(frame.left.checked_sub(source.left)?).ok()?;
+    let y = usize::try_from(frame.top.checked_sub(source.top)?).ok()?;
+    let frame_width = frame.width as usize;
+    let frame_height = frame.height as usize;
+    if x + frame_width > width as usize || y + frame_height > height as usize {
+        return None;
+    }
+    let stride = width as usize * 4;
+    let mut cropped = Vec::with_capacity(frame_width * frame_height * 4);
+    for row in y..y + frame_height {
+        let start = row * stride + x * 4;
+        cropped.extend_from_slice(&pixels[start..start + frame_width * 4]);
+    }
+    Some(cropped)
+}
+
+/// True when a display image of `frame` shows `target`: the target is an
+/// opaque top-level window that is visible, not minimized or cloaked, still
+/// has `frame` as its DWM frame, and no shown window above it in z-order
+/// overlaps `frame`. Only `overlay`, the
+/// Driver's cursor overlay while it is excluded from capture, is not counted.
+unsafe fn duplication_shows_target(
+    target: HWND,
+    frame: FrameGeometry,
+    overlay: Option<HWND>,
+) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindow, GetWindowRect, GA_ROOT, GW_HWNDPREV,
+    };
+
+    // A child window can be clipped by its parent or covered by a sibling,
+    // which the z-order walk below does not see; only top-level windows.
+    let root = GetAncestor(target, GA_ROOT);
+    if root != target
+        || !window_is_shown(root)
+        || !window_is_opaque(root)
+        || window_geometry(target)
+            .map(|(window, dwm)| window.cropped(dwm))
+            .ok()
+            != Some(frame)
+    {
+        return false;
+    }
+    let mut above = GetWindow(root, GW_HWNDPREV).ok();
+    while let Some(window) = above.filter(|window| !window.is_invalid()) {
+        above = GetWindow(window, GW_HWNDPREV).ok();
+        if Some(window) == overlay || !window_is_shown(window) {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err()
+            || (rect.left.max(frame.left) < rect.right.min(frame.left + frame.width)
+                && rect.top.max(frame.top) < rect.bottom.min(frame.top + frame.height))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `window_rect` covers the whole monitor nearest `hwnd`, the only
+/// shape duplication can serve, so other windows skip the overlay exclusion.
+unsafe fn covers_its_monitor(hwnd: HWND, window_rect: windows::Win32::Foundation::RECT) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+        && crate::dxgi_duplication::rect_covers(window_rect, info.rcMonitor)
+}
+
+/// False for a layered or DirectComposition (no redirection bitmap) window, or
+/// one with a window region: the display shows whatever lies beneath its
+/// transparent or cut-away parts.
+unsafe fn window_is_opaque(window: HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    };
+
+    // RGN_ERROR is the only result for a window with no region set; an
+    // empty region (NULLREGION) shows nothing of the window at all.
+    let mut region = RECT::default();
+    let transparent_capable = WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0;
+    GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & transparent_capable == 0
+        && GetWindowRgnBox(window, &mut region) == RGN_ERROR
+}
+
+/// True when `window` is visible, not minimized and not cloaked by DWM.
+unsafe fn window_is_shown(window: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+    let mut cloaked = 0u32;
+    IsWindowVisible(window).as_bool()
+        && !IsIconic(window).as_bool()
+        && DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+        && cloaked == 0
+}
+
+/// A peek temporarily adds a uniform zero alpha layer. Only that specific
+/// driver-owned transition may use PrintWindow on a layered window.
+unsafe fn invisible_peek_window(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetLayeredWindowAttributes, GetWindowLongPtrW, GWL_EXSTYLE,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+    };
+
+    let ghost = crate::minimized_peek::GHOST_BITS;
+    let mut alpha = u8::MAX;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & ghost == ghost
+        && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+        && alpha == 0
+        && flags == LWA_ALPHA
+}
+
 unsafe fn screenshot_window_bytes_with_occlusion_unsafe<T>(
     hwnd: u64,
+    minimized_peek: bool,
     encode: impl Fn(&[u8], u32, u32) -> Result<T> + Copy,
 ) -> Result<(T, bool, Option<FrameGeometry>)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowRect, IsIconic, GWL_EXSTYLE, WS_EX_LAYERED,
+    };
 
     let hwnd_raw = hwnd;
     let hwnd = HWND(hwnd as *mut _);
@@ -792,6 +1049,24 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe<T>(
         );
     }
 
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if !minimized_peek && ex_style & WS_EX_LAYERED.0 != 0 {
+        // PrintWindow can terminate the process on a layered overlay (#5783).
+        // Use WGC or read the composited pixels as a desktop crop instead.
+        bail!("window 0x{hwnd_raw:x} is layered and requires compositor capture");
+    }
+
+    // A fullscreen, flip-model Direct3D window (games) bypasses DWM
+    // composition: it is scanned out directly by the display controller, so
+    // DWM's copy of the window stays frozen at the last composed frame.
+    // PrintWindow and a BitBlt from the window DC then return that stale frame
+    // while the screen keeps updating. Capture the real display image first.
+    if !minimized_peek {
+        if let Some((pixels, w, h, geometry)) = screenshot_via_dxgi_duplication(hwnd) {
+            return Ok((encode(&pixels, w as u32, h as u32)?, false, Some(geometry)));
+        }
+    }
+
     // CUA-542 routing: for known XAML / WinUI3 / UWP targets, the
     // PrintWindow GDI path returns black (DirectComposition isn't in
     // the GDI back-buffer). We try Windows.Graphics.Capture (WGC)
@@ -802,7 +1077,7 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe<T>(
     // windows WGC may fail; fall back to the screen-region BitBlt
     // path, then to PrintWindow as a last resort.
     // Without a compositor, isolated sessions use PrintWindow instead.
-    if compositor_running() && crate::input::is_xaml_host_hwnd(hwnd_raw) {
+    if !minimized_peek && compositor_running() && crate::input::is_xaml_host_hwnd(hwnd_raw) {
         match screenshot_window_via_wgc_checked(hwnd_raw) {
             Ok((pixels, w, h, geometry)) => {
                 return Ok((
@@ -1004,6 +1279,11 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe<T>(
                 );
             }
         }
+        if minimized_peek {
+            bail!(
+                "{BLACK_FRAME}: minimized peek of window 0x{hwnd_raw:x} returned no window pixels"
+            );
+        }
         let occluded = target_is_obscured(hwnd);
         let screen = match screenshot_via_screen_region(hwnd) {
             Ok((alt_pixels, _, _, _)) if is_mostly_black_bgra(&alt_pixels) => {
@@ -1065,7 +1345,44 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
     }
 }
 
-/// Capture only these host-global physical bounds through the existing GDI backend.
+/// Prefer the display's real scanout over a potentially stale GDI image
+/// when the foreground window covers this output (fullscreen flip model).
+unsafe fn screenshot_fullscreen_display(
+    left: i32,
+    top: i32,
+    w: i32,
+    h: i32,
+) -> Result<Option<Vec<u8>>> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+
+    let (Some(right), Some(bottom)) = (left.checked_add(w), top.checked_add(h)) else {
+        return Ok(None);
+    };
+    let bounds = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let foreground = GetForegroundWindow();
+    let mut foreground_rect = RECT::default();
+    if GetWindowRect(foreground, &mut foreground_rect).is_err()
+        || !crate::dxgi_duplication::rect_covers(foreground_rect, bounds)
+    {
+        return Ok(None);
+    }
+    let Ok(capture) = crate::dxgi_duplication::capture_output_covered_by(bounds) else {
+        return Ok(None);
+    };
+    if capture.desktop_rect != bounds || capture.width != w as u32 || capture.height != h as u32 {
+        return Ok(None);
+    }
+    cua_driver_core::image_utils::encode_bgra_to_png(&capture.bgra, capture.width, capture.height)
+        .map(Some)
+}
+
+/// Capture only these host-global physical bounds through DXGI or GDI.
 pub(crate) fn screenshot_screen_region_bytes(
     left: i32,
     top: i32,
@@ -1076,6 +1393,9 @@ pub(crate) fn screenshot_screen_region_bytes(
         bail!("Invalid physical screen capture dimensions");
     }
     unsafe {
+        if let Some(png) = screenshot_fullscreen_display(left, top, w, h)? {
+            return Ok(png);
+        }
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
             bail!("GetDC(NULL) returned an invalid desktop DC");
@@ -1190,6 +1510,43 @@ pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>
 /// the `_pub` export; the public alias is what callers use today.
 pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
     cua_driver_core::image_utils::png_dimensions(data)
+}
+
+#[cfg(test)]
+mod duplication_crop_tests {
+    use super::{crop_bgra, FrameGeometry};
+
+    fn geometry(left: i32, top: i32, right: i32, bottom: i32) -> FrameGeometry {
+        FrameGeometry::from_bounds((left, top, right, bottom)).unwrap()
+    }
+
+    #[test]
+    fn crop_keeps_the_dwm_frame_of_a_monitor_on_the_left() {
+        // A 4x3 monitor at x = -4 whose pixel bytes are its index; the frame
+        // is the 1 px inset DWM crop that bitmap_to_screen maps from.
+        let monitor = geometry(-4, 0, 0, 3);
+        let pixels: Vec<u8> = (0..12u8).flat_map(|i| [i; 4]).collect();
+        let cropped = crop_bgra(&pixels, 4, 3, monitor, geometry(-3, 1, -1, 2)).unwrap();
+        assert_eq!(cropped, [[5u8; 4], [6u8; 4]].concat());
+    }
+
+    #[test]
+    fn crop_rejects_a_frame_outside_the_monitor_or_a_mismatched_image() {
+        let monitor = geometry(0, 0, 4, 3);
+        let pixels = vec![0u8; 4 * 3 * 4];
+        assert_eq!(
+            crop_bgra(&pixels, 4, 3, monitor, geometry(-1, 0, 4, 3)),
+            None
+        );
+        assert_eq!(
+            crop_bgra(&pixels, 4, 3, monitor, geometry(0, 0, 5, 3)),
+            None
+        );
+        assert_eq!(
+            crop_bgra(&pixels, 5, 3, monitor, geometry(0, 0, 4, 3)),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

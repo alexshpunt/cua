@@ -209,11 +209,16 @@ def test_the_repo_quarantine_list_is_valid():
     entries = json.loads(SCRIPT.parents[2].joinpath("flaky", "quarantine.json").read_text())[
         "entries"
     ]
-    errors, _ = flaky.check_entries(
-        entries,
-        dt.date.fromisoformat(min((e["expires"] for e in entries), default=TODAY.isoformat())),
-    )
+    # Judge the list at its earliest expiry, using the fixed test date when it is empty.
+    today = dt.date.fromisoformat(min((e["expires"] for e in entries), default=TODAY.isoformat()))
+    errors, _ = flaky.check_entries(entries, today)
     assert errors == []
+
+
+def test_an_empty_quarantine_list_is_valid(env):
+    assert flaky.check_entries([], TODAY) == ([], [])
+    flaky.QUARANTINE_FILE.write_text(json.dumps({"entries": []}))
+    assert flaky.main(["validate", "--today", "2026-10-25"]) == 0
 
 
 def test_job_entries_never_match_tests():
