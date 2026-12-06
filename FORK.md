@@ -107,3 +107,4 @@ Activity generations reject stale events and invalidate older previews on clear.
 ## Upstream
 
 These changes are made for one consumer and tested on Windows 11 from WSL. Some of them could go upstream; none has been offered as a pull request yet.
+This is a temporary probe of pull-request scope; the probe branch is not shipped.
