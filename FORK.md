@@ -2,6 +2,8 @@
 
 This fork integrates upstream [trycua/cua](https://github.com/trycua/cua) while retaining the Windows Cua Driver extensions used by [Pi Agent Computer Use](https://github.com/alexshpunt/pi-agent-computer-use). Upstream code retains its original authorship and license.
 
+See [Maintaining the Cua fork](docs/FORK.md) for the upstream sync and recovery procedure.
+
 The adapter's [bundled runtime guide](https://github.com/alexshpunt/pi-agent-computer-use/blob/develop/docs/bundled-runtime.md) names the exact fork release it ships. GitHub's Windows runner builds the unsigned AMD64 binaries with a static CRT, and the adapter verifies every file's SHA-256 before starting the driver. UIAccess deployment and elevated or UWP targets require separate qualification.
 
 Where upstream and the fork change the same behavior, this build keeps both:
