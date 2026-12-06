@@ -88,6 +88,13 @@ fn button_flags(button: Button, down: bool) -> (MOUSE_EVENT_FLAGS, u32) {
     }
 }
 
+// Synthetic pointer injection measures from the virtual desktop origin,
+// whereas window mapping returns desktop coordinates measured from the
+// primary monitor's origin.
+fn screen_to_injection_point(sx: i32, sy: i32, ox: i32, oy: i32) -> (i32, i32) {
+    (sx.saturating_sub(ox), sy.saturating_sub(oy))
+}
+
 impl Native {
     fn insert(&self, input: INPUT) -> Result<(), String> {
         let inserted = unsafe {
@@ -158,6 +165,14 @@ impl Native {
 
     fn pen_event(&mut self, flags: POINTER_FLAGS, x: i32, y: i32, pen: Pen) -> Result<(), String> {
         let (sx, sy) = self.screen(x, y)?;
+        let (x_px, y_px) = unsafe {
+            screen_to_injection_point(
+                sx,
+                sy,
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            )
+        };
         let device = self.pen_device()?;
         let info = POINTER_TYPE_INFO {
             r#type: PT_PEN,
@@ -169,7 +184,7 @@ impl Native {
                         pointerFlags: flags,
                         sourceDevice: HANDLE::default(),
                         hwndTarget: HWND::default(),
-                        ptPixelLocation: POINT { x: sx, y: sy },
+                        ptPixelLocation: POINT { x: x_px, y: y_px },
                         ..Default::default()
                     },
                     penFlags: (if pen.barrel { PEN_FLAG_BARREL } else { 0 })
@@ -485,6 +500,38 @@ pub(crate) fn send_timeline(
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok((report, completion))
 }
+
+#[cfg(test)]
+mod injection_point_tests {
+    use super::screen_to_injection_point;
+
+    #[test]
+    fn primary_at_origin_is_unchanged() {
+        assert_eq!(screen_to_injection_point(1000, 700, 0, 0), (1000, 700));
+    }
+
+    #[test]
+    fn monitor_left_of_primary_shifts_by_its_width() {
+        // Primary 3360x1440 at x 0, second monitor 1760x1440 at x -1760.
+        assert_eq!(screen_to_injection_point(1000, 700, -1760, 0), (2760, 700));
+        assert_eq!(screen_to_injection_point(-1000, 700, -1760, 0), (760, 700));
+        assert_eq!(screen_to_injection_point(-1760, 0, -1760, 0), (0, 0));
+    }
+
+    #[test]
+    fn monitor_above_primary_shifts_y() {
+        assert_eq!(
+            screen_to_injection_point(-5, -10, -1920, -1080),
+            (1915, 1070)
+        );
+    }
+
+    #[test]
+    fn extreme_values_saturate() {
+        assert_eq!(screen_to_injection_point(i32::MAX, 0, -1, 0), (i32::MAX, 0));
+    }
+}
+
 #[cfg(test)]
 mod pen_frame_tests {
     use super::frame_pressure;

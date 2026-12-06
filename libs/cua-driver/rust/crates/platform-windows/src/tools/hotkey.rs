@@ -24,6 +24,43 @@ fn is_modifier(k: &str) -> bool {
     )
 }
 
+/// Whether a hotkey takes the background UIA accelerator route. Only modern
+/// XAML / UWP targets need it, and only for background delivery: an explicit
+/// `foreground` request and the pixel-focus form go through the generic path.
+fn xaml_uses_uia_accelerator(
+    px_focus: bool,
+    delivery: crate::input::delivery::DeliveryMode,
+    is_xaml_host: bool,
+    has_keyboard_receiver: bool,
+) -> bool {
+    is_xaml_host && !has_keyboard_receiver && !px_focus && delivery.is_background()
+}
+
+/// Background refusal for a XAML hotkey that no UIA element could carry.
+/// Posted key messages never reach these targets, so the honest answer is the
+/// shared `background_unavailable` signal: the caller retries with
+/// `delivery_mode:"foreground"`, which sends the chord through SendInput.
+fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> ToolResult {
+    let text = format!(
+        "Background delivery of {keys} is not available on this modern XAML / UWP \
+         target (hwnd {hwnd}): {cause}. No usable background keyboard receiver was found. \
+         Retry with delivery_mode:\"foreground\" to send the chord through SendInput, or click \
+         the matching element from get_window_state."
+    );
+    cua_driver_core::delivery::background_unavailable_result(
+        text,
+        "background_unavailable",
+        "this XAML target exposes no UIA element for the chord; retry this \
+         action with delivery_mode:\"foreground\".",
+        json!({
+            "target_class": crate::input::delivery::read_class_name(hwnd),
+            "event_kind": crate::input::delivery::EventKind::KeyCombo.name(),
+            "cause": cause,
+            "effect": "refused",
+        }),
+    )
+}
+
 pub struct HotkeyTool {
     pub(crate) state: Arc<ToolState>,
 }
@@ -44,7 +81,9 @@ impl Tool for HotkeyTool {
                 frame) and holds the modifiers in the target thread's key state, so \
                 `GetKeyState` and `TranslateAccelerator` see the chord. No focus steal; the \
                 global keyboard state and the foreground stay. A key that opens a Win32 menu \
-                loop is closed again and reported as background_unavailable.\n\n\
+                loop is closed again and reported as background_unavailable. If a XAML host has no \
+                separate keyboard receiver, background delivery invokes a matching UIA accelerator \
+                or returns background_unavailable.\n\n\
                 - **delivery_mode:\"foreground\"** routes through `SendInput` against the \
                 system input queue, with a brief `SetForegroundWindow` swap so the events land \
                 on the target. Foreground return requires supported receiver-read evidence for \
@@ -274,14 +313,57 @@ impl Tool for HotkeyTool {
             position_keyboard_cursor(&self.state, &args, hwnd, element_center).await;
         }
 
-        // Routing decisions:
-        //   1. Background: PostMessage WM_KEYDOWN/UP to the keyboard target (the
-        //      focused child, a XAML island's input site, Chromium's top-level
-        //      window), with the modifiers held in the target thread's key state
-        //      so GetKeyState and TranslateAccelerator see the chord (LPT-1846).
-        //      No foreground swap, no focus theft, global key state untouched.
-        //   2. Foreground: SendInput synthesized hotkey on the system input
-        //      queue, with a brief foreground swap.
+        // XAML islands with a keyboard receiver keep the background post
+        // route. If there is no receiver, try an advertised UIA accelerator
+        // before any posts; retrying after posting could invoke the chord twice.
+        let is_xaml =
+            !px_focus && delivery.is_background() && crate::input::is_xaml_host_hwnd(hwnd);
+        if xaml_uses_uia_accelerator(
+            px_focus,
+            delivery,
+            is_xaml,
+            is_xaml && crate::input::keyboard::has_xaml_keyboard_receiver(hwnd),
+        ) {
+            let mut accelerator_keys = mods.clone();
+            accelerator_keys.push(key.clone());
+            let accelerator_combo = accelerator_keys.join("+");
+            let key_display_for_result = key_display.clone();
+            // `try_invoke_accelerator_in_window` bounds the cross-process
+            // subtree walk, so a hung provider ends in the refusal below
+            // instead of blocking the daemon.
+            let result = cua_driver_core::desktop_activity::spawn_blocking({
+                let admitted = admitted.clone();
+                move || {
+                    let _admission = &admitted;
+                    crate::uia::windows_enum::try_invoke_accelerator_in_window(
+                        hwnd as isize,
+                        &accelerator_combo,
+                    )
+                }
+            })
+            .await;
+            return match result {
+                Ok(Ok((true, _))) => ToolResult::text(format!(
+                    "✅ Pressed {key_display_for_result} on pid {raw_pid} via UIA \
+                     InvokePattern/TogglePattern (XAML / UWP target)."
+                )),
+                Ok(Ok((false, scanned))) => xaml_background_unavailable(
+                    hwnd,
+                    &key_display_for_result,
+                    &format!(
+                        "no UIA AcceleratorKey or `(Ctrl+X)`-style name hint matches \
+                         `{key_display_for_result}` (scanned {scanned} element(s)); the \
+                         action may sit behind a closed menu"
+                    ),
+                ),
+                Ok(Err(e)) => xaml_background_unavailable(
+                    hwnd,
+                    &key_display_for_result,
+                    &format!("the UIA accelerator route failed: {e}"),
+                ),
+                Err(e) => ToolResult::error(format!("Task error: {e}")),
+            };
+        }
         let has_modifiers = !mods.is_empty();
         // delivery_mode:"background" — refuse if PostMessage of the key combo
         // would be silently dropped on this target (see the class table in
@@ -355,5 +437,48 @@ impl Tool for HotkeyTool {
             Ok(Err(e)) => crate::input::delivery::posted_input_error(hwnd, event_kind, e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::delivery::DeliveryMode;
+
+    #[test]
+    fn xaml_foreground_hotkey_skips_the_uia_accelerator_route() {
+        // #3908: an explicit foreground hotkey on a XAML target must reach
+        // SendInput, not stop at a UIA scan that finds no advertised element.
+        assert!(!xaml_uses_uia_accelerator(
+            false,
+            DeliveryMode::Foreground,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn xaml_background_hotkey_uses_the_uia_accelerator_route() {
+        for mode in [
+            DeliveryMode::BackgroundPreferred,
+            DeliveryMode::BackgroundStrict,
+        ] {
+            assert!(xaml_uses_uia_accelerator(false, mode, true, false));
+            assert!(!xaml_uses_uia_accelerator(false, mode, true, true));
+            assert!(!xaml_uses_uia_accelerator(true, mode, true, false));
+            assert!(!xaml_uses_uia_accelerator(false, mode, false, false));
+        }
+    }
+
+    #[test]
+    fn xaml_background_miss_is_a_background_unavailable_refusal() {
+        let result = xaml_background_unavailable(0, "ctrl+s", "no element matches");
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["event_kind"], "key_combo");
+        assert_eq!(structured["escalation"]["recommended"], "foreground");
+        assert_eq!(structured["cause"], "no element matches");
     }
 }
