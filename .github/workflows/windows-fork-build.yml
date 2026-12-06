@@ -6,6 +6,12 @@ on:
       - feat/lpt-730-coordinate-scroll
       - feat/lpt-703-window-restore
       - feat/lpt-731-window-management
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Exact source commit to build and test
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       source_ref:
