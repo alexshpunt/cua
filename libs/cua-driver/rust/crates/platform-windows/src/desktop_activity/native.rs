@@ -1589,7 +1589,7 @@ mod visual_proof {
             None,
         );
         let peer = row_content(
-            &sample_persistent_agent("other-publisher/00", "Atlas", 8240),
+            &sample_persistent_agent("other-publisher/00", "Atlas", 8292),
             2,
             None,
         );
@@ -1629,7 +1629,7 @@ mod visual_proof {
         );
         let beacon = sample(
             "Beacon",
-            8240,
+            8292,
             State::Working,
             12,
             "Reading · Observed",
@@ -1638,7 +1638,7 @@ mod visual_proof {
         );
         let cairn = sample(
             "Cairn",
-            8280,
+            8304,
             State::Inactive,
             122,
             "Waiting · Verified",

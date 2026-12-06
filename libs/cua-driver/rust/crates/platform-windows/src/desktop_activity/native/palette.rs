@@ -6,7 +6,8 @@
 use super::INACTIVE_OPACITY;
 use std::sync::LazyLock;
 
-const PI_PID_HUES: [f32; 8] = [28.0, 73.0, 118.0, 163.0, 208.0, 253.0, 298.0, 343.0];
+// Reserve the warm and red hues for warning cues. These accents span green to pink.
+const PI_PID_HUES: [f32; 6] = [140.0, 181.0, 222.0, 263.0, 304.0, 345.0];
 
 static PI_PID_ACCENTS: LazyLock<[[u8; 4]; PI_PID_HUES.len()]> = LazyLock::new(|| {
     let [r, g, b, _] = cursor_overlay::DEFAULT_CURSOR_FILL;
@@ -25,9 +26,11 @@ static PI_PID_ACCENTS: LazyLock<[[u8; 4]; PI_PID_HUES.len()]> = LazyLock::new(||
 });
 
 pub(super) fn pi_pid_accent(pid: u32) -> [u8; 4] {
-    // Use the high bits of the multiplicative hash so aligned Windows PIDs
-    // spread over all slots. Derive the slot without renderer-local state.
-    PI_PID_ACCENTS[(pid.wrapping_mul(0x9e37_79b9) >> 29) as usize]
+    // Scale the multiplicative hash into the slot range using its high bits,
+    // so aligned Windows PIDs still spread without renderer-local state.
+    let hash = u64::from(pid.wrapping_mul(0x9e37_79b9));
+    let slot = (hash * PI_PID_HUES.len() as u64) >> 32;
+    PI_PID_ACCENTS[slot as usize]
 }
 
 pub(super) fn quiet(opacity: u8) -> f32 {
@@ -146,18 +149,26 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn aligned_pi_pids_select_eight_separated_tag_hues() {
+    fn aligned_pi_pids_select_separated_tag_hues_outside_warning_colors() {
         let tags: BTreeSet<_> = (4..=1024)
             .step_by(4)
             .map(|pid| Pigments::from_accent(pi_pid_accent(pid), 0.0, false).tag)
             .collect();
-        assert_eq!(tags.len(), 8);
+        assert_eq!(tags.len(), PI_PID_HUES.len());
 
         let tags: Vec<_> = tags.into_iter().map(Lab::from_srgb).collect();
+        for color in tags.iter().copied().chain(
+            PI_PID_ACCENTS
+                .iter()
+                .map(|&[r, g, b, _]| Lab::from_srgb([r, g, b])),
+        ) {
+            let hue = color.b.atan2(color.a).to_degrees().rem_euclid(360.0);
+            assert!((135.0..=350.0).contains(&hue), "warning-like hue: {hue}");
+        }
         for (index, tag) in tags.iter().enumerate() {
             assert!((tag.l - 0.88).abs() < 0.003);
             for other in &tags[index + 1..] {
-                // A 45-degree step at chroma 0.06 spans ~0.046 in the a/b plane.
+                // A 41-degree step at chroma 0.06 spans ~0.042 in the a/b plane.
                 // Allow small changes from sRGB gamut mapping and quantization.
                 assert!((tag.a - other.a).hypot(tag.b - other.b) > 0.039);
             }
