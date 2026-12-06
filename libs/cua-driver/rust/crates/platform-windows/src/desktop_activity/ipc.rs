@@ -5,6 +5,7 @@
 //! Legacy files can veto hit-testing, but never participate in election or authorize input.
 
 use super::*;
+use cua_driver_core::session::SessionEndReason;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -69,7 +70,17 @@ impl Publications {
         changed
     }
 
-    fn retire(&mut self, owner: &str, now: u64) {
+    fn retire(&mut self, owner: &str, reason: Option<SessionEndReason>, now: u64) {
+        // SDK idle reclamation releases tool resources. The persistent HUD has
+        // its own clock and keeps this transport's generation and private state.
+        if reason == Some(SessionEndReason::IdleTimeout)
+            && self
+                .sessions
+                .get(owner)
+                .is_some_and(|session| session.row.cursor.is_some())
+        {
+            return;
+        }
         if let Some(mut session) = self.sessions.remove(owner) {
             session.finish(Outcome::Interrupted, now);
             let row = session.project(now);
@@ -624,12 +635,12 @@ pub(crate) fn update_visual_settings(
     let _ = publisher.wake.try_send(());
 }
 
-pub(crate) fn end(owner: &str) {
+pub(crate) fn end(owner: &str, reason: Option<SessionEndReason>) {
     let Some(publisher) = PUBLISHER.get().and_then(Option::as_ref) else {
         return;
     };
     if let Ok(mut state) = publisher.publications.lock() {
-        state.retire(owner, now());
+        state.retire(owner, reason, now());
     }
     let _ = publisher.publish();
     let _ = publisher.wake.try_send(());
@@ -780,6 +791,79 @@ mod tests {
     }
 
     #[test]
+    fn idle_reclamation_preserves_the_persistent_row_until_terminal_cleanup() {
+        for terminal in [SessionEndReason::Explicit, SessionEndReason::ProcessExit] {
+            let mut state = Publications::default();
+            let mut session = Session::new("persistent".into());
+            session
+                .apply(
+                    Update::Configure {
+                        label: "Fixture agent".into(),
+                        panel: true,
+                        outline: false,
+                        point: true,
+                    },
+                    0,
+                )
+                .unwrap();
+            session
+                .apply(
+                    Update::Begin {
+                        intent: "Inspect an owned fixture".into(),
+                        generation: Some(3),
+                    },
+                    1,
+                )
+                .unwrap();
+            session.row.cursor.as_mut().unwrap().pointer = Some((150, 200));
+            state.sessions.insert("owner".into(), session);
+            let before = serde_json::to_value(state.project(2)).unwrap();
+
+            state.retire("owner", Some(SessionEndReason::IdleTimeout), 2);
+
+            assert_eq!(serde_json::to_value(state.project(2)).unwrap(), before);
+            state.retire("owner", Some(terminal), 3);
+            assert!(state.sessions.is_empty());
+            assert!(state
+                .project(3)
+                .iter()
+                .all(|row| !row.active && row.cursor.is_none()));
+        }
+    }
+
+    #[test]
+    fn idle_reclamation_still_retires_legacy_activity() {
+        let mut state = Publications::default();
+        let mut session = Session::new("legacy".into());
+        session
+            .apply(
+                Update::Configure {
+                    label: "Fixture agent".into(),
+                    panel: true,
+                    outline: false,
+                    point: true,
+                },
+                0,
+            )
+            .unwrap();
+        session
+            .apply(
+                Update::Begin {
+                    intent: "Inspect an owned fixture".into(),
+                    generation: None,
+                },
+                1,
+            )
+            .unwrap();
+        state.sessions.insert("owner".into(), session);
+
+        state.retire("owner", Some(SessionEndReason::IdleTimeout), 2);
+
+        assert!(state.sessions.is_empty());
+        assert!(!state.project(2)[0].active);
+    }
+
+    #[test]
     fn closing_a_transport_frees_its_slot_and_keeps_only_bounded_recent_activity() {
         let mut state = Publications::default();
         for i in 0..MAX_LOCAL + 3 {
@@ -805,7 +889,7 @@ mod tests {
                 )
                 .unwrap();
             state.sessions.insert("transport".into(), session);
-            state.retire("transport", 3);
+            state.retire("transport", Some(SessionEndReason::ProcessExit), 3);
             assert!(state.sessions.is_empty());
         }
         let rows = state.project(4);

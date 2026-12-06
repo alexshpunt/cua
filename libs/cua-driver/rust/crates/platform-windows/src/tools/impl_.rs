@@ -1520,7 +1520,8 @@ pub fn build_registry_with_provider(
     let capture_bridge = state.capture_bridge.clone();
     let session_end_hook =
         cua_driver_core::session::register_scoped_session_end_hook(move |session_id| {
-            crate::desktop_activity::end(session_id);
+            let reason = cua_driver_core::session::session_end_reason(session_id);
+            crate::desktop_activity::end(session_id, reason);
             snapshots.retire_session_screenshots(session_id);
             persistent_wgc.close_session(session_id);
             if let Some(bridge) = &capture_bridge {
