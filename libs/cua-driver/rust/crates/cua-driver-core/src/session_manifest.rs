@@ -2517,35 +2517,7 @@ allow:
 
     #[cfg(feature = "yaml")]
     #[test]
-    fn idle_timeout_is_terminal_and_origin_bypass_tools_are_rejected() {
-        let loaded = manifest(
-            r#"
-version: 1
-mode: bounded
-expires_after: 1h
-idle_timeout: 1s
-resources: {}
-allow:
-  tools: [get_config]
-"#,
-        )
-        .unwrap();
-        *loaded.last_authorized_dispatch.lock().unwrap() =
-            Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
-        for mode in [
-            crate::authorization::PermissionMode::Standard,
-            crate::authorization::PermissionMode::Bounded,
-            crate::authorization::PermissionMode::Unrestricted,
-        ] {
-            assert!(
-                loaded.validate_for_mode(mode).is_err(),
-                "declared idle timeout must be enforced in {mode:?}"
-            );
-        }
-        assert!(loaded.commit_authorized_dispatch().is_err());
-        assert!(loaded.is_idle_expired());
-        assert!(loaded.commit_authorized_dispatch().is_err());
-
+    fn origin_scoped_manifests_reject_origin_bypass_tools() {
         for bypass_tool in [
             "page",
             "verify_state",

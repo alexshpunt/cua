@@ -1328,6 +1328,11 @@ mod tests {
                 AuthorizationPhase::IdleExpired,
                 "declared idle timeout must be enforced in {mode:?}"
             );
+            assert_eq!(
+                context.commit_authorized_dispatch(),
+                Err(AuthorizationPhase::IdleExpired)
+            );
+            assert_eq!(context.phase(), AuthorizationPhase::IdleExpired);
         }
 
         // A delegated session takes the shorter of its own and the
