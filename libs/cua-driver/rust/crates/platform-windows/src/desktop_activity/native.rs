@@ -617,7 +617,7 @@ fn agent_accent(agent: &Agent) -> [u8; 4] {
         .as_ref()
         .and_then(|cursor| cursor.display.as_ref())
     {
-        Some(display) => session_fill_rgba(&display.pi_pid.to_string()),
+        Some(display) => palette::pi_pid_accent(display.pi_pid),
         None => session_fill_rgba(&agent.id),
     }
 }
@@ -1579,17 +1579,17 @@ mod visual_proof {
     #[test]
     fn a_replacement_publisher_keeps_the_pi_process_accent() {
         let first = row_content(
-            &sample_persistent_agent("old-publisher/00", "Atlas", 8241),
+            &sample_persistent_agent("old-publisher/00", "Atlas", 8296),
             2,
             None,
         );
         let replacement = row_content(
-            &sample_persistent_agent("new-publisher/00", "Atlas", 8241),
+            &sample_persistent_agent("new-publisher/00", "Atlas", 8296),
             2,
             None,
         );
         let peer = row_content(
-            &sample_persistent_agent("other-publisher/00", "Atlas", 8290),
+            &sample_persistent_agent("other-publisher/00", "Atlas", 8240),
             2,
             None,
         );
@@ -1620,7 +1620,7 @@ mod visual_proof {
         };
         let atlas = sample(
             "Atlas",
-            8241,
+            8296,
             State::Working,
             4,
             "Clicking · Delivered",
@@ -1629,7 +1629,7 @@ mod visual_proof {
         );
         let beacon = sample(
             "Beacon",
-            8290,
+            8240,
             State::Working,
             12,
             "Reading · Observed",
@@ -1638,14 +1638,15 @@ mod visual_proof {
         );
         let cairn = sample(
             "Cairn",
-            8314,
+            8280,
             State::Inactive,
             122,
             "Waiting · Verified",
             "Fixtures",
             "Explorer",
         );
-        let drift = sample("Drift", 8349, State::Ended, 7, "Completed", "", "");
+        let drift = sample("Drift", 8348, State::Ended, 7, "Completed", "", "");
+        assert_ne!(atlas.accent, beacon.accent);
         assert_eq!(atlas.age_label(), "4s ago");
         assert_eq!(cairn.age_label(), "2m ago");
         for (scheme, background, document, rule, ink) in [

@@ -1,9 +1,34 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Aleksandr Shpuntenko
 
-//! Equal-lightness HUD pigments from the cursor's stable session hue.
+//! Equal-lightness HUD pigments and stable Pi process accents.
 
 use super::INACTIVE_OPACITY;
+use std::sync::LazyLock;
+
+const PI_PID_HUES: [f32; 8] = [28.0, 73.0, 118.0, 163.0, 208.0, 253.0, 298.0, 343.0];
+
+static PI_PID_ACCENTS: LazyLock<[[u8; 4]; PI_PID_HUES.len()]> = LazyLock::new(|| {
+    let [r, g, b, _] = cursor_overlay::DEFAULT_CURSOR_FILL;
+    let base = Lab::from_srgb([r, g, b]);
+    let chroma = base.a.hypot(base.b);
+    PI_PID_HUES.map(|hue| {
+        let (sin, cos) = hue.to_radians().sin_cos();
+        let [r, g, b] = Lab {
+            l: base.l,
+            a: chroma * cos,
+            b: chroma * sin,
+        }
+        .to_srgb();
+        [r, g, b, 255]
+    })
+});
+
+pub(super) fn pi_pid_accent(pid: u32) -> [u8; 4] {
+    // Use the high bits of the multiplicative hash so aligned Windows PIDs
+    // spread over all slots. Derive the slot without renderer-local state.
+    PI_PID_ACCENTS[(pid.wrapping_mul(0x9e37_79b9) >> 29) as usize]
+}
 
 pub(super) fn quiet(opacity: u8) -> f32 {
     f32::from(255 - opacity.max(INACTIVE_OPACITY)) / f32::from(255 - INACTIVE_OPACITY)
@@ -118,18 +143,40 @@ impl Lab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn aligned_pi_pids_select_eight_separated_tag_hues() {
+        let tags: BTreeSet<_> = (4..=1024)
+            .step_by(4)
+            .map(|pid| Pigments::from_accent(pi_pid_accent(pid), 0.0, false).tag)
+            .collect();
+        assert_eq!(tags.len(), 8);
+
+        let tags: Vec<_> = tags.into_iter().map(Lab::from_srgb).collect();
+        for (index, tag) in tags.iter().enumerate() {
+            assert!((tag.l - 0.88).abs() < 0.003);
+            for other in &tags[index + 1..] {
+                // A 45-degree step at chroma 0.06 spans ~0.046 in the a/b plane.
+                // Allow small changes from sRGB gamut mapping and quantization.
+                assert!((tag.a - other.a).hypot(tag.b - other.b) > 0.039);
+            }
+        }
+    }
 
     #[test]
     fn tags_share_lightness_and_inactive_keeps_an_opaque_hue() {
-        for id in (1..=9).map(|id| id.to_string()) {
-            let accent = cursor_overlay::session_fill_rgba(&id);
+        let legacy = (1..=9).map(|id| cursor_overlay::session_fill_rgba(&id.to_string()));
+        for accent in PI_PID_ACCENTS.iter().copied().chain(legacy) {
             let original = Lab::from_srgb([accent[0], accent[1], accent[2]]);
             let active = Pigments::from_accent(accent, 0.0, false);
+            let hovered = Pigments::from_accent(accent, 0.0, true);
             let inactive = Pigments::from_accent(accent, 1.0, false);
             let [r, g, b, a] = inactive.pointer;
             let muted = Lab::from_srgb([r, g, b]);
             assert_eq!(a, 255);
             assert!((Lab::from_srgb(active.tag).l - 0.88).abs() < 0.003);
+            assert!((Lab::from_srgb(hovered.tag).l - 0.91).abs() < 0.003);
             assert!((Lab::from_srgb(active.edge).l - 0.60).abs() < 0.003);
             assert!((Lab::from_srgb(inactive.tag).l - 0.82).abs() < 0.003);
             assert!((muted.l - 0.70).abs() < 0.003);
