@@ -5,12 +5,12 @@
 //! network clients nor another desktop session can open a sample. The renderer
 //! never waits for a publisher or parses a sensitive payload on the window thread.
 
-use super::{Agent, PrivateDetails, EXPIRE_MS};
+use super::{exact_window, Agent, DesktopActivityPreview, PrivateDetails, EXPIRE_MS};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::os::windows::io::AsRawHandle;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
@@ -28,7 +28,23 @@ use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows::Win32::System::Pipes::{GetNamedPipeClientSessionId, GetNamedPipeServerProcessId};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-const MAX_FRAME: usize = 2_048;
+const METADATA_FRAME: usize = 2_048;
+const PREVIEW_FRAME: usize = cua_driver_contract::MAX_ACTIVITY_PREVIEW_DATA + METADATA_FRAME;
+
+#[derive(Clone, Copy)]
+pub(super) enum Lane {
+    Metadata,
+    Preview,
+}
+
+impl Lane {
+    fn max_frame(self) -> usize {
+        match self {
+            Self::Metadata => METADATA_FRAME,
+            Self::Preview => PREVIEW_FRAME,
+        }
+    }
+}
 const BUDGET: usize = 16;
 const RETRY_MS: u64 = 280;
 const TIMEOUT: Duration = Duration::from_millis(100);
@@ -42,7 +58,7 @@ pub(super) struct Reference {
 }
 
 impl Reference {
-    fn current(row: &Agent, now: u64) -> Option<Self> {
+    fn current(row: &Agent, now: u64, lane: Lane) -> Option<Self> {
         let cursor = row.cursor.as_ref()?;
         if !row.active
             || !(row.point || row.panel)
@@ -53,13 +69,17 @@ impl Reference {
         Some(Self {
             row: row.id.clone(),
             generation: cursor.generation,
-            revision: cursor.private_revision?,
+            revision: match lane {
+                Lane::Metadata => cursor.private_revision?,
+                Lane::Preview if row.point => cursor.preview_revision?,
+                Lane::Preview => return None,
+            },
         })
     }
 }
 
-pub(super) fn current(row: &Agent, now: u64, expected: &Reference) -> bool {
-    Reference::current(row, now).as_ref() == Some(expected)
+pub(super) fn current(row: &Agent, now: u64, expected: &Reference, lane: Lane) -> bool {
+    Reference::current(row, now, lane).as_ref() == Some(expected)
 }
 
 fn owner(row: &str) -> Option<(&str, u32)> {
@@ -74,13 +94,18 @@ fn owner(row: &str) -> Option<(&str, u32)> {
     Some((publisher, pid.parse::<u32>().ok().filter(|pid| *pid != 0)?))
 }
 
-fn pipe_name(session: u32, publisher: &str) -> String {
-    format!(r"\\.\pipe\Cua.DesktopActivity.Private.v2.{session}.{publisher}")
+fn pipe_name(session: u32, publisher: &str, lane: Lane) -> String {
+    // Older drivers can still publish and render metadata under the same lease.
+    let protocol = match lane {
+        Lane::Metadata => "Private.v2",
+        Lane::Preview => "Preview.v1",
+    };
+    format!(r"\\.\pipe\Cua.DesktopActivity.{protocol}.{session}.{publisher}")
 }
 
 /// The exact token user can connect; a Windows session match is checked on
 /// each connection. No default DACL, inherited HANDLE or remote clients.
-fn server(name: &str) -> Option<NamedPipeServer> {
+fn server(name: &str, lane: Lane, first: bool) -> Option<NamedPipeServer> {
     let mut token = HANDLE::default();
     let mut buffer = [0usize; 32];
     let mut size = 0;
@@ -119,11 +144,11 @@ fn server(name: &str) -> Option<NamedPipeServer> {
             bInheritHandle: windows::core::BOOL(0),
         };
         let result = ServerOptions::new()
-            .first_pipe_instance(true)
-            .max_instances(1)
+            .first_pipe_instance(first)
+            .max_instances(2)
             .reject_remote_clients(true)
-            .in_buffer_size(MAX_FRAME as u32 + 2)
-            .out_buffer_size(MAX_FRAME as u32 + 2)
+            .in_buffer_size(METADATA_FRAME as u32 + 2)
+            .out_buffer_size(lane.max_frame() as u32 + 2)
             .create_with_security_attributes_raw(
                 name,
                 (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
@@ -137,9 +162,12 @@ fn malformed() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
 }
 
-async fn read_frame<T: DeserializeOwned>(pipe: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
+async fn read_frame<T: DeserializeOwned>(
+    pipe: &mut (impl AsyncRead + Unpin),
+    max: usize,
+) -> io::Result<T> {
     let len = usize::from(pipe.read_u16_le().await?);
-    if !(1..=MAX_FRAME).contains(&len) {
+    if !(1..=max).contains(&len) {
         return Err(malformed());
     }
     let mut data = vec![0; len];
@@ -150,9 +178,10 @@ async fn read_frame<T: DeserializeOwned>(pipe: &mut (impl AsyncRead + Unpin)) ->
 async fn write_frame<T: Serialize>(
     pipe: &mut (impl AsyncWrite + Unpin),
     message: &T,
+    max: usize,
 ) -> io::Result<()> {
     let data = serde_json::to_vec(message).map_err(|_| malformed())?;
-    if data.len() > MAX_FRAME {
+    if data.len() > max {
         return Err(malformed());
     }
     let mut frame = Vec::with_capacity(data.len() + 2);
@@ -161,47 +190,62 @@ async fn write_frame<T: Serialize>(
     pipe.write_all(&frame).await
 }
 
-async fn serve(
-    mut pipe: NamedPipeServer,
+async fn serve<W: Serialize>(
+    name: &str,
     session: u32,
-    lookup: impl Fn(&Reference) -> Option<PrivateDetails>,
+    lane: Lane,
+    lookup: impl Fn(&Reference) -> Option<W>,
 ) {
+    let Some(mut listener) = server(name, lane, true) else {
+        return;
+    };
     loop {
-        if pipe.connect().await.is_err() {
+        if listener.connect().await.is_err() {
             break;
         }
+        // A disconnected pipe retains completed overlapped reads in Mio. A
+        // new handle prevents the previous client's EOF from ending this reply.
+        // Keep one listener open so the name and ACL stay owned between clients.
+        let Some(next) = server(name, lane, false) else {
+            break;
+        };
+        let mut pipe = std::mem::replace(&mut listener, next);
         let mut peer = 0;
         if unsafe { GetNamedPipeClientSessionId(HANDLE(pipe.as_raw_handle()), &mut peer) }.is_ok()
             && peer == session
         {
-            // Wait for the client to read/close before disconnect discards unread bytes.
+            // Closing the handle can discard buffered bytes. Wait for the client to finish.
             let _ = tokio::time::timeout(TIMEOUT, async {
-                let requested: Reference = read_frame(&mut pipe).await?;
+                let requested: Reference = read_frame(&mut pipe, METADATA_FRAME).await?;
                 let sample = lookup(&requested);
-                write_frame(&mut pipe, &sample).await?;
+                write_frame(&mut pipe, &sample, lane.max_frame()).await?;
                 let _ = pipe.read_u8().await;
                 Ok::<_, io::Error>(())
             })
             .await;
         }
-        let _ = pipe.disconnect();
     }
 }
 
-async fn query(session: u32, reference: &Reference) -> Option<PrivateDetails> {
+async fn query<W: DeserializeOwned>(session: u32, reference: &Reference, lane: Lane) -> Option<W> {
     let (publisher, expected_pid) = owner(&reference.row)?;
     let mut pipe = ClientOptions::new()
         .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(pipe_name(session, publisher))
+        .open(pipe_name(session, publisher, lane))
         .ok()?;
     let mut pid = 0;
     unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.ok()?;
     if pid != expected_pid {
         return None;
     }
-    write_frame(&mut pipe, reference).await.ok()?;
-    let sample: Option<PrivateDetails> = read_frame(&mut pipe).await.ok()?;
-    let sample = sample?;
+    write_frame(&mut pipe, reference, METADATA_FRAME)
+        .await
+        .ok()?;
+    let sample: Option<W> = read_frame(&mut pipe, lane.max_frame()).await.ok()?;
+    sample
+}
+
+pub(super) fn checked_details(sample: PrivateDetails) -> Option<PrivateDetails> {
     if let Some(caption) = &sample.caption {
         caption.validate().ok()?;
     }
@@ -215,27 +259,47 @@ async fn query(session: u32, reference: &Reference) -> Option<PrivateDetails> {
     Some(sample)
 }
 
-struct Entry {
+pub(super) struct RenderPreview {
+    pub(super) target: super::Window,
+    pub(super) pixmap: Arc<tiny_skia::Pixmap>,
+}
+
+pub(super) fn decode_thumbnail(preview: DesktopActivityPreview) -> Option<RenderPreview> {
+    preview.validate().ok()?;
+    if !exact_window(&preview.target) {
+        return None;
+    }
+    let pixmap = cursor_overlay::activity::decode_thumbnail(preview.data)?;
+    Some(RenderPreview {
+        target: preview.target,
+        pixmap: Arc::new(pixmap),
+    })
+}
+
+struct Entry<S> {
     expected: Reference,
     attempted: Option<u64>,
-    sample: Option<PrivateDetails>,
+    sample: Option<S>,
 }
 
-pub(super) struct Cache {
+pub(super) struct Cache<S> {
+    lane: Lane,
     request: async_mpsc::Sender<Reference>,
-    result: mpsc::Receiver<(Reference, PrivateDetails)>,
-    entries: HashMap<String, Entry>,
+    result: mpsc::Receiver<(Reference, S)>,
+    entries: HashMap<String, Entry<S>>,
 }
 
-impl Cache {
-    pub(super) fn start(
+impl<S: Send + 'static> Cache<S> {
+    pub(super) fn start<W: Serialize + DeserializeOwned + 'static>(
         session: u32,
         publisher: &str,
-        lookup: impl Fn(&Reference) -> Option<PrivateDetails> + Send + 'static,
+        lane: Lane,
+        lookup: impl Fn(&Reference) -> Option<W> + Send + 'static,
+        render_sample: impl Fn(W) -> Option<S> + Send + 'static,
     ) -> Option<Self> {
         let (request, mut requests) = async_mpsc::channel::<Reference>(BUDGET);
         let (results, result) = mpsc::sync_channel(BUDGET);
-        let name = pipe_name(session, publisher);
+        let name = pipe_name(session, publisher, lane);
         std::thread::Builder::new()
             .name("cua-activity-private".into())
             .spawn(move || {
@@ -246,23 +310,23 @@ impl Cache {
                     return;
                 };
                 runtime.block_on(async {
-                    let Some(pipe) = server(&name) else {
-                        return;
-                    };
                     let querying = async {
                         while let Some(reference) = requests.recv().await {
                             if let Ok(Some(sample)) =
-                                tokio::time::timeout(TIMEOUT, query(session, &reference)).await
+                                tokio::time::timeout(TIMEOUT, query(session, &reference, lane)).await
                             {
-                                let _ = results.try_send((reference, sample));
+                                if let Some(sample) = render_sample(sample) {
+                                    let _ = results.try_send((reference, sample));
+                                }
                             }
                         }
                     };
-                    tokio::select! { _ = serve(pipe, session, lookup) => {}, _ = querying => {} }
+                    tokio::select! { _ = serve(&name, session, lane, lookup) => {}, _ = querying => {} }
                 });
             })
             .ok()?;
         Some(Self {
+            lane,
             request,
             result,
             entries: HashMap::new(),
@@ -278,7 +342,7 @@ impl Cache {
     pub(super) fn refresh(&mut self, now: u64, rows: &[Agent]) {
         let desired = rows
             .iter()
-            .filter_map(|row| Reference::current(row, now))
+            .filter_map(|row| Reference::current(row, now, self.lane))
             .collect::<Vec<_>>();
         self.entries
             .retain(|_, entry| desired.contains(&entry.expected));
@@ -310,7 +374,57 @@ impl Cache {
         }
     }
 
-    pub(super) fn sample(&self, row: &Agent) -> Option<&PrivateDetails> {
+    pub(super) fn sample(&self, row: &Agent) -> Option<&S> {
         self.entries.get(&row.id)?.sample.as_ref()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    #[tokio::test]
+    async fn private_pipes_deliver_full_replies_to_successive_clients() {
+        let pid = std::process::id();
+        let mut session = 0;
+        unsafe { ProcessIdToSessionId(pid, &mut session) }.unwrap();
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let publisher = format!("{pid}-{:032x}", u128::from_ne_bytes(nonce));
+
+        for (lane, size) in [(Lane::Metadata, 128), (Lane::Preview, 14_400)] {
+            let name = pipe_name(session, &publisher, lane);
+            let lookup = |reference: &Reference| {
+                Some(format!("{}:{}", reference.revision, "x".repeat(size)))
+            };
+            let verify = async {
+                for revision in 1..=4 {
+                    let request = Reference {
+                        row: format!("{publisher}/00"),
+                        generation: 1,
+                        revision,
+                    };
+                    let answer: Option<String> = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        query(session, &request, lane),
+                    )
+                    .await
+                    .expect("client did not complete its local exchange");
+                    let expected_prefix = format!("{revision}:");
+                    assert!(
+                        answer.is_some_and(|body| body.len() == size + expected_prefix.len()
+                            && body.starts_with(&expected_prefix)),
+                        "reply {revision} on the {size}-byte lane was missing, stale or short"
+                    );
+                    // Let the server observe the previous client closing before the next open.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = serve(&name, session, lane, lookup) => panic!("pipe listener stopped"),
+                _ = verify => {}
+            }
+        }
     }
 }

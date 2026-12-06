@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_GENERATION: u64 = (1u64 << 53) - 1;
+pub const MAX_ACTIVITY_PREVIEW_DATA: usize = 48 * 1024;
 
 /// Metadata for the calling transport's desktop activity. No input is sent by this tool.
 #[derive(Clone, Serialize, Deserialize, JsonSchema, uniffi::Enum)]
@@ -41,6 +42,11 @@ pub enum DesktopActivityInput {
     ClearStatus {
         generation: u64,
         sequence: u64,
+    },
+    PreviewUpdate {
+        generation: u64,
+        sequence: u64,
+        preview: Option<DesktopActivityPreview>,
     },
     End {
         outcome: DesktopActivityOutcome,
@@ -112,6 +118,36 @@ pub struct DesktopActivityWindow {
     pub window_id: u64,
     pub pid: u32,
     pub identity: String,
+}
+
+/// A bounded base64 JPEG of a previously returned window image. Never capture authority.
+#[derive(Clone, Serialize, Deserialize, JsonSchema, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopActivityPreview {
+    pub target: DesktopActivityWindow,
+    pub data: String,
+}
+
+impl DesktopActivityPreview {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=MAX_GENERATION).contains(&self.target.window_id)
+            || self.target.pid == 0
+            || self.target.identity.len() > 128
+        {
+            return Err("invalid_activity_window");
+        }
+        let data = self.data.as_bytes();
+        if data.is_empty()
+            || data.len() > MAX_ACTIVITY_PREVIEW_DATA
+            || data.len() % 4 != 0
+            || !data
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+        {
+            return Err("invalid_activity_preview");
+        }
+        Ok(())
+    }
 }
 
 /// Caption already observed for an exact native window. Never a source of position or authority.
@@ -188,11 +224,14 @@ impl DesktopActivityInput {
             }
             | Self::StatusUpdate { generation, .. }
             | Self::ClearStatus { generation, .. }
+            | Self::PreviewUpdate { generation, .. }
                 if !(1..=MAX_GENERATION).contains(generation) =>
             {
                 Err("invalid_activity_generation")
             }
-            Self::StatusUpdate { sequence, .. } | Self::ClearStatus { sequence, .. }
+            Self::StatusUpdate { sequence, .. }
+            | Self::ClearStatus { sequence, .. }
+            | Self::PreviewUpdate { sequence, .. }
                 if !(1..=MAX_GENERATION).contains(sequence) =>
             {
                 Err("invalid_activity_sequence")
@@ -238,6 +277,10 @@ impl DesktopActivityInput {
             {
                 Err("invalid_activity_window")
             }
+            Self::PreviewUpdate {
+                preview: Some(preview),
+                ..
+            } => preview.validate(),
             Self::StatusUpdate {
                 window_caption,
                 last_action,

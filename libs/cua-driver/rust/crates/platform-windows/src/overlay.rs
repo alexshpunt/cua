@@ -1053,17 +1053,33 @@ impl WinSurface {
         (self.virt_x, self.virt_y) = (x, y);
     }
 
-    /// Present a protected source-sized activity surface. Shares the cursor's DIB allocation and swizzle path.
+    /// Present a protected source-sized activity surface.
     pub(crate) unsafe fn present_hud(&mut self, hwnd: windows::Win32::Foundation::HWND) -> bool {
+        self.upload_hud_slice(0, self.h);
+        self.present_hud_slice(hwnd, 0, self.h)
+    }
+
+    /// Cache the visible raster in the DIB; pure movement needs no upload.
+    pub(crate) fn upload_hud_slice(&mut self, source_y: i32, height: i32) {
+        self.swizzle_rect(DirtyRect {
+            x0: 0,
+            y0: source_y,
+            x1: self.w,
+            y1: source_y + height,
+        });
+    }
+
+    /// Present a vertical slice of the existing DIB on the same protected HWND.
+    pub(crate) unsafe fn present_hud_slice(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+        source_y: i32,
+        height: i32,
+    ) -> bool {
         use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
         use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, BLENDFUNCTION, HDC};
         use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
-        self.swizzle_rect(DirtyRect {
-            x0: 0,
-            y0: 0,
-            x1: self.w,
-            y1: self.h,
-        });
+        debug_assert!(source_y >= 0 && height > 0 && source_y + height <= self.h);
         let dc = GetDC(None);
         let result = UpdateLayeredWindow(
             hwnd,
@@ -1074,10 +1090,10 @@ impl WinSurface {
             }),
             Some(&SIZE {
                 cx: self.w,
-                cy: self.h,
+                cy: height,
             }),
             Some(HDC(self.hdc_mem as *mut _)),
-            Some(&POINT { x: 0, y: 0 }),
+            Some(&POINT { x: 0, y: source_y }),
             COLORREF(0),
             Some(&BLENDFUNCTION {
                 BlendOp: 0,

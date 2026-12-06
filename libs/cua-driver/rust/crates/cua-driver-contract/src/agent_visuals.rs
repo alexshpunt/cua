@@ -196,7 +196,7 @@ fn desktop_activity_schema() -> Value {
         "required":["operation"],
         "additionalProperties":false,
         "properties":{
-            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end","status_update","clear_status"],"description":"Activity lifecycle or presentation update."},
+            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end","status_update","clear_status","preview_update"],"description":"Activity lifecycle or presentation update."},
             "label":{"type":"string","minLength":1,"maxLength":48,"description":"Public name of the agent, shown on the desktop."},
             "generation":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Persistent lifecycle generation, strictly increasing between begins."},
             "sequence":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Strictly increasing status number within a generation."},
@@ -212,6 +212,16 @@ fn desktop_activity_schema() -> Value {
             "location":{"type":"string","enum":["desktop","browser","separate_desktop"],"description":"Desktop, browser, or separate desktop."},
             "delivery":{"type":"string","enum":["none","direct","unknown"],"description":"Known non-shared delivery route. Only native input can establish shared input."},
             "window":window.clone(),
+            "preview":{
+                "type":"object",
+                "description":"Memory-only JPEG thumbnail of an already returned window image. Omit to clear.",
+                "required":["target","data"],
+                "additionalProperties":false,
+                "properties":{
+                    "target":window.clone(),
+                    "data":{"type":"string","maxLength":crate::MAX_ACTIVITY_PREVIEW_DATA}
+                }
+            },
             "window_caption":{
                 "type":"object",
                 "description":"Already observed title and app for one exact window. Memory-only.",
@@ -289,6 +299,26 @@ mod tests {
             })).unwrap();
             assert_eq!(input.validate_fields(), expected);
         }
+    }
+
+    #[test]
+    fn persistent_preview_requires_a_bounded_jpeg_payload_and_allows_clear() {
+        let mut input = json!({"operation":"preview_update", "generation":3, "sequence":4});
+        let validate = |value| {
+            serde_json::from_value::<crate::DesktopActivityInput>(value)
+                .expect("preview wire shape")
+                .validate_fields()
+        };
+        assert_eq!(validate(input.clone()), Ok(()));
+        input["preview"] =
+            json!({"target":{"window_id":88,"pid":24,"identity":"lifetime"},"data":"/9j/"});
+        assert_eq!(validate(input.clone()), Ok(()));
+        for data in ["", "not-base64", "A"] {
+            input["preview"]["data"] = json!(data);
+            assert_eq!(validate(input.clone()), Err("invalid_activity_preview"));
+        }
+        input["preview"]["data"] = json!("A".repeat(crate::MAX_ACTIVITY_PREVIEW_DATA + 4));
+        assert_eq!(validate(input), Err("invalid_activity_preview"));
     }
 
     fn configured_payload() -> Value {

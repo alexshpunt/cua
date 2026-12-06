@@ -294,6 +294,28 @@ impl VisualSettings {
 
 /// Decode only on the presentation worker; bound encoded bytes, decoder allocation and output size.
 pub fn decode_preview(image: &ActivityImage) -> Option<Pixmap> {
+    decode_image(image, 8192, 8192, 64 * 1024 * 1024)
+}
+
+/// The persistent thumbnail is already downscaled by the producing adapter.
+pub fn decode_thumbnail(data: String) -> Option<Pixmap> {
+    decode_image(
+        &ActivityImage {
+            data,
+            mime_type: "image/jpeg".into(),
+        },
+        320,
+        180,
+        1024 * 1024,
+    )
+}
+
+fn decode_image(
+    image: &ActivityImage,
+    max_width: u32,
+    max_height: u32,
+    allocation: u64,
+) -> Option<Pixmap> {
     use base64::Engine;
     if image.data.len() > MAX_IMAGE_BASE64 {
         return None;
@@ -308,9 +330,9 @@ pub fn decode_preview(image: &ActivityImage) -> Option<Pixmap> {
     };
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(max_width);
+    limits.max_image_height = Some(max_height);
+    limits.max_alloc = Some(allocation);
     reader.limits(limits);
     let image = reader.decode().ok()?.thumbnail(240, 160).to_rgba8();
     let (w, h) = image.dimensions();
@@ -559,52 +581,38 @@ impl HudTextWeight {
     }
 }
 
-/// Paint a rounded HUD label with a soft shadow and one inset outline.
-pub fn paint_hud_tag(
-    pixmap: &mut Pixmap,
-    bounds: Rect,
-    scale: f32,
-    fill: [u8; 3],
-    edge: [u8; 3],
-    opacity: f32,
-) {
-    let radius = 7.0 * scale;
-    let draw = |pixmap: &mut Pixmap, bounds, radius, [r, g, b]: [u8; 3], alpha| {
-        if let Some(path) = rounded(bounds, radius) {
-            pixmap.fill_path(
-                &path,
-                &paint(r, g, b, alpha * opacity),
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
+/// Paint an opaque rounded HUD label and a full-opacity inset outline.
+pub fn paint_hud_tag(pixmap: &mut Pixmap, bounds: Rect, scale: f32, fill: [u8; 3], edge: [u8; 3]) {
+    let stroke = scale.max(1.0);
+    let half = stroke / 2.0;
+    let Some(path) = Rect::from_xywh(
+        bounds.x() + half,
+        bounds.y() + half,
+        bounds.width() - stroke,
+        bounds.height() - stroke,
+    )
+    .and_then(|inset| rounded(inset, 7.0 * scale)) else {
+        return;
     };
-    for (spread, alpha) in [(4.0, 0.04), (3.0, 0.06), (2.0, 0.10), (1.0, 0.14)] {
-        let spread = spread * scale;
-        if let Some(shadow) = Rect::from_xywh(
-            bounds.x() - spread,
-            bounds.y() + 2.0 * scale - spread,
-            bounds.width() + 2.0 * spread,
-            bounds.height() + 2.0 * spread,
-        ) {
-            draw(pixmap, shadow, radius + spread, [12, 19, 34], alpha);
-        }
-    }
-    draw(pixmap, bounds, radius, fill, 1.0);
-    if let Some(path) = rounded(bounds, radius) {
-        let [r, g, b] = edge;
-        pixmap.stroke_path(
-            &path,
-            &paint(r, g, b, 0.78 * opacity),
-            &Stroke {
-                width: scale.round().max(1.0),
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
+    let [r, g, b] = fill;
+    pixmap.fill_path(
+        &path,
+        &paint(r, g, b, 1.0),
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    let [r, g, b] = edge;
+    pixmap.stroke_path(
+        &path,
+        &paint(r, g, b, 1.0),
+        &Stroke {
+            width: stroke,
+            ..Stroke::default()
+        },
+        Transform::identity(),
+        None,
+    );
 }
 
 /// Paint one line in a HUD cell. Keep columns separate and indicate clipped text with an ellipsis.

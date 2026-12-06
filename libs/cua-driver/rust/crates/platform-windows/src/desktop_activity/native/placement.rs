@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MONITOR_
 
 const MAX_SETTING_BYTES: u64 = 512;
 const STEPS: i32 = 10_000;
-const FILE: &str = "list-placement.v2";
-const STAGING: &str = "list-placement.v2.tmp";
+const LEGACY_FILE: &str = "list-placement.v2";
+const FILE: &str = "list-placement.v3";
+const STAGING: &str = "list-placement.v3.tmp";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,8 @@ pub(super) struct Placement {
     x: u16,
     y: u16,
     pub collapsed: bool,
+    #[serde(skip)]
+    legacy_expanded: bool,
 }
 
 impl Default for Placement {
@@ -32,6 +35,7 @@ impl Default for Placement {
             x: STEPS as u16,
             y: STEPS as u16,
             collapsed: false,
+            legacy_expanded: false,
         }
     }
 }
@@ -52,7 +56,13 @@ impl Placement {
             (i32::from(placement.x.max(placement.y)) <= STEPS && placement.monitor.len() <= 64)
                 .then_some(placement)
         }
-        read(&folder.join(FILE)).unwrap_or_default()
+        read(&folder.join(FILE))
+            .or_else(|| {
+                let mut legacy = read(&folder.join(LEGACY_FILE))?;
+                legacy.legacy_expanded = !legacy.collapsed;
+                Some(legacy)
+            })
+            .unwrap_or_default()
     }
 
     pub(super) fn save(&self, folder: &Path) {
@@ -112,7 +122,23 @@ impl Placement {
         rect(left, top, width, height)
     }
 
+    // V2 normalized the full or collapsed panel, rather than a fixed header.
+    // Restore the old expanded header in screen coordinates on first use.
+    pub(super) fn legacy_origin(
+        &self,
+        monitor: &Monitor,
+        width: i32,
+        height: i32,
+    ) -> Option<(i32, i32)> {
+        if !self.legacy_expanded {
+            return None;
+        }
+        let bounds = self.bounds(monitor, width, height, None)?;
+        Some((bounds.x, bounds.y))
+    }
+
     pub(super) fn remember(&mut self, monitor: &Monitor, bounds: ActivityRect) {
+        self.legacy_expanded = false;
         let ((x, extent_x), (y, extent_y)) =
             ranges(monitor, bounds.width as i32, bounds.height as i32);
         self.monitor.clone_from(&monitor.name);
@@ -146,6 +172,33 @@ fn pixels_to_normalized(offset: i32, extent: i32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_expanded_placement_can_keep_its_header_when_upgraded() {
+        let display = Monitor {
+            work: rect(0, 0, 1000, 800).unwrap(),
+            screen: rect(0, 0, 1000, 800).unwrap(),
+            scale: 100,
+            name: "D1".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(LEGACY_FILE),
+            r#"{"monitor":"D1","x":10000,"y":10000,"collapsed":false}"#,
+        )
+        .unwrap();
+        let mut placement = Placement::load(dir.path());
+        let origin = placement.legacy_origin(&display, 364, 215);
+        assert_eq!(origin, Some((626, 575)));
+        let header = placement.bounds(&display, 364, 53, origin).unwrap();
+        placement.remember(&display, header);
+        placement.collapsed = true;
+        placement.save(dir.path());
+        let reloaded = Placement::load(dir.path());
+        assert_eq!(reloaded.legacy_origin(&display, 364, 215), None);
+        assert_eq!(reloaded.bounds(&display, 364, 53, None), Some(header));
+        assert!(reloaded.collapsed);
+    }
 
     #[test]
     fn restore_clamps_to_the_new_work_area_and_keeps_collapse() {

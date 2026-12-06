@@ -703,19 +703,24 @@ fn vector_paint(color: [u8; 4], opacity: f32, tint: Option<[u8; 4]>) -> Paint<'s
     }
 }
 
+fn command_path(command: &CompiledDrawCommand) -> Option<tiny_skia::Path> {
+    let mut builder = PathBuilder::new();
+    for geometry in &command.geometries {
+        append_geometry(&mut builder, geometry);
+    }
+    builder.finish()
+}
+
 fn draw_frame(
     target: &mut tiny_skia::Pixmap,
     frame: &CompiledFrame,
     outer_transform: Transform,
     alpha: f32,
     tint: Option<[u8; 4]>,
+    default_glow: f32,
 ) {
     for command in &frame.commands {
-        let mut builder = PathBuilder::new();
-        for geometry in &command.geometries {
-            append_geometry(&mut builder, geometry);
-        }
-        let Some(path) = builder.finish() else {
+        let Some(path) = command_path(command) else {
             continue;
         };
         let transform = compiled_transform(command.transform).post_concat(outer_transform);
@@ -730,6 +735,17 @@ fn draw_frame(
             );
         }
         if let Some(stroke) = command.stroke {
+            // The embedded idle pointer's glow consists of blue, stroke-only layers.
+            let opacity = if command.fill.is_none()
+                && stroke.color[..3] == crate::theme::DEFAULT_CURSOR_FILL[..3]
+            {
+                opacity * default_glow
+            } else {
+                opacity
+            };
+            if opacity == 0.0 {
+                continue;
+            }
             let stroke_style = Stroke {
                 width: stroke.width,
                 line_cap: match stroke.line_cap {
@@ -767,7 +783,7 @@ fn draw_layer(
     let Some(frame) = animation_frame(animation, elapsed_secs, reduced_motion) else {
         return;
     };
-    draw_frame(target, frame, transform, alpha, tint);
+    draw_frame(target, frame, transform, alpha, tint, 1.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -867,6 +883,64 @@ pub fn paint_compiled_theme_with_float(
             tint,
         );
     }
+}
+
+fn draw_default_idle_rim(
+    target: &mut tiny_skia::Pixmap,
+    frame: &CompiledFrame,
+    outer_transform: Transform,
+    amount: f32,
+) {
+    // The embedded idle artwork authors the tinted fill and white rim as
+    // separate commands. Follow the white path but paint under both layers.
+    let rim = frame.commands.iter().find_map(|command| {
+        let stroke = command.stroke?;
+        (command.fill.is_none() && stroke.color == [255; 4]).then_some((command, stroke))
+    });
+    let Some((command, stroke)) = rim else { return };
+    let Some(path) = command_path(command) else {
+        return;
+    };
+    let extra_width = 2.0 * crate::theme::CANVAS_SIZE / crate::theme::DISPLAY_SIZE;
+    target.stroke_path(
+        &path,
+        &vector_paint([48, 53, 62, 204], command.opacity * amount, None),
+        &Stroke {
+            width: stroke.width + extra_width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        },
+        compiled_transform(command.transform).post_concat(outer_transform),
+        None,
+    );
+}
+
+/// Paint the upright default idle pointer at its exact hotspot. Idle HUDs can
+/// quiet the glow independently without making the body or outline transparent.
+pub fn paint_default_resting_pointer(
+    target: &mut tiny_skia::Pixmap,
+    (x, y): (f32, f32),
+    backing_scale: f32,
+    tint: [u8; 4],
+    glow: f32,
+) {
+    let theme = embedded_default_theme();
+    let Some(frame) = theme
+        .animation_for_action(CursorAction::Idle)
+        .and_then(|animation| animation_frame(animation, 0.0, true))
+    else {
+        return;
+    };
+    let scale = crate::theme::DISPLAY_SIZE * backing_scale / crate::theme::CANVAS_SIZE;
+    let transform =
+        Transform::from_translate(-f32::from(theme.hotspot[0]), -f32::from(theme.hotspot[1]))
+            .post_scale(scale, scale)
+            .post_translate(x, y);
+    if glow < 1.0 {
+        draw_default_idle_rim(target, frame, transform, 1.0 - glow);
+    }
+    draw_frame(target, frame, transform, 1.0, Some(tint), glow);
 }
 
 fn hex_digest(bytes: &[u8]) -> String {

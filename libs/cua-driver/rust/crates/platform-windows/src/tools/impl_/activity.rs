@@ -37,7 +37,7 @@ impl Tool for SetAgentVisualsTool {
         match crate::activity::configure(&key, args) {
             Ok(settings) => {
                 if let Some(owner) = transport {
-                    crate::desktop_activity::clear_transient(&owner);
+                    crate::desktop_activity::update_visual_settings(&owner, &settings);
                 }
                 ToolResult::text("Native activity settings applied.")
                     .with_structured(json!({"status":"configured","settings":settings}))
@@ -108,14 +108,31 @@ impl Tool for DesktopActivityTool {
         let Some(owner) = owner(&args).map(str::to_owned) else {
             return failure("desktop_activity_unavailable");
         };
+        let key = resolve_cursor_key(&args);
         if let Some(fields) = args.as_object_mut() {
             fields.retain(|key, _| !key.starts_with('_'));
         }
         let Ok(update) = serde_json::from_value(args) else {
             return failure("invalid_desktop_activity");
         };
+        if let cua_driver_contract::DesktopActivityInput::PreviewUpdate { preview, .. } = &update {
+            let settings = crate::activity::settings(&key);
+            if preview.is_some() && !(settings.observations && settings.previews()) {
+                return failure("desktop_activity_preview_disabled");
+            }
+        }
+        let can_take_card = matches!(
+            update,
+            cua_driver_contract::DesktopActivityInput::Begin {
+                generation: Some(_),
+                ..
+            } | cua_driver_contract::DesktopActivityInput::Configure { point: true, .. }
+        );
         match crate::desktop_activity::apply(&owner, update) {
             Ok(changed) => {
+                if changed && can_take_card && crate::desktop_activity::owns_card(&owner) {
+                    crate::activity::relinquish_card(&key);
+                }
                 let status = if changed { "accepted" } else { "ignored" };
                 ToolResult::text("Desktop activity metadata processed.")
                     .with_structured(json!({"status":status}))
