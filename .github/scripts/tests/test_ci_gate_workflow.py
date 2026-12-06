@@ -483,19 +483,28 @@ def test_the_quick_workflow_a_fork_relies_on_is_safe_to_run_on_its_code():
     assert 'self-hosted' not in text
 
 
-def test_quick_stage_runs_once_per_commit():
-    steps = yaml.safe_load((WORKFLOWS / 'ci-quick.yml').read_text())['jobs']['quick']['steps']
-    restore, *middle, save = [s for s in steps if s.get('id') == 'marker' or 'if' in s or 'cache' in str(s.get('uses', ''))]
-    key = 'ci-quick-pass-${{ github.sha }}'
-    assert restore['uses'].startswith('actions/cache/restore@') and restore['with']['key'] == key
-    assert save['uses'].startswith('actions/cache/save@') and save['with']['key'] == key
-    assert steps[0] is restore
-    # Every step after the restore is skipped on a hit; the save runs last, after the checks passed
-    # (a failing step stops the job before it, so a failure is never cached).
-    for step in steps[1:]:
-        assert step['if'] == "steps.marker.outputs.cache-hit != 'true'", step.get('name', step.get('uses'))
-    assert steps[-1] is save
-    assert any('bin/ci --quick' in str(s.get('run', '')) for s in middle)
+def test_quick_stage_runs_once_per_source_and_base():
+    quick = yaml.safe_load((WORKFLOWS / "ci-quick.yml").read_text())["jobs"]["quick"]
+    assert quick["env"]["QUICK_SOURCE_SHA"] == "${{ inputs.source_sha || github.sha }}"
+    assert quick["env"]["QUICK_BASE_SHA"] == (
+        "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || inputs.base_sha }}"
+    )
+    validate, restore, *middle, save = quick["steps"]
+    key = "ci-quick-pass-${{ env.QUICK_SOURCE_SHA }}-${{ env.QUICK_BASE_SHA }}"
+    assert "QUICK_BASE_SHA" in validate["run"]
+    assert restore["uses"].startswith("actions/cache/restore@") and restore["with"]["key"] == key
+    assert save["uses"].startswith("actions/cache/save@") and save["with"]["key"] == key
+    checkout = next(step for step in middle if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["ref"] == "${{ env.QUICK_SOURCE_SHA }}"
+    # The save runs last, after both the plan and the checks used the actual base.
+    for step in [*middle, save]:
+        assert step["if"] == "steps.marker.outputs.cache-hit != 'true'", step.get(
+            "name", step.get("uses")
+        )
+    plan = next(step for step in middle if step.get("name", "").startswith("Install crane"))
+    run = next(step for step in middle if step.get("name") == "bin/ci --quick")
+    assert 'bin/ci --list --quick --no-install --base "$QUICK_BASE_SHA"' in plan["run"]
+    assert 'bin/ci --quick --no-install --base "$QUICK_BASE_SHA"' in run["run"]
 
 
 # Merge queue runs (CUA-3856): the listing for the queue commit answers QROWS, the pull request head ROWS.
