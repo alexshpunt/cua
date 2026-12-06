@@ -446,7 +446,7 @@ impl Renderer {
             }
             used.insert(agent.id.as_str());
             let cue = self.cues.entry(agent.id.clone()).or_default();
-            let color = session_fill_rgba(&agent.id);
+            let color = agent_accent(agent);
             if let Some((id, frame)) = frame.filter(|_| agent.outline) {
                 let count = outline_counts.entry(id).or_default();
                 cue.set_outline(frame, *count, color);
@@ -610,6 +610,18 @@ fn disable<T>(slot: &mut Option<Hud<T>>) -> bool {
     }
 }
 
+fn agent_accent(agent: &Agent) -> [u8; 4] {
+    // A replacement driver creates a new row for the same Pi process.
+    match agent
+        .cursor
+        .as_ref()
+        .and_then(|cursor| cursor.display.as_ref())
+    {
+        Some(display) => palette::pi_pid_accent(display.pi_pid),
+        None => session_fill_rgba(&agent.id),
+    }
+}
+
 fn row_content(agent: &Agent, now: u64, private: Option<&PrivateDetails>) -> Row {
     use cua_driver_contract::DesktopActivityReceipt as Receipt;
     let display = agent
@@ -677,7 +689,7 @@ fn row_content(agent: &Agent, now: u64, private: Option<&PrivateDetails>) -> Row
         detail,
         age: age.map(|age| age / 1_000),
         state,
-        accent: session_fill_rgba(&agent.id),
+        accent: agent_accent(agent),
         shared,
     }
 }
@@ -1524,6 +1536,68 @@ mod visual_proof {
         );
     }
 
+    fn sample_persistent_agent(publisher: &str, name: &str, pid: u32) -> Agent {
+        let mut session = super::super::Session::new(publisher.into());
+        session
+            .apply(
+                super::super::Update::Configure {
+                    label: name.into(),
+                    panel: true,
+                    outline: false,
+                    point: true,
+                },
+                0,
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::Update::Begin {
+                    intent: "Check the desktop fixture".into(),
+                    generation: Some(1),
+                },
+                1,
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::Update::StatusUpdate {
+                    generation: 1,
+                    sequence: 1,
+                    name: name.into(),
+                    pi_pid: pid,
+                    intent: None,
+                    window_caption: None,
+                    last_action: None,
+                    window: None,
+                },
+                2,
+            )
+            .unwrap();
+        session.project(2)
+    }
+
+    #[test]
+    fn a_replacement_publisher_keeps_the_pi_process_accent() {
+        let first = row_content(
+            &sample_persistent_agent("old-publisher/00", "Atlas", 8296),
+            2,
+            None,
+        );
+        let replacement = row_content(
+            &sample_persistent_agent("new-publisher/00", "Atlas", 8296),
+            2,
+            None,
+        );
+        let peer = row_content(
+            &sample_persistent_agent("other-publisher/00", "Atlas", 8292),
+            2,
+            None,
+        );
+
+        assert_eq!(first.accent, replacement.accent);
+        assert_ne!(first.accent, peer.accent);
+    }
+
     #[test]
     fn protected_hud_paint_proof() {
         let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build-evidence");
@@ -1537,12 +1611,16 @@ mod visual_proof {
             app: app.into(),
             action: action.into(),
             detail: String::new(),
-            accent: session_fill_rgba(name),
+            accent: if state == State::Ended {
+                session_fill_rgba(name)
+            } else {
+                agent_accent(&sample_persistent_agent(name, name, pid))
+            },
             shared: name == "Atlas",
         };
         let atlas = sample(
             "Atlas",
-            8241,
+            8296,
             State::Working,
             4,
             "Clicking · Delivered",
@@ -1551,7 +1629,7 @@ mod visual_proof {
         );
         let beacon = sample(
             "Beacon",
-            8290,
+            8292,
             State::Working,
             12,
             "Reading · Observed",
@@ -1560,14 +1638,15 @@ mod visual_proof {
         );
         let cairn = sample(
             "Cairn",
-            8313,
+            8304,
             State::Inactive,
             122,
             "Waiting · Verified",
             "Fixtures",
             "Explorer",
         );
-        let drift = sample("Drift", 8349, State::Ended, 7, "Completed", "", "");
+        let drift = sample("Drift", 8348, State::Ended, 7, "Completed", "", "");
+        assert_ne!(atlas.accent, beacon.accent);
         assert_eq!(atlas.age_label(), "4s ago");
         assert_eq!(cairn.age_label(), "2m ago");
         for (scheme, background, document, rule, ink) in [
