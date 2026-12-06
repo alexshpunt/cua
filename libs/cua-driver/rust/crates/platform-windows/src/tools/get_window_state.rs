@@ -358,6 +358,13 @@ pub struct GetWindowStateTool {
 
 static GWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+/// The UIA walker's own caps, which bound the saved walk defaults.
+pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
+    cua_driver_core::walk_defaults::WalkLimits {
+        max_elements: crate::uia::DEFAULT_MAX_TOTAL_ELEMENTS,
+        max_depth: Some(crate::uia::DEFAULT_MAX_DEPTH),
+    };
+
 /// Slack past `timeout_ms` before the walk task is abandoned.
 const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Deadline for the window capture, separate from the walk budget.
@@ -382,10 +389,12 @@ impl Tool for GetWindowStateTool {
                 array instead (explicit `element_token`, `frame`, `parent_index`, `value`, \
                 `actions`, `actionable`, raw `name`, `automation_id`, `class_name`, `help_text`, \
                 and when UIA reports them `checked` on|off|mixed, `expanded`, `offscreen`, \
-                `focused`, `read_only`, `password`, `required`, `range` {value,min,max}), \
-                or `\"both\"` for both (about twice the size). `elements_complete:true` means the \
+                `focused`, `read_only`, `password`, `required`, `range` {value,min,max}). `Edit` elements \
+                also carry `is_password` when the provider reports it; Markdown marks password fields. \
+                Use `\"both\"` for both (about twice the size). `elements_complete:true` means the \
                 walk visited the whole control view, so an element missing from it is absent.\n\n\
-                Size: a read is bounded by default (`max_elements` 250). When the walk stops at \
+                Size: a read is bounded by default (`max_elements` 250, or the saved \
+                `get_window_state.max_elements` from `set_config`; `get_config` shows it). When the walk stops at \
                 that budget the response says `Tree truncated at max_elements=…` and `truncated: \
                 true`; pass a larger `max_elements`, or `query` / `max_depth`, to reach the rest. \
                 `_note` is omitted unless `verbose:true`. `full_output:true` restores the \
@@ -431,6 +440,13 @@ impl Tool for GetWindowStateTool {
                 error. Optional `max_image_dimension` overrides the configured screenshot \
                 long-edge limit for this call; pass 0 for native resolution. Legacy \
                 `max_dimension` remains a cap on the configured limit.\n\n\
+                COORDINATES: x/y for the pointer tools are pixels of the delivered \
+                screenshot, top-left origin. In the `elements` array, `frame` is the \
+                element's rectangle in screen coordinates (the `scope:\"desktop\"` space) and \
+                `screenshot_frame` is the same rectangle in screenshot pixels: click the \
+                centre of `screenshot_frame`, never of `frame`, or the click lands offset by \
+                the window's screen position and any downsizing. `frame_scale` < 1 reports \
+                that the screenshot was downsized from the captured window.\n\n\
                 Uses `IUIAutomationCacheRequest` to batch-fetch all element properties in a \
                 single COM call (Chrome's ~5000-element tree returns in ~2-3s instead of \
                 timing out at 4s with per-property RPCs).\n\n\
@@ -438,7 +454,8 @@ impl Tool for GetWindowStateTool {
                 apps produce 10k+ element trees). Markdown and structured elements are \
                 truncated identically. `elements_complete` is false when a bound skips a node \
                 or subtree; ending exactly at a bound remains complete. Default: \
-                `max_elements` 250, depth ≤25.\n\n\
+                `max_elements` 250, depth ≤25, or the saved `get_window_state.max_elements` / \
+                `get_window_state.max_depth`.\n\n\
                 CHROMIUM COVERAGE: a browser-owned permission bubble can be \
                 composited outside the requested native window. Chromium-family \
                 snapshots therefore describe this limit in structuredContent.capture_coverage. \
@@ -458,8 +475,8 @@ impl Tool for GetWindowStateTool {
                 "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250 (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window."},
-                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Nodes whose rendered indent would exceed this are omitted. Omit for the default (25). Lower for deep menu / Electron trees."},
+                "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
+                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Anonymous Group/Pane/Custom wrappers (no name, value, automation id, help or action, such as Electron's nested divs) do not count toward it; the raw depth stays capped at 25 or the requested depth, whichever is greater. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
                 "minimized_capture":{"type":"string","enum":["refuse","peek"],"description":"Windows: what to do when the window is minimized. Default `refuse`: no screenshot, with a reason. `peek`: restore the window without activating it, fully transparent, click-through and on top, capture it after `minimized_settle_ms`, then minimize it again and put every style back (about 0.2-0.6 s). This is the only way to get fresh pixels of a minimized window: Windows stops composing it and many apps stop rendering. The app can see itself visible for that moment. Refused for elevated windows, per-pixel-alpha windows and not-responding apps. The result names `minimized_capture` with the held time and the restored `window_bounds`. The accessibility tree is still read from the minimized window."},
                 "minimized_settle_ms":{"type":"integer","minimum":0,"maximum":2000,"description":"With minimized_capture:\"peek\": time the restored window gets to paint before the capture. Default 150."},
@@ -593,18 +610,12 @@ impl Tool for GetWindowStateTool {
                 .get("_observation_only")
                 .and_then(|value| value.as_bool())
                 == Some(true);
-        // Optional caps — when omitted, fall back to the walker's built-in
-        // defaults (#22865). minimum:1 enforced in the schema, but defend
-        // against 0 here too.
-        let max_elements = view.max_elements(
-            &args,
-            crate::uia::DEFAULT_MAX_TOTAL_ELEMENTS,
-            observation_only,
-        );
-        let max_depth = args
-            .get("max_depth")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(1) as usize)
+        // Optional caps — when omitted, fall back to the saved defaults or
+        // the walker's built-in ones (#22865).
+        let walk_defaults = cua_driver_core::walk_defaults::active();
+        let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
+        let max_depth = view
+            .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
 
@@ -749,16 +760,20 @@ impl Tool for GetWindowStateTool {
             let mut applied_crop = None;
             let mut peek_report = None;
             let (screenshot, screenshot_err) = if do_shot {
-                let mut capture_window = || match (&retained, crop) {
-                    (Some(frame), _) => Ok((frame.png.clone(), frame.width, frame.height)),
-                    (None, Some(region)) => crate::capture::screenshot_window_region(
-                        hwnd, max_dim, region,
-                    )
-                    .map(|(png, w, h, inside)| {
-                        applied_crop = Some(inside);
+                let mut capture_window = |minimized_peek| {
+                    let capture = match &retained {
+                        Some(frame) => Ok((frame.png.clone(), frame.width, frame.height, None)),
+                        None => crate::capture::screenshot_window_read(
+                            hwnd,
+                            max_dim,
+                            crop,
+                            minimized_peek,
+                        ),
+                    };
+                    capture.map(|(png, w, h, inside)| {
+                        applied_crop = inside;
                         (png, w, h)
-                    }),
-                    (None, None) => crate::capture::screenshot_window_overview(hwnd, max_dim),
+                    })
                 };
                 let captured = match minimized_policy {
                     crate::minimized_peek::Policy::Peek { settle_ms }
@@ -767,7 +782,7 @@ impl Tool for GetWindowStateTool {
                         crate::minimized_peek::run(
                             hwnd,
                             settle_ms,
-                            &mut capture_window,
+                            || capture_window(true),
                             |(png, _, _)| crate::minimized_peek::png_is_flat(png),
                         )
                         .map(|(captured, report)| {
@@ -775,7 +790,7 @@ impl Tool for GetWindowStateTool {
                             captured
                         })
                     }
-                    _ => capture_window(),
+                    _ => capture_window(false),
                 };
                 match captured {
                     Ok((png, native_w, native_h)) => {
@@ -896,7 +911,9 @@ impl Tool for GetWindowStateTool {
                     // bitmap origin (the inverse of the pixel tools'
                     // `bitmap_to_screen`), downsized by delivered/native.
                     let elements = match screenshot_opt.as_ref() {
-                        Some((_, _, w, _, native_w, _, _)) if *native_w > 0 => {
+                        Some((_, _, w, _, native_w, _, _))
+                            if *native_w > 0 && applied_crop.is_none() && peek_report.is_none() =>
+                        {
                             let (ox, oy) = bitmap_to_screen(hwnd, 0, 0);
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
@@ -1082,6 +1099,13 @@ impl Tool for GetWindowStateTool {
                         structured["capture_backend"] = metadata;
                     }
                     structured["screenshot_height"] = json!(h);
+                    if applied_crop.is_none() {
+                        cua_driver_core::element_frame::publish_frame_scale(
+                            &mut structured,
+                            w,
+                            native_w,
+                        );
+                    }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.
@@ -1130,6 +1154,11 @@ impl Tool for GetWindowStateTool {
                 if let Some(name) = app_name.as_deref().filter(|n| !n.is_empty()) {
                     structured["app_name"] = json!(name);
                 }
+                if applied_crop.is_none() && peek_report.is_none() {
+                    cua_driver_core::element_frame::publish_window_coordinate_frame(
+                        &mut structured,
+                    );
+                }
 
                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
                     &mut structured,
@@ -1163,10 +1192,7 @@ impl Tool for GetWindowStateTool {
                             key: cua_driver_core::window_state_view::ViewKey {
                                 query: query.clone(),
                                 max_elements,
-                                max_depth: args
-                                    .get("max_depth")
-                                    .and_then(|v| v.as_u64())
-                                    .map(|v| v as usize),
+                                max_depth: Some(max_depth),
                             },
                             focus_probe: None,
                         },

@@ -424,6 +424,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -864,6 +887,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -1087,7 +1133,7 @@
     },
     {
       "name": "get_agent_cursor_state",
-      "description": "Return the session cursor's theme, semantic playback, position, visibility, and motion.",
+      "description": "Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings.",
       "platforms": [
         "macos",
         "windows",
@@ -1119,6 +1165,20 @@
       "success_output_schema": {
         "additionalProperties": true,
         "properties": {
+          "badge": {
+            "properties": {
+              "show_session_label": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "show_session_label"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -3055,6 +3115,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -3298,6 +3381,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -3919,6 +4025,12 @@
                 },
                 "is_on_screen": {
                   "type": "boolean"
+                },
+                "kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "layer": {
                   "format": "int32",
@@ -4717,6 +4829,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -5867,6 +6002,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -6180,7 +6338,8 @@
       ],
       "capabilities": [
         "input.pointer.scroll",
-        "accessibility.element_tokens"
+        "accessibility.element_tokens",
+        "input.delivery_mode"
       ],
       "annotations": {
         "read_only": false,
@@ -6204,6 +6363,14 @@
             "enum": [
               "line",
               "page"
+            ],
+            "type": "string"
+          },
+          "delivery_mode": {
+            "description": "`background` keeps the user's pointer and focus; `foreground` may use the real pointer.\nA desktop target scrolls with the real pointer, so it refuses `background` with\n`background_unavailable`; pass `foreground` there, as for a desktop click.",
+            "enum": [
+              "background",
+              "foreground"
             ],
             "type": "string"
           },
@@ -6272,6 +6439,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -6763,6 +6953,67 @@
           "route",
           "effect",
           "delivery"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "set_agent_cursor_badge",
+      "description": "Show or hide the session label text beneath a session's cursor.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "agent_cursor.set_badge"
+      ],
+      "annotations": {
+        "read_only": false,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false
+      },
+      "schema_mode": "canonical_runtime",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "description": "Public label of the session that owns the cursor.",
+            "type": "string"
+          },
+          "show_session_label": {
+            "description": "`false` hides the session label text beneath the cursor, including its initial and\nhover reveals; `true` shows it again with a fresh reveal. The cursor and its delivery\nand target chips still show. The session's name is unchanged.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "show_session_label"
+        ],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "badge": {
+            "properties": {
+              "show_session_label": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "show_session_label"
+            ],
+            "type": "object"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "badge"
         ],
         "type": "object"
       }
@@ -7393,6 +7644,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -7599,6 +7873,18 @@
             ],
             "type": "string"
           },
+          "cursor_badge": {
+            "additionalProperties": false,
+            "description": "Optional initial cursor badge settings. The host applies them before the cursor is\nfirst made visible. Omitted fields keep the session's current value; a new session\nshows its label. A later `set_agent_cursor_badge` call wins.",
+            "properties": {
+              "show_session_label": {
+                "description": "`false` hides the session label text beneath the cursor, including its initial and\nhover reveals. The cursor and its delivery and target chips still show. Omit to keep\nthe current value (`true` for a new session).",
+                "type": "boolean"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
           "cursor_motion": {
             "additionalProperties": false,
             "description": "Optional initial cursor motion (style, timing, effects and tuning). The host applies it\nbefore the cursor is first made visible. A later `set_agent_cursor_motion` call wins;\nthis wins over the saved default (`cursor.motion.*` in the driver config) and the\nbuilt-in `signature_arc`. Reduced motion always wins.",
@@ -7764,6 +8050,21 @@
               "desktop"
             ],
             "type": "string"
+          },
+          "cursor_badge": {
+            "additionalProperties": false,
+            "properties": {
+              "show_session_label": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "cursor_motion": {
             "additionalProperties": false,
@@ -8009,6 +8310,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
