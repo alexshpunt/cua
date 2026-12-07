@@ -33,8 +33,8 @@ pub(crate) use native::is_control as is_interactive_hud;
 const LIMIT: usize = 8;
 const RECENT_MS: u64 = 20_000;
 const STALE_MS: u64 = 2_000;
-pub(super) const INACTIVE_MS: u64 = 120_000;
-pub(super) const EXPIRE_MS: u64 = 600_000;
+/// An agent with no native action in flight disappears this long after its last desktop activity.
+pub(super) const IDLE_MS: u64 = 30_000;
 
 macro_rules! labels {
     ($name:ident from $input:ident {$($variant:ident => $label:literal),+ $(,)?}
@@ -116,6 +116,9 @@ pub(super) struct PersistentCursor {
     // Published with the window identity so it survives renderer lease handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_point: Option<RestingPoint>,
+    // Set on projection only: whether a desktop action is pending in the publisher.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) in_flight: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -137,9 +140,12 @@ impl PersistentCursor {
     fn resting_point(&self) -> Option<RestingPoint> {
         self.pointer.map(RestingPoint::Exact).or(self.window_point)
     }
-    pub(super) fn activity_age(&self, now: u64) -> (u64, bool) {
-        let age = now.saturating_sub(self.last_activity_ms);
-        (age, age >= INACTIVE_MS)
+    pub(super) fn activity_age(&self, now: u64) -> u64 {
+        now.saturating_sub(self.last_activity_ms)
+    }
+    /// A native desktop action in flight keeps the agent visible however long it runs.
+    pub(super) fn expired(&self, now: u64) -> bool {
+        !self.in_flight && self.activity_age(now) >= IDLE_MS
     }
 }
 
@@ -300,13 +306,23 @@ impl Session {
         true
     }
 
-    fn expire_anchor(&mut self, now: u64) {
-        if self
-            .row
+    fn desktop_in_flight(&self) -> bool {
+        self.pending
+            .values()
+            .any(|entry| entry.action.location == Location::Desktop)
+    }
+
+    /// The cursor's idle lifetime ended and no desktop action keeps it alive.
+    fn idle(&self, now: u64) -> bool {
+        self.row
             .cursor
             .as_ref()
-            .is_some_and(|cursor| now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS)
-        {
+            .is_some_and(|cursor| !self.desktop_in_flight() && cursor.activity_age(now) >= IDLE_MS)
+    }
+
+    fn expire_anchor(&mut self, now: u64) {
+        let idle = self.idle(now);
+        if idle {
             self.clear_private();
         } else if self
             .private
@@ -318,7 +334,7 @@ impl Session {
             self.revise_private();
         }
         if let Some(cursor) = &mut self.row.cursor {
-            if now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS {
+            if idle {
                 cursor.pointer = None;
                 cursor.window = None;
                 cursor.window_point = None;
@@ -334,14 +350,11 @@ impl Session {
         now: u64,
         resolve: impl FnOnce(&Window) -> Option<(i32, i32)>,
     ) -> bool {
+        let idle = self.idle(now);
         let Some(cursor) = &mut self.row.cursor else {
             return false;
         };
-        if !self.row.active
-            || !self.row.point
-            || cursor.pointer.is_some()
-            || now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS
-        {
+        if !self.row.active || !self.row.point || cursor.pointer.is_some() || idle {
             return false;
         }
         let next = cursor.window.as_ref().and_then(resolve).map_or_else(
@@ -417,6 +430,7 @@ impl Session {
                         private_revision: None,
                         preview_revision: None,
                         window_point: None,
+                        in_flight: false,
                     });
                 } else if self.latest_generation != 0 {
                     return Ok(false);
@@ -435,6 +449,7 @@ impl Session {
                 window_caption,
                 last_action,
             } => {
+                let idle = self.idle(now);
                 let Some(cursor) = &mut self.row.cursor else {
                     return Ok(false);
                 };
@@ -455,7 +470,7 @@ impl Session {
                 if let Some(intent) = intent {
                     self.row.intent = intent.trim().to_owned();
                 }
-                if now.saturating_sub(cursor.last_activity_ms) < EXPIRE_MS {
+                if !idle {
                     if window.is_some() {
                         cursor.window = window;
                     }
@@ -492,12 +507,13 @@ impl Session {
                 sequence,
                 preview,
             } => {
+                let idle = self.idle(now);
                 let Some(cursor) = &mut self.row.cursor else {
                     return Ok(false);
                 };
                 if !self.row.active
                     || cursor.generation != generation
-                    || now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS
+                    || idle
                     || sequence <= self.preview_sequence.max(self.last_clear_sequence)
                 {
                     return Ok(false);
@@ -622,11 +638,15 @@ impl Session {
             .recent
             .retain(|entry| now.saturating_sub(entry.at_ms) < RECENT_MS);
         self.expire_anchor(now);
+        let in_flight = self.desktop_in_flight();
         let mut row = self.row.clone();
+        if let Some(cursor) = &mut row.cursor {
+            cursor.in_flight = in_flight;
+        }
         if row
             .cursor
             .as_ref()
-            .is_some_and(|cursor| now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS)
+            .is_some_and(|cursor| cursor.expired(now))
         {
             // Keep the internal generation for a future operation, not a visible row.
             row.active = false;
@@ -661,7 +681,7 @@ fn expire(row: &mut Agent, seen: u64, now: u64) {
     if row
         .cursor
         .as_ref()
-        .is_some_and(|cursor| now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS)
+        .is_some_and(|cursor| cursor.expired(now))
     {
         row.active = false;
         row.action = None;
@@ -794,9 +814,9 @@ mod tests {
         assert_eq!(snapshot["cursor"]["preview_revision"], 2);
         assert!(!snapshot.to_string().contains("UFJJVkFURV9QUkVWSUVX"));
         assert!(session.preview.is_some());
-        assert_eq!(session.apply(preview(3), 5 + EXPIRE_MS), Ok(false));
+        assert_eq!(session.apply(preview(3), 5 + IDLE_MS), Ok(false));
         assert!(session.preview.is_none());
-        assert!(session.project(5 + EXPIRE_MS).cursor.is_none());
+        assert!(session.project(5 + IDLE_MS).cursor.is_none());
     }
 
     #[test]
@@ -1093,63 +1113,162 @@ mod tests {
         cursor.pointer = Some((160, 40));
         assert_eq!(cursor.resting_point(), Some(RestingPoint::Exact((160, 40))));
 
-        assert!(!session.refresh_window_point(EXPIRE_MS + 3, |_| Some((500, 300))));
-        assert!(session.project(EXPIRE_MS + 3).cursor.is_none());
+        assert!(!session.refresh_window_point(IDLE_MS + 3, |_| Some((500, 300))));
+        assert!(session.project(IDLE_MS + 3).cursor.is_none());
         assert_eq!(
-            session.apply(start(10, DesktopActivityLocation::Desktop), EXPIRE_MS + 4),
+            session.apply(start(10, DesktopActivityLocation::Desktop), IDLE_MS + 4),
             Ok(true)
         );
         assert_eq!(
-            session
-                .project(EXPIRE_MS + 4)
-                .cursor
-                .unwrap()
-                .resting_point(),
+            session.project(IDLE_MS + 4).cursor.unwrap().resting_point(),
             None
         );
     }
 
+    fn visible(session: &mut Session, now: u64) -> bool {
+        session.project(now).cursor.is_some()
+    }
+
     #[test]
-    fn publisher_heartbeats_do_not_delay_inactivity_or_expiry_even_during_an_action() {
+    fn an_idle_agent_disappears_exactly_thirty_seconds_after_its_last_activity() {
         let mut session = persistent();
         assert_eq!(session.apply(status(1, 1, 100), 4), Ok(true));
         assert_eq!(
             session.apply(start(9, DesktopActivityLocation::Desktop), 5),
             Ok(true)
         );
-        let idle = 5 + INACTIVE_MS;
-        let expired = 5 + EXPIRE_MS;
-        assert_eq!(
-            session
-                .project(idle - 1)
-                .cursor
-                .unwrap()
-                .activity_age(idle - 1),
-            (119_999, false)
-        );
-        assert_eq!(
-            session.project(idle).cursor.unwrap().activity_age(idle),
-            (120_000, true)
-        );
-        assert_eq!(session.apply(status(1, 2, 101), expired - 1), Ok(true));
-        let mut from_live_publisher = session.project(expired - 1);
-        assert!(from_live_publisher.active);
-        expire(&mut from_live_publisher, expired - 1, expired);
-        assert!(!from_live_publisher.active && from_live_publisher.cursor.is_none());
-        assert!(!session.project(expired).active);
         assert_eq!(
             session.apply(
                 Update::ActionEnd {
                     id: 9,
                     outcome: DesktopActivityOutcome::Completed
                 },
-                expired + 1
+                6
             ),
             Ok(true)
         );
-        let revived = session.project(expired + 1).cursor.unwrap();
-        assert_eq!(revived.activity_age(expired + 1), (0, false));
+        // Heartbeats, status and preview updates are not activity.
+        assert_eq!(session.apply(status(1, 2, 101), IDLE_MS + 5), Ok(true));
+        let last = 6;
+        let shown = session.project(last + IDLE_MS - 1);
+        assert!(shown.active && shown.panel);
+        let cursor = shown.cursor.unwrap();
+        assert_eq!(cursor.activity_age(last + IDLE_MS - 1), IDLE_MS - 1);
+        assert!(!cursor.expired(last + IDLE_MS - 1));
+        // The renderer applies the same rule to a published snapshot.
+        let mut published = session.project(last + IDLE_MS - 1);
+        expire(&mut published, last + IDLE_MS - 1, last + IDLE_MS - 1);
+        assert!(published.active && published.cursor.is_some());
+
+        let hidden = session.project(last + IDLE_MS);
+        assert!(!hidden.active && !hidden.panel && hidden.cursor.is_none());
+        assert!(hidden.recent.is_empty() && hidden.action.is_none());
+        let mut published = session.project(last + IDLE_MS - 1);
+        expire(&mut published, last + IDLE_MS - 1, last + IDLE_MS);
+        assert!(!published.active && published.cursor.is_none() && published.recent.is_empty());
+        // A live publisher's later heartbeat cannot bring it back.
+        assert_eq!(
+            session.apply(status(1, 3, 102), last + IDLE_MS + 1),
+            Ok(true)
+        );
+        assert!(!visible(&mut session, last + IDLE_MS + 1));
+    }
+
+    #[test]
+    fn a_native_action_in_flight_keeps_the_agent_visible_past_thirty_seconds() {
+        let mut session = persistent();
+        assert_eq!(session.apply(status(1, 1, 100), 4), Ok(true));
+        assert_eq!(
+            session.apply(start(9, DesktopActivityLocation::Desktop), 5),
+            Ok(true)
+        );
+        for now in [5 + IDLE_MS - 1, 5 + IDLE_MS, 5 + 10 * IDLE_MS] {
+            let shown = session.project(now);
+            assert!(shown.active, "still running at {now}");
+            let cursor = shown.cursor.clone().unwrap();
+            assert!(cursor.in_flight && !cursor.expired(now));
+            assert_eq!(cursor.window.as_ref().map(|w| w.window_id), Some(100));
+            let mut published = shown;
+            expire(&mut published, now, now);
+            assert!(published.active && published.cursor.is_some());
+        }
+        // The anchor survives, so the final point is committed on completion.
+        let alive = Arc::new(());
+        let call = cua_driver_core::desktop_activity::Call {
+            owner: String::new(),
+            id: 9,
+            independent_lane: false,
+            alive: Arc::downgrade(&alive),
+        };
+        let done = 5 + 10 * IDLE_MS;
+        session.note(&call, false, Some((30, 40)), done);
+        assert_eq!(
+            session.apply(
+                Update::ActionEnd {
+                    id: 9,
+                    outcome: DesktopActivityOutcome::Completed
+                },
+                done + 1
+            ),
+            Ok(true)
+        );
+        let cursor = session.project(done + 1).cursor.unwrap();
+        assert!(!cursor.in_flight);
+        assert_eq!(cursor.activity_age(done + 1), 0);
+        assert_eq!(cursor.pointer, Some((30, 40)));
+        // The finished action starts a fresh 30 s countdown.
+        assert!(visible(&mut session, done + 1 + IDLE_MS - 1));
+        assert!(!visible(&mut session, done + 1 + IDLE_MS));
+    }
+
+    #[test]
+    fn only_a_native_desktop_action_holds_the_agent_open() {
+        let mut session = persistent();
+        assert_eq!(
+            session.apply(start(1, DesktopActivityLocation::Browser), 5),
+            Ok(true)
+        );
+        assert!(visible(&mut session, 3 + IDLE_MS - 1));
+        assert!(!visible(&mut session, 3 + IDLE_MS));
+    }
+
+    #[test]
+    fn the_next_action_revives_a_hidden_agent_without_its_old_anchor() {
+        let mut session = persistent();
+        assert_eq!(session.apply(status(1, 1, 100), 4), Ok(true));
+        assert!(session.refresh_window_point(5, |_| Some((120, 45))));
+        assert!(!visible(&mut session, 3 + IDLE_MS));
+        let revival = 3 + IDLE_MS + 100;
+        assert_eq!(
+            session.apply(start(9, DesktopActivityLocation::Desktop), revival),
+            Ok(true)
+        );
+        let revived = session.project(revival).cursor.unwrap();
+        assert_eq!(revived.activity_age(revival), 0);
+        assert!(revived.in_flight);
         assert!(revived.window.is_none() && revived.pointer.is_none());
+        assert_eq!(revived.generation, 1);
+    }
+
+    #[test]
+    fn ending_the_session_removes_the_agent_before_the_idle_deadline() {
+        let mut session = persistent();
+        assert_eq!(
+            session.apply(start(9, DesktopActivityLocation::Desktop), 5),
+            Ok(true)
+        );
+        assert!(visible(&mut session, 6));
+        assert_eq!(
+            session.apply(
+                Update::End {
+                    outcome: DesktopActivityOutcome::Completed
+                },
+                7
+            ),
+            Ok(true)
+        );
+        let ended = session.project(7);
+        assert!(!ended.active && ended.cursor.is_none());
     }
 
     #[test]

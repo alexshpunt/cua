@@ -3,7 +3,6 @@
 
 //! Equal-lightness HUD pigments and stable Pi process accents.
 
-use super::INACTIVE_OPACITY;
 use std::sync::LazyLock;
 
 // Reserve the warm and red hues for warning cues. These accents span green to pink.
@@ -33,10 +32,6 @@ pub(super) fn pi_pid_accent(pid: u32) -> [u8; 4] {
     PI_PID_ACCENTS[slot as usize]
 }
 
-pub(super) fn quiet(opacity: u8) -> f32 {
-    f32::from(255 - opacity.max(INACTIVE_OPACITY)) / f32::from(255 - INACTIVE_OPACITY)
-}
-
 pub(super) struct Pigments {
     pub tag: [u8; 3],
     pub edge: [u8; 3],
@@ -44,7 +39,7 @@ pub(super) struct Pigments {
 }
 
 impl Pigments {
-    pub fn from_accent(accent: [u8; 4], quiet: f32, hovered: bool) -> Self {
+    pub fn from_accent(accent: [u8; 4], hovered: bool) -> Self {
         let lab = Lab::from_srgb([accent[0], accent[1], accent[2]]);
         let chroma = lab.a.hypot(lab.b);
         let (a, b) = if chroma > 0.000_1 {
@@ -60,17 +55,11 @@ impl Pigments {
             }
             .to_srgb()
         };
-        let blend = |active, inactive| active + (inactive - active) * quiet;
         let tag_l = if hovered { 0.91 } else { 0.88 };
-        let [r, g, b] = if quiet == 0.0 {
-            [accent[0], accent[1], accent[2]]
-        } else {
-            tint(blend(lab.l, 0.70), blend(chroma, chroma * 0.25))
-        };
         Self {
-            tag: tint(blend(tag_l, 0.82), blend(0.06, 0.012)),
-            edge: tint(0.60, blend(0.06, 0.012)),
-            pointer: [r, g, b, 255],
+            tag: tint(tag_l, 0.06),
+            edge: tint(0.60, 0.06),
+            pointer: [accent[0], accent[1], accent[2], 255],
         }
     }
 }
@@ -152,7 +141,7 @@ mod tests {
     fn aligned_pi_pids_select_separated_tag_hues_outside_warning_colors() {
         let tags: BTreeSet<_> = (4..=1024)
             .step_by(4)
-            .map(|pid| Pigments::from_accent(pi_pid_accent(pid), 0.0, false).tag)
+            .map(|pid| Pigments::from_accent(pi_pid_accent(pid), false).tag)
             .collect();
         assert_eq!(tags.len(), PI_PID_HUES.len());
 
@@ -176,23 +165,15 @@ mod tests {
     }
 
     #[test]
-    fn tags_share_lightness_and_inactive_keeps_an_opaque_hue() {
+    fn tags_share_lightness_and_pointers_keep_their_opaque_accent() {
         let legacy = (1..=9).map(|id| cursor_overlay::session_fill_rgba(&id.to_string()));
         for accent in PI_PID_ACCENTS.iter().copied().chain(legacy) {
-            let original = Lab::from_srgb([accent[0], accent[1], accent[2]]);
-            let active = Pigments::from_accent(accent, 0.0, false);
-            let hovered = Pigments::from_accent(accent, 0.0, true);
-            let inactive = Pigments::from_accent(accent, 1.0, false);
-            let [r, g, b, a] = inactive.pointer;
-            let muted = Lab::from_srgb([r, g, b]);
-            assert_eq!(a, 255);
+            let active = Pigments::from_accent(accent, false);
+            let hovered = Pigments::from_accent(accent, true);
+            assert_eq!(active.pointer, [accent[0], accent[1], accent[2], 255]);
             assert!((Lab::from_srgb(active.tag).l - 0.88).abs() < 0.003);
             assert!((Lab::from_srgb(hovered.tag).l - 0.91).abs() < 0.003);
             assert!((Lab::from_srgb(active.edge).l - 0.60).abs() < 0.003);
-            assert!((Lab::from_srgb(inactive.tag).l - 0.82).abs() < 0.003);
-            assert!((muted.l - 0.70).abs() < 0.003);
-            assert!((muted.a - original.a * 0.25).abs() < 0.004);
-            assert!((muted.b - original.b * 0.25).abs() < 0.004);
         }
     }
 }
