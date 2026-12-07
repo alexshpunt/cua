@@ -12,7 +12,6 @@ use std::sync::Arc;
 use tiny_skia::PixmapPaint;
 
 const TIMES: [u64; 5] = [0, 24, 56, 104, REVEAL_MS];
-const FADE_TIMES: [u64; 5] = [0, 80, 160, 280, FADE_MS];
 const DRAG_DELTAS: [(i32, i32); 5] = [(0, 0), (-17, -10), (-45, -35), (-65, -15), (-65, -15)];
 
 fn fixture() -> Row {
@@ -248,27 +247,24 @@ fn tag_chevron_keeps_painted_tips_symmetric_through_the_flip() {
 }
 
 fn paint_card_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
-    let mut sheet = Sheet::new(scheme, scale, "Protected cursor and card motion", 5, 384);
+    let mut sheet = Sheet::new(scheme, scale, "Protected cursor and card motion", 4, 384);
     let preview = thumbnail();
     let s = |n| scaled(n, scale);
-    for lane in 0..5 {
+    for lane in 0..4 {
         let mut reveal = Reveal::default();
         let close = lane == 2;
         reveal.snap(close);
         let mut previous = if close { u32::MAX } else { 0 };
-        let mut previous_thumbnail = u8::MAX;
         let mark = PersistentMark {
             from: (s(35), s(35)),
             to: (s(218), s(185)),
             ..Default::default()
         };
-        let times = if lane == 3 { FADE_TIMES } else { TIMES };
-        for (index, now) in times.into_iter().enumerate() {
+        for (index, now) in TIMES.into_iter().enumerate() {
             let title = [
                 "Card opens down",
                 "Card opens up",
                 "Card closes",
-                "Inactive fade",
                 "Cursor glide",
             ][lane as usize];
             let tile = sheet.tile(lane, index, &format!("{title} · {now} ms"));
@@ -277,42 +273,19 @@ fn paint_card_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
                 bounds: work,
                 scale,
             };
-            let mut row = fixture();
-            let opacity = if lane == 3 && now > 0 {
-                row.state = State::Inactive;
-                row.age = Some(42);
-                let (opacity, animating) = cursor_fade(INACTIVE_MS + now, true, false);
-                assert_eq!(animating, now < FADE_MS);
-                opacity
-            } else {
-                255
-            };
+            let row = fixture();
             let position = match lane {
                 1 => (s(18), work.height as i32 - s(32)),
-                4 => mark.position(now),
+                3 => mark.position(now),
                 _ => (s(18), s(10)),
             };
-            let detail = if row.state == State::Inactive {
-                "Inactive"
-            } else {
-                ""
-            };
-            let sample = if lane == 3 {
-                RevealFrame::OPEN
-            } else {
-                reveal.sample(!close && lane != 4, now, false)
-            };
-            let appearance = CursorAppearance {
-                color: row.accent,
-                opacity,
-            };
-            let (glyph_bounds, glyph) = CursorGlyph::layout_on(position, appearance, area);
+            let sample = reveal.sample(!close && lane != 3, now, false);
+            let (glyph_bounds, glyph) = CursorGlyph::layout_on(position, row.accent, area);
             let (label, tag) = CursorTag::layout_on(
                 position,
                 &row.name,
-                detail.into(),
-                appearance,
-                row.state == State::Inactive,
+                String::new(),
+                row.accent,
                 Some(TagControl::new(sample.amount, false)),
                 area,
             )
@@ -327,13 +300,12 @@ fn paint_card_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
                 tag_pixels.pixel(s(8) as u32, s(20) as u32).unwrap().alpha(),
                 255
             );
-            if lane != 4 {
+            if lane != 3 {
                 let (full, card) = Card::layout(
                     label,
                     work,
                     scale,
                     row,
-                    opacity,
                     Some(Thumbnail::Ready(preview.clone())),
                 )
                 .unwrap();
@@ -405,14 +377,6 @@ fn paint_card_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
                         assert_eq!(surface.pixel(x, image_bottom - 1).unwrap().alpha(), 255);
                         assert_eq!(surface.pixel(x, image_bottom).unwrap().alpha(), 247);
                     }
-                    if lane == 3 {
-                        let blue = surface
-                            .pixel(s(80) as u32, full.height - s(24) as u32)
-                            .unwrap()
-                            .blue();
-                        assert!(blue < previous_thumbnail, "thumbnail quiets progressively");
-                        previous_thumbnail = blue;
-                    }
                 }
             } else if index == 0 || index == 4 {
                 assert_eq!(position, if index == 0 { mark.from } else { mark.to });
@@ -458,7 +422,7 @@ fn paint_list_motion(scheme: &Scheme, scale: u32, evidence: &Path) {
             fixture(),
             Row {
                 name: "Beacon".into(),
-                state: State::Inactive,
+                state: State::Ended,
                 ..fixture()
             },
         ]
@@ -682,8 +646,4 @@ fn card_reversal_and_reduced_motion() {
     assert!(!reveal.animating(end + REVEAL_MS));
     assert!(reveal.sample(true, 900, true) == RevealFrame::OPEN);
     assert!(reveal.sample(false, 900, true) == RevealFrame::default());
-    assert_eq!(
-        cursor_fade(INACTIVE_MS, true, true),
-        (INACTIVE_OPACITY, false)
-    );
 }

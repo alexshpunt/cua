@@ -154,11 +154,7 @@ impl ListPlace {
             .iter()
             .filter(|row| row.state == State::Working)
             .count();
-        let inactive = rows
-            .iter()
-            .filter(|row| row.state == State::Inactive)
-            .count();
-        let ended = rows.len() - working - inactive;
+        let ended = rows.len() - working;
         let mut content = List {
             scale: display.scale,
             collapsed,
@@ -168,7 +164,6 @@ impl ListPlace {
             rows,
             hidden: 0,
             working,
-            inactive,
             ended,
         };
         let header_height = content.header(width).height as i32;

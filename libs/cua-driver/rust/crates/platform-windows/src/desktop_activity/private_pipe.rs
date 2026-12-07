@@ -5,7 +5,7 @@
 //! network clients nor another desktop session can open a sample. The renderer
 //! never waits for a publisher or parses a sensitive payload on the window thread.
 
-use super::{exact_window, Agent, DesktopActivityPreview, PrivateDetails, EXPIRE_MS};
+use super::{exact_window, Agent, DesktopActivityPreview, PrivateDetails};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -60,10 +60,7 @@ pub(super) struct Reference {
 impl Reference {
     fn current(row: &Agent, now: u64, lane: Lane) -> Option<Self> {
         let cursor = row.cursor.as_ref()?;
-        if !row.active
-            || !(row.point || row.panel)
-            || now.saturating_sub(cursor.last_activity_ms) >= EXPIRE_MS
-        {
+        if !row.active || !(row.point || row.panel) || cursor.expired(now) {
             return None;
         }
         Some(Self {

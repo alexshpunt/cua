@@ -6,7 +6,7 @@
 use super::{
     fill, line,
     motion::{RevealFrame, View},
-    paint, rect, scaled, INACTIVE_OPACITY,
+    paint, rect, scaled,
 };
 use cursor_overlay::activity::{ActivityRect, HudTextWeight};
 use std::sync::Arc;
@@ -17,8 +17,8 @@ use tiny_skia::{
 
 const TEXT: [u8; 4] = [244, 247, 253, 255];
 const SECONDARY: [u8; 4] = [190, 204, 224, 255];
-const INACTIVE_TEXT: [u8; 4] = [200, 211, 229, 255];
-const INACTIVE_SECONDARY: [u8; 4] = [158, 175, 200, 255];
+const ENDED_TEXT: [u8; 4] = [200, 211, 229, 255];
+const ENDED_SECONDARY: [u8; 4] = [158, 175, 200, 255];
 const BORDER: [u8; 4] = [117, 139, 173, 174];
 const SURFACE: [u8; 3] = [15, 23, 38];
 const BODY_ALPHA: u8 = 247;
@@ -28,13 +28,12 @@ const CONTROL: [u8; 4] = [133, 158, 198, 50];
 const CONTROL_HOVER: [u8; 4] = [161, 185, 225, 96];
 const CONTROL_PRESSED: [u8; 4] = [161, 185, 225, 136];
 const SHARED: [u8; 4] = [255, 207, 135, 255];
-const SHARED_QUIET: [u8; 4] = [222, 188, 143, 255];
+const SHARED_ENDED: [u8; 4] = [222, 188, 143, 255];
 const SHARED_LABEL: &str = "Shared input";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
     Working,
-    Inactive,
     Ended,
 }
 
@@ -42,7 +41,6 @@ impl State {
     fn label(self) -> &'static str {
         match self {
             Self::Working => "Working",
-            Self::Inactive => "Inactive",
             Self::Ended => "Ended",
         }
     }
@@ -87,13 +85,9 @@ impl Row {
         if self.state == State::Working {
             self.accent
         } else {
-            self.quiet_accent()
+            let [r, g, b, _] = self.accent;
+            [r / 3 + 62, g / 3 + 70, b / 3 + 81, 180]
         }
-    }
-
-    fn quiet_accent(&self) -> [u8; 4] {
-        let [r, g, b, _] = self.accent;
-        [r / 3 + 62, g / 3 + 70, b / 3 + 81, 180]
     }
 }
 
@@ -498,7 +492,6 @@ pub(super) struct List {
     pub rows: Vec<Row>,
     pub hidden: usize,
     pub working: usize,
-    pub inactive: usize,
     pub ended: usize,
 }
 
@@ -616,10 +609,7 @@ impl List {
             s(16),
             TEXT,
         );
-        let summary = format!(
-            "{} working · {} inactive · {} ended",
-            self.working, self.inactive, self.ended
-        );
+        let summary = format!("{} working · {} ended", self.working, self.ended);
         line(pixmap, &summary, lead, y + s(30), room, s(11), SECONDARY);
         if let Some(mut r) = self.toggle(w) {
             r.y += y;
@@ -651,7 +641,7 @@ impl List {
             let (title, detail, warning) = if row.state == State::Working {
                 (TEXT, SECONDARY, SHARED)
             } else {
-                (INACTIVE_TEXT, INACTIVE_SECONDARY, SHARED_QUIET)
+                (ENDED_TEXT, ENDED_SECONDARY, SHARED_ENDED)
             };
             let inset = s(Self::ROW_INSET);
             if let Some(r) = rect(inset, y, w - 2 * inset, s(47)) {
@@ -750,7 +740,6 @@ enum Route {
 pub(super) struct Card {
     scale: u32,
     row: Row,
-    quiet: u8,
     above: bool,
     route: Route,
     value_x: i32,
@@ -768,7 +757,6 @@ impl Card {
         work: ActivityRect,
         scale: u32,
         row: Row,
-        cursor_opacity: u8,
         thumbnail: Option<Thumbnail>,
     ) -> Option<(ActivityRect, Self)> {
         let s = |n| scaled(n, scale);
@@ -850,7 +838,6 @@ impl Card {
             Self {
                 scale,
                 row,
-                quiet: 255 - cursor_opacity.max(INACTIVE_OPACITY),
                 above,
                 route,
                 value_x,
@@ -920,17 +907,6 @@ impl Card {
         panel.foreground(pixmap, foreground, clip, [view.foreground; 2], border);
     }
 
-    fn quiet_fraction(&self) -> f32 {
-        f32::from(self.quiet) / f32::from(255 - INACTIVE_OPACITY)
-    }
-
-    fn blend(&self, base: [u8; 4], target: [u8; 4]) -> [u8; 4] {
-        let quiet = self.quiet_fraction();
-        std::array::from_fn(|i| {
-            (f32::from(base[i]) + (f32::from(target[i]) - f32::from(base[i])) * quiet).round() as u8
-        })
-    }
-
     fn paint_header(&self, pixmap: &mut Pixmap, w: i32, y: i32) {
         let s = |n| scaled(n, self.scale);
         let row = &self.row;
@@ -938,16 +914,7 @@ impl Card {
         let right = w - s(14);
         let title_size = s(13);
         let detail_size = s(11);
-        let title = self.blend(TEXT, INACTIVE_TEXT);
-        let detail = self.blend(SECONDARY, INACTIVE_SECONDARY);
-        fill(
-            pixmap,
-            s(13),
-            y + s(9),
-            s(4),
-            s(13),
-            self.blend(row.accent, row.quiet_accent()),
-        );
+        fill(pixmap, s(13), y + s(9), s(4), s(13), row.accent);
         let age_x = right_line(
             pixmap,
             &row.age_label(),
@@ -955,7 +922,7 @@ impl Card {
             y + s(8) + title_size - detail_size,
             s(68),
             detail_size,
-            detail,
+            SECONDARY,
         );
         semibold(
             pixmap,
@@ -964,7 +931,7 @@ impl Card {
             y + s(8),
             age_x - lead - s(4),
             title_size,
-            title,
+            TEXT,
         );
         line(
             pixmap,
@@ -973,7 +940,7 @@ impl Card {
             y + s(25),
             right - lead,
             detail_size,
-            detail,
+            SECONDARY,
         );
         fill(pixmap, s(14), y + s(44), w - 2 * s(14), 1, BORDER);
     }
@@ -984,9 +951,7 @@ impl Card {
         let lead = s(14);
         let size = s(11);
         let right = w - lead;
-        let primary = self.blend(TEXT, INACTIVE_TEXT);
-        let secondary = self.blend(SECONDARY, INACTIVE_SECONDARY);
-        let warning = self.blend(SHARED, SHARED_QUIET);
+        let (primary, secondary, warning) = (TEXT, SECONDARY, SHARED);
         let heading = |pixmap: &mut Pixmap, label: &str, top| {
             line(
                 pixmap,
@@ -1088,7 +1053,6 @@ impl Card {
                 0,
                 image.as_ref().as_ref(),
                 &PixmapPaint {
-                    opacity: 1.0 - 0.38 * self.quiet_fraction(),
                     quality: FilterQuality::Bilinear,
                     ..PixmapPaint::default()
                 },
