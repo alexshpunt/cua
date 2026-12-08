@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.73.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.5...cua-driver-rs-v0.73.6) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** a dropped private-worker shutdown future still kills by its deadline ([#9268](https://github.com/trycua/cua/issues/9268)) ([c5a20c2](https://github.com/trycua/cua/commit/c5a20c25d0e019df31cdeead3d0e5e825f444fc8))
+* **cua-driver:** get_guide puts the guide text in its structured result ([#9269](https://github.com/trycua/cua/issues/9269)) ([39f0f9c](https://github.com/trycua/cua/commit/39f0f9cb5501448b916bc8244787975964de88ee))
+* **cua-driver:** name the window whose AX tree holds an app's own popup ([#9271](https://github.com/trycua/cua/issues/9271)) ([31040a8](https://github.com/trycua/cua/commit/31040a874b522f4e1de29d39cdbd1bd6ad9402aa))
+
+## [0.73.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.4...cua-driver-rs-v0.73.5) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver/macos:** never open closed menus in read-only AX walks; report app_unresponsive ([#9255](https://github.com/trycua/cua/issues/9255)) ([041195c](https://github.com/trycua/cua/commit/041195c4ff9c9b193e5b356d111bb417018d3b36))
+
+## [0.73.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.3...cua-driver-rs-v0.73.4) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** accept CDP frames within the message budget ([#9252](https://github.com/trycua/cua/issues/9252)) ([438b9f0](https://github.com/trycua/cua/commit/438b9f038728bd4631c667ae8283731b2d913f65))
+
 ## [0.73.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.2...cua-driver-rs-v0.73.3) (2026-12-06)
 
 
