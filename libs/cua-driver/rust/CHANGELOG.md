@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.74.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.0...cua-driver-rs-v0.74.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** launched apps never inherit the driver's environment on macOS ([#9300](https://github.com/trycua/cua/issues/9300)) ([a8434d4](https://github.com/trycua/cua/commit/a8434d43eb2ae51cdad73212455b7bd5c144c860)), closes [#9299](https://github.com/trycua/cua/issues/9299)
+
+## [0.74.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.7...cua-driver-rs-v0.74.0) (2026-12-08)
+
+
+### Features
+
+* **cua-driver:** atomic background hover on X11 and element bounds in the Linux text tree ([#9279](https://github.com/trycua/cua/issues/9279)) ([7a25631](https://github.com/trycua/cua/commit/7a2563171b3ffc56c40cca1ffbf7a75ac555cdb3))
+
+
+### Bug Fixes
+
+* **cua-driver:** background popup set_value no longer flashes its menu over the user's window on macOS ([#9263](https://github.com/trycua/cua/issues/9263)) ([fcdf5e0](https://github.com/trycua/cua/commit/fcdf5e0fc6755e5edbba4d203352b6df566a8b50))
+
+## [0.73.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.6...cua-driver-rs-v0.73.7) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-driver:** accept an owned dialog's window_id with its owner's element tokens ([#9277](https://github.com/trycua/cua/issues/9277)) ([3452f55](https://github.com/trycua/cua/commit/3452f5566281911e77ae01d3ac6168d33db136c2))
+
 ## [0.73.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.73.5...cua-driver-rs-v0.73.6) (2026-12-08)
 
 
