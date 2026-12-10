@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.74.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.5...cua-driver-rs-v0.74.6) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** release Command before the PID-routed no-auth key-up on macOS ([#9347](https://github.com/trycua/cua/issues/9347)) ([be07890](https://github.com/trycua/cua/commit/be07890d11d526652e44af0c9a71884e8613b4e8)), closes [#7758](https://github.com/trycua/cua/issues/7758)
+
+## [0.74.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.4...cua-driver-rs-v0.74.5) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** accept Brave's setup page on Linux and run Brave in the standalone browser E2E ([#9342](https://github.com/trycua/cua/issues/9342)) ([956891d](https://github.com/trycua/cua/commit/956891d6c8b976e7bed6c5402c01c0d5dc3a93e5))
+
+## [0.74.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.3...cua-driver-rs-v0.74.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** on Windows, set_value writes native edit controls the way typing does ([#9336](https://github.com/trycua/cua/issues/9336)) ([96892e6](https://github.com/trycua/cua/commit/96892e6c6fe8e81a76be1de9444a324f8f3fefb2))
+* **cua-driver:** publish custom actions on an unlabeled group on macOS ([#9337](https://github.com/trycua/cua/issues/9337)) ([5d732ef](https://github.com/trycua/cua/commit/5d732ef5a681277b53a40c64ff95eaff57b34b12)), closes [#7714](https://github.com/trycua/cua/issues/7714)
+* **cua-driver:** refuse background key chords that would land as the bare key on Windows ([#9333](https://github.com/trycua/cua/issues/9333)) ([ea743be](https://github.com/trycua/cua/commit/ea743be5fa4fac828c1e481cf8cbccd558538c56))
+
+## [0.74.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.2...cua-driver-rs-v0.74.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep checking for a slow Chrome page tree on macOS ([#9327](https://github.com/trycua/cua/issues/9327)) ([9c2a599](https://github.com/trycua/cua/commit/9c2a599c911f55197d9937f1d9fb846cd768daf8))
+* **cua-driver:** press web popup items under a background pixel click ([#9325](https://github.com/trycua/cua/issues/9325)) ([8eecfa3](https://github.com/trycua/cua/commit/8eecfa362e6211a515c766b99ca93724b9841230)), closes [#7696](https://github.com/trycua/cua/issues/7696)
+* **cua-driver:** replace a Windows field's selection when type_text writes through ValuePattern ([#9323](https://github.com/trycua/cua/issues/9323)) ([2b77a1e](https://github.com/trycua/cua/commit/2b77a1e383dbe747e1e3ae1224c971c7eaaeacca)), closes [#7695](https://github.com/trycua/cua/issues/7695)
+
+## [0.74.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.1...cua-driver-rs-v0.74.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-driver:** a background press on a SwiftUI menu button opens the menu again ([#9311](https://github.com/trycua/cua/issues/9311)) ([32fa345](https://github.com/trycua/cua/commit/32fa345b41ffbcef72592cabe0fb54828912a57e))
+* **cua-driver:** report a declined browser prompt as browser_consent_revoked ([#7678](https://github.com/trycua/cua/issues/7678)) ([5d2948e](https://github.com/trycua/cua/commit/5d2948e2e948593dfb46b52324bfe4d17d1406cb))
+* **cua-driver:** scroll Chromium and Electron windows in the background on Windows ([#9304](https://github.com/trycua/cua/issues/9304)) ([026dcb0](https://github.com/trycua/cua/commit/026dcb0e494f5c2bf3fb54e76aeb39769451562d))
+* **cua-driver:** wait out a brief app freeze before refusing background input on macOS ([#9305](https://github.com/trycua/cua/issues/9305)) ([550e14b](https://github.com/trycua/cua/commit/550e14b6754146e6f18773c346a27c4ccd055e05))
+
 ## [0.74.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.0...cua-driver-rs-v0.74.1) (2026-12-08)
 
 
