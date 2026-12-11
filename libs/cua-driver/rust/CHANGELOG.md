@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.75.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.2...cua-driver-rs-v0.75.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cua-driver:** correct stale 20-hour cache duration in --help ([#9423](https://github.com/trycua/cua/issues/9423)) ([a416169](https://github.com/trycua/cua/commit/a4161698baafc3ed2adc965d2304e66f8a482aa8))
+* **cua-driver:** honor a run_steps step's typed window target ([#9425](https://github.com/trycua/cua/issues/9425)) ([81843c4](https://github.com/trycua/cua/commit/81843c46451edc200d0b4d8e1f846273fc59c330))
+
+## [0.75.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.1...cua-driver-rs-v0.75.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cua-driver:** reject invalid legacy screenshot dimensions ([#9411](https://github.com/trycua/cua/issues/9411)) ([9eca2fc](https://github.com/trycua/cua/commit/9eca2fccf89f129d9c016319a10e401eedefa2eb))
+
+## [0.75.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.0...cua-driver-rs-v0.75.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** correlate Sway windows with their AT-SPI top-level ([#9407](https://github.com/trycua/cua/issues/9407)) ([8ebb091](https://github.com/trycua/cua/commit/8ebb0917008fc8a857d65aab31d6368b13aa49f8))
+
+## [0.75.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.10...cua-driver-rs-v0.75.0) (2026-12-10)
+
+
+### Features
+
+* **cua-driver:** dock the macOS permission guide under System Settings ([#9393](https://github.com/trycua/cua/issues/9393)) ([de250c5](https://github.com/trycua/cua/commit/de250c5a246ef3f92d1971db31a0ad25bdbd66e1))
+
+
+### Bug Fixes
+
+* **cua-driver:** report session owner conflicts on start_session ([#9400](https://github.com/trycua/cua/issues/9400)) ([cc2a28d](https://github.com/trycua/cua/commit/cc2a28d096bf4ab8cb3f187dc5d56ddfc9de2e80))
+
+## [0.74.10](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.9...cua-driver-rs-v0.74.10) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** deliver desktop input on the empty cua-compositor desktop ([#9381](https://github.com/trycua/cua/issues/9381)) ([ce4afa6](https://github.com/trycua/cua/commit/ce4afa6b90ff7a9360ff28aaa98f4367232c7ca9))
+* **cua-driver:** do not count an unapplied AX insert as typed when the field already holds the text ([#9380](https://github.com/trycua/cua/issues/9380)) ([80ad95f](https://github.com/trycua/cua/commit/80ad95ff29567a2669006f2e8ac374b70ea2514d))
+
+## [0.74.9](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.8...cua-driver-rs-v0.74.9) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** add a native Hyprland check for user-admitted Qt 6 apps ([#9371](https://github.com/trycua/cua/issues/9371)) ([07a9dc0](https://github.com/trycua/cua/commit/07a9dc0f3c5ee3b38cd1129e6753e830517d8f00)), closes [#7870](https://github.com/trycua/cua/issues/7870)
+
+## [0.74.8](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.7...cua-driver-rs-v0.74.8) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** give the macOS app icon transparent corners ([#9360](https://github.com/trycua/cua/issues/9360)) ([b708cf1](https://github.com/trycua/cua/commit/b708cf11e72d9222d00b795e7fb1965790e613c6))
+* **cua-driver:** reject invalid delegated CLI arguments ([#9362](https://github.com/trycua/cua/issues/9362)) ([528177e](https://github.com/trycua/cua/commit/528177e4d61238f3b0a6df21c9dc5c2c961f10c2))
+
+## [0.74.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.6...cua-driver-rs-v0.74.7) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-driver:** name the cause when a browser window's geometry correlation is lost ([#9354](https://github.com/trycua/cua/issues/9354)) ([451c87b](https://github.com/trycua/cua/commit/451c87b17bbd02010ed3f964e2167e563a92baac))
+* **cua-driver:** skip UIA SetFocus on an already focused element before Windows foreground keyboard input ([#9355](https://github.com/trycua/cua/issues/9355)) ([7d42fbf](https://github.com/trycua/cua/commit/7d42fbff476184405c93d0beef1b125f57297613)), closes [#8722](https://github.com/trycua/cua/issues/8722)
+
 ## [0.74.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.74.5...cua-driver-rs-v0.74.6) (2026-12-09)
 
 
