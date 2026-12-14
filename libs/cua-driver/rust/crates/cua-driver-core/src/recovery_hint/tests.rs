@@ -60,6 +60,33 @@ fn every_covered_code_has_a_short_non_empty_hint() {
 }
 
 #[test]
+fn foreign_process_termination_denial_names_the_routes_that_work() {
+    let seed = window_seed();
+    for value in [
+        json!({"code": "foreign_process_termination_denied"}),
+        json!({"status": "refused", "refusal": {"code": "foreign_process_termination_denied", "message": "m"}}),
+    ] {
+        let hint = hint_for("kill_app", &seed, true, value);
+        assert!(
+            hint.hint.contains("session label") && hint.hint.contains("none if it used none"),
+            "must name the session-label retry, including the sessionless launch: {}",
+            hint.hint
+        );
+        assert!(
+            hint.hint.contains("invoke_menu") && hint.hint.contains("cooperatively"),
+            "must name the cooperative quit route: {}",
+            hint.hint
+        );
+        assert!(
+            !hint.hint.contains("ask them to allow it"),
+            "permission rules cannot allow this: {}",
+            hint.hint
+        );
+        assert!(hint.hint.chars().count() <= MAX_HINT_CHARS, "{}", hint.hint);
+    }
+}
+
+#[test]
 fn every_hint_variant_stays_within_the_length_limit() {
     let seed = window_seed();
     let variants = [
@@ -664,6 +691,29 @@ fn rebinding_a_browser_needs_the_native_window() {
         json!({"status": "refused", "refusal": {"code": "browser_binding_stale", "message": "m"}}),
     );
     assert!(without.next_call.is_none());
+}
+
+#[test]
+fn a_stale_binding_names_a_driver_restart_as_well_as_a_changed_window() {
+    let hint = hint_for(
+        "browser_click",
+        &Seed::default(),
+        false,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_binding_stale",
+            "message": "target bt-x is not a live binding in this session — re-run get_browser_state with pid + window_id",
+        }}),
+    );
+    assert!(
+        hint.hint.contains("driver may have restarted"),
+        "{}",
+        hint.hint
+    );
+    assert!(
+        hint.hint.contains("window may have changed"),
+        "{}",
+        hint.hint
+    );
 }
 
 #[test]
