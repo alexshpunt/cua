@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.79.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.2...cua-driver-rs-v0.79.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** activate Chromium radios and scroll page controls by element on Linux ([#9850](https://github.com/trycua/cua/issues/9850)) ([c099751](https://github.com/trycua/cua/commit/c09975187f107d689d60f28a45f023bca5736edd))
+
+## [0.79.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.1...cua-driver-rs-v0.79.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** project degraded Win32 dialog controls and read Edit values ([#9849](https://github.com/trycua/cua/issues/9849)) ([2d6f895](https://github.com/trycua/cua/commit/2d6f8959b9f5500d452c023c265fcbbc4c766a78))
+
+## [0.79.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.0...cua-driver-rs-v0.79.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **platform-linux:** corroborate residual overlay pixels against earlier backdrops ([#9839](https://github.com/trycua/cua/issues/9839)) ([62cbf17](https://github.com/trycua/cua/commit/62cbf174d7d79b8fce8c684a7a80cadbe3a3b2fb))
+
+## [0.79.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.1...cua-driver-rs-v0.79.0) (2026-12-19)
+
+
+### Features
+
+* **cua-driver:** unify local daemon transport with two-lane control stream and shared-memory frame ring ([#9829](https://github.com/trycua/cua/issues/9829)) ([00a34d0](https://github.com/trycua/cua/commit/00a34d0baf6a56c460b29d846f3fdcb7a6a5f2c5))
+
+## [0.78.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.0...cua-driver-rs-v0.78.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** fall back to GetRole when GetRoleName is unavailable ([#9803](https://github.com/trycua/cua/issues/9803)) ([3136fce](https://github.com/trycua/cua/commit/3136fce66b406ef71c8ec413abec2c6dd7426c64))
+
+## [0.78.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.2...cua-driver-rs-v0.78.0) (2026-12-19)
+
+
+### Features
+
+* **cua-driver:** add native Umbriel Wayland IPC backend ([#9797](https://github.com/trycua/cua/issues/9797)) ([bda3263](https://github.com/trycua/cua/commit/bda32634a9df85edbc999293346068c464d41eab))
+
+## [0.77.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.1...cua-driver-rs-v0.77.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** let the display sleep after an MCP client connects or disconnects ([#9783](https://github.com/trycua/cua/issues/9783)) ([eb75eac](https://github.com/trycua/cua/commit/eb75eac9c3e21ed17f6fd1c0fe46e308a9fe24d3))
+* **cua-driver:** report the rendered Windows cursor position after clicks ([#9793](https://github.com/trycua/cua/issues/9793)) ([2eff566](https://github.com/trycua/cua/commit/2eff566f1ead6d58931e24b78fa8125be1902391))
+
+## [0.77.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.0...cua-driver-rs-v0.77.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** stop background actions from closing macOS Electron apps ([#9792](https://github.com/trycua/cua/issues/9792)) ([2ccb46b](https://github.com/trycua/cua/commit/2ccb46b4acd91ca42ed809191d7228e456fa2819))
+
+
+### Performance Improvements
+
+* **cua-driver:** unify post-action observation across batches and live sessions, and add real-time agent docs ([#9785](https://github.com/trycua/cua/issues/9785)) ([6c50fff](https://github.com/trycua/cua/commit/6c50ffff18552610b693ec8f59d7173642fa7ab8))
+
 ## [0.77.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.8...cua-driver-rs-v0.77.0) (2026-12-18)
 
 
