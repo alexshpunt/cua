@@ -67,6 +67,32 @@ fn element_click_placement(
     }
 }
 
+async fn reveal_element_click_placement(
+    state: &ToolState,
+    cursor_id: &str,
+    placement: Option<(u64, f64, f64)>,
+    observed_bounds: Option<(i32, i32, u32, u32)>,
+) {
+    let Some((xid, sx, sy)) = placement else {
+        return;
+    };
+    if xid != 0 {
+        crate::overlay::send_command_for(
+            cursor_id.to_owned(),
+            cursor_overlay::OverlayCommand::PinAbove(xid),
+        );
+    }
+    reveal_pointer_action_target_for(
+        state,
+        cursor_id,
+        sx,
+        sy,
+        true,
+        frame_target_rect(observed_bounds, sx, sy),
+    )
+    .await;
+}
+
 #[cfg(test)]
 mod token_window_scope_tests {
     use super::{element_click_placement, stale_observed_element, token_element_for};
@@ -117,6 +143,7 @@ mod token_window_scope_tests {
             name: None,
             value: None,
             checked: None,
+            expanded: None,
             enabled: Some(true),
             selected: None,
             focused: None,
@@ -229,6 +256,149 @@ mod token_window_scope_tests {
     }
 }
 
+#[cfg(test)]
+mod element_click_cursor_tests {
+    use super::super::cursor_tools::GetAgentCursorStateV2Tool;
+    use super::{
+        element_click_placement, element_screen_center, frame_target_rect,
+        reveal_element_click_placement, ToolState,
+    };
+    use crate::atspi::snapshot::CachedElement;
+    use crate::atspi::{AtspiIdentity, TokenElement, WindowProof};
+    use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
+    use cua_driver_core::cursor_hook::{set_cursor_hook_fn, CursorHookEvent};
+    use cua_driver_core::tool::Tool;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    fn token_with_bounds(bounds: Option<(i32, i32, u32, u32)>) -> TokenElement {
+        TokenElement::new(
+            10,
+            CachedElement {
+                key: 10,
+                identity: AtspiIdentity {
+                    bus_name: ":1.42".into(),
+                    path: "/button/9".into(),
+                    frame_bus_name: ":1.42".into(),
+                    frame_path: "/frame".into(),
+                },
+                object_ref: None,
+                role: "button".into(),
+                disabled: false,
+                in_web_content: false,
+                bounds,
+            },
+            WindowProof::Proven,
+        )
+    }
+
+    #[tokio::test]
+    async fn element_click_placement_updates_cursor_and_skips_empty_bounds() {
+        const CHILD: &str = "CUA_TEST_CLICK_ELEMENT_CURSOR";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::click::element_click_cursor_tests::element_click_placement_updates_cursor_and_skips_empty_bounds",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        let events: Arc<Mutex<Vec<CursorHookEvent>>> = Arc::default();
+        let sink = events.clone();
+        assert!(
+            set_cursor_hook_fn(move |event| sink.lock().unwrap().push(event)),
+            "isolated child process owns the cursor hook"
+        );
+
+        let state = ToolState::new();
+        let state_tool = GetAgentCursorStateV2Tool {
+            state: state.clone(),
+        };
+        let session = "probe1";
+
+        // Valid cached bounds move the session cursor to the element center and
+        // emit both the move and click-pulse hook events (matching coordinate clicks).
+        let valid = token_with_bounds(Some((1528, 714, 102, 44)));
+        let center = element_screen_center(42, &valid, Some(7)).expect("valid bounds center");
+        assert_eq!(center, (1579.0, 736.0));
+        assert_eq!(
+            frame_target_rect(valid.observed.bounds, center.0, center.1),
+            Some([1528.0, 714.0, 102.0, 44.0])
+        );
+        let placement = element_click_placement(Ok((7, center.0, center.1)), Some(7))
+            .expect("valid placement does not refuse");
+        reveal_element_click_placement(&state, session, placement, valid.observed.bounds).await;
+
+        let report = state_tool.invoke(json!({ "session": session })).await;
+        assert_eq!(
+            report.structured_content.as_ref().unwrap()["position"],
+            json!({ "x": 1579.0, "y": 736.0 })
+        );
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                (
+                    recorded[0].cursor_id.as_str(),
+                    recorded[0].x,
+                    recorded[0].y,
+                    recorded[0].pressed
+                ),
+                (session, 1579.0, 736.0, false)
+            );
+            assert_eq!(
+                (
+                    recorded[1].cursor_id.as_str(),
+                    recorded[1].x,
+                    recorded[1].y,
+                    recorded[1].pressed
+                ),
+                (session, 1579.0, 736.0, true)
+            );
+        }
+
+        // Disable the cursor, then act on missing or zero-sized bounds: placement
+        // skips cleanly without refusing, moving the cursor, reviving it, or
+        // emitting cursor hook events.
+        state.cursor_registry.set_enabled(session, false);
+        for empty in [None, Some((1300, 160, 0, 44)), Some((1300, 160, 102, 0))] {
+            let token = token_with_bounds(empty);
+            let center_res = element_screen_center(42, &token, Some(7)).map(|(cx, cy)| (7, cx, cy));
+            let placement = element_click_placement(center_res, Some(7))
+                .expect("missing or empty bounds must not refuse the click");
+            assert_eq!(placement, None, "{empty:?}");
+            reveal_element_click_placement(&state, session, placement, token.observed.bounds).await;
+        }
+        let after_empty = state.cursor_registry.get(session).expect("session cursor");
+        assert_eq!(after_empty.x.zip(after_empty.y), Some((1579.0, 736.0)));
+        assert!(!after_empty.config.enabled);
+        assert_eq!(events.lock().unwrap().len(), 2);
+
+        // Linux input intentionally revives a disabled cursor once valid bounds exist.
+        let sibling = token_with_bounds(Some((1312, 714, 102, 44)));
+        let (sx, sy) = element_screen_center(42, &sibling, Some(7)).expect("sibling center");
+        reveal_element_click_placement(&state, session, Some((7, sx, sy)), sibling.observed.bounds)
+            .await;
+        let revived = state.cursor_registry.get(session).expect("session cursor");
+        assert!(revived.config.enabled);
+        assert_eq!(revived.x.zip(revived.y), Some((1363.0, 736.0)));
+
+        // Human-origin sessions remain suppressed from overlay rendering.
+        set_input_origin("human-probe", InputOrigin::Human);
+        assert!(!crate::overlay::draws_cursor("human-probe"));
+        set_input_origin("human-probe", InputOrigin::Agent);
+    }
+}
+
 /// `scope:"desktop"` alongside a pid/window target: the caller read `x,y` off
 /// `get_desktop_state` (screen pixels) but still names the window to act on.
 /// Upper bound for one AT-SPI element operation (bounds lookup / action).
@@ -294,6 +464,13 @@ fn element_click_prefers_ax(
     !has_modifiers && (!hyprland_foreground || (button == 1 && count == 1))
 }
 
+/// Whether a background element AT-SPI click runs under the X11 focus guard.
+/// Native Wayland sessions do not expose focus over X11, matching `invoke_menu`
+/// and `launch_app`.
+fn element_ax_guard_pid(foreground: bool, wayland: bool, pid: u32) -> Option<u32> {
+    (!foreground && !wayland).then_some(pid)
+}
+
 /// The token click's AT-SPI action did not finish within [`ELEMENT_AX_BUDGET`].
 /// It may still land, so the result carries no escalation: `run_steps` must
 /// not send it again before the caller has looked.
@@ -318,6 +495,80 @@ fn foreground_ax_click_unknown(pid: u32, idx: usize) -> ToolResult {
         crate::input::delivery::DeliveryMode::Foreground,
         None,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn element_ax_guard_skips_native_wayland_and_foreground() {
+    assert_eq!(element_ax_guard_pid(false, true, 42), None);
+    assert_eq!(element_ax_guard_pid(true, true, 42), None);
+    assert_eq!(element_ax_guard_pid(true, false, 42), None);
+    assert_eq!(element_ax_guard_pid(false, false, 42), Some(42));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn recoverable_element_ax_miss_preserves_dispatch_deadline() {
+    use cua_driver_core::desktop_state::{request, Dispatch, Mode, Window, Worker};
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "CUA_TEST_CLICK_RECOVERABLE_AX";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::click::recoverable_element_ax_miss_preserves_dispatch_deadline",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    request(async {
+        let target = Window { pid: 42, id: 7 };
+        let prior = Window { pid: 99, id: 11 };
+        cua_driver_core::desktop_state::spawn_blocking(move || {
+            let worker = Worker::begin(target, prior, Mode::Background, |_| Ok(())).unwrap();
+            worker.validate(|| Ok(())).unwrap();
+            let inner = worker
+                .run(|| Ok(Err::<(), _>(anyhow::anyhow!("no safe activation action"))))
+                .expect("recoverable miss must not fail the guarded worker");
+            assert!(inner.is_err());
+        })
+        .await
+        .unwrap();
+
+        assert!(Dispatch::current().check().is_ok());
+        spawn_blocking_bounded("element click", Duration::from_secs(3), move || {
+            assert!(
+                crate::interaction::operation_deadline(Duration::from_secs(3))
+                    > Instant::now() + Duration::from_secs(2)
+            );
+            let fallback = Worker::begin(target, prior, Mode::Background, |_| Ok(()))?;
+            fallback.validate(|| Ok(()))?;
+            fallback.run(|| Ok(()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        Dispatch::current().interrupt("test cleanup");
+        assert!(crate::interaction::operation_deadline(Duration::from_secs(3)) <= Instant::now());
+        let detached = tokio::task::spawn_blocking(|| {
+            crate::interaction::operation_deadline(Duration::from_secs(3))
+        })
+        .await
+        .unwrap();
+        assert!(detached > Instant::now() + Duration::from_secs(2));
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -1254,23 +1505,8 @@ impl Tool for ClickTool {
                     )
                     .await;
             }
-            if let Some((xid, sx, sy)) = placement {
-                if xid != 0 {
-                    crate::overlay::send_command_for(
-                        cursor_id.clone(),
-                        cursor_overlay::OverlayCommand::PinAbove(xid),
-                    );
-                }
-                reveal_pointer_action_target_for(
-                    &self.state,
-                    &cursor_id,
-                    sx,
-                    sy,
-                    true,
-                    frame_target_rect(observed.bounds, sx, sy),
-                )
+            reveal_element_click_placement(&self.state, &cursor_id, placement, observed.bounds)
                 .await;
-            }
 
             // Chromium can execute a genuine AT-SPI action without focus. Try
             // that route before applying its background synthetic-input gate.
@@ -1335,57 +1571,69 @@ impl Tool for ClickTool {
                 )
             {
                 let observed_for_ax = observed.clone();
-                let guard_pid = (!delivery.is_foreground()).then_some(pid);
-                let ax_result = match tokio::time::timeout(
+                let guard_pid = element_ax_guard_pid(
+                    delivery.is_foreground(),
+                    crate::wayland::is_wayland(),
+                    pid,
+                );
+                // Keep a missing AT-SPI action distinct from a guard or worker
+                // failure, matching `atspi_write`: returning a recoverable miss
+                // as `Err` from the worker body revokes `Dispatch` and collapses
+                // `operation_deadline` to `Instant::now()` for the fallback and
+                // any trailing `run_steps` observation.
+                let (ax_outcome, guard) = match tokio::time::timeout(
                     ELEMENT_AX_BUDGET,
-                    cua_driver_core::desktop_state::spawn_blocking(move || {
-                        // Background: an AT-SPI action can open a menu (GTK/VCL
-                        // grab the keyboard and activate the toplevel) or map a
-                        // dialog mutter then focuses. Snapshot, act, restore.
-                        match guard_pid {
-                            Some(pid) => crate::input::focus_guard::accessibility(
-                                pid,
-                                window_id_resolved.unwrap_or_default(),
-                                || crate::atspi::perform_action_observed(&observed_for_ax),
-                            ),
-                            None => crate::atspi::perform_action_observed(&observed_for_ax)
-                                .map(|value| (value, None)),
-                        }
+                    cua_driver_core::desktop_state::spawn_blocking(move || match guard_pid {
+                        // Background on X11/XWayland: an AT-SPI action can open
+                        // a menu (GTK/VCL grab the keyboard and activate the
+                        // toplevel) or map a dialog mutter then focuses.
+                        // Snapshot, act, restore.
+                        Some(pid) => crate::input::focus_guard::accessibility(
+                            pid,
+                            window_id_resolved.unwrap_or_default(),
+                            || Ok(crate::atspi::perform_action_observed(&observed_for_ax)),
+                        ),
+                        None => Ok((
+                            crate::atspi::perform_action_observed(&observed_for_ax),
+                            None,
+                        )),
                     }),
                 )
                 .await
                 {
-                    Ok(joined) => joined,
+                    Ok(Ok(Ok(outcome))) => outcome,
+                    Ok(Ok(Err(error))) => return input_error_result(error),
+                    Ok(Err(error)) => return ToolResult::error(format!("Task error: {error}")),
                     Err(_elapsed) => return element_ax_timeout(idx),
                 };
-                if let Ok(Ok(((_action, suspected_noop, unacknowledged), guard))) = ax_result {
-                    let mut structured = json!({
-                        "path": "ax",
-                        "verified": false,
-                        "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
-                    });
-                    if suspected_noop {
-                        structured["escalation"] = non_ax_escalation();
-                    } else if unacknowledged {
-                        structured["note"] = json!(
-                            "no acknowledgement received for the doAction call within the \
-                             AT-SPI timeout; its effect is unknown"
-                        );
+                match ax_outcome {
+                    Ok((_action, suspected_noop, unacknowledged)) => {
+                        let mut structured = json!({
+                            "path": "ax",
+                            "verified": false,
+                            "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
+                        });
+                        if suspected_noop {
+                            structured["escalation"] = non_ax_escalation();
+                        } else if unacknowledged {
+                            structured["note"] = json!(
+                                "no acknowledgement received for the doAction call within the \
+                                 AT-SPI timeout; its effect is unknown"
+                            );
+                        }
+                        return note_action_still_running(
+                            attach_focus_guard(
+                                ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
+                                    .with_structured(structured),
+                                guard.as_ref(),
+                            ),
+                            pid,
+                        )
+                        .await;
                     }
-                    return note_action_still_running(
-                        attach_focus_guard(
-                            ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
-                                .with_structured(structured),
-                            guard.as_ref(),
-                        ),
-                        pid,
-                    )
-                    .await;
-                }
-                // The observed object is gone: the snapshot is stale. Refuse
-                // rather than retarget whatever now lives at that index.
-                if let Ok(Err(error)) = &ax_result {
-                    if error.is::<crate::atspi::native::CachedElementGone>() {
+                    // The observed object is gone: the snapshot is stale. Refuse
+                    // rather than retarget whatever now lives at that index.
+                    Err(error) if error.is::<crate::atspi::native::CachedElementGone>() => {
                         return ToolResult::error(format!(
                             "AT-SPI element click failed: stale_element_token: observed \
                              AT-SPI object [{idx}] is no longer present ({error}); \
@@ -1396,22 +1644,22 @@ impl Tool for ClickTool {
                             "effect": "none",
                         }));
                     }
-                }
-                // AT-SPI errors can arrive after dispatch. Do not introduce a
-                // primary-seat replay when its semantic outcome is uncertain.
-                if foreground_hyprland {
-                    return foreground_ax_click_unknown(pid, idx);
-                }
-                // A doAction that failed after it was sent may have clicked: a
-                // pointer click on top of it would click twice.
-                if let Ok(Err(error)) = &ax_result {
-                    if crate::atspi::input_may_have_landed(error) {
+                    // AT-SPI errors can arrive after dispatch. Do not introduce a
+                    // primary-seat replay when its semantic outcome is uncertain.
+                    Err(_) if foreground_hyprland => return foreground_ax_click_unknown(pid, idx),
+                    // A doAction that failed after it was sent may have clicked: a
+                    // pointer click on top of it would click twice.
+                    Err(error) if crate::atspi::input_may_have_landed(&error) => {
                         return atspi_click_outcome_unknown(
                             &format!("element [{idx}] (pid {pid})"),
                             delivery,
-                            error,
+                            &error,
                         );
                     }
+                    Err(_) => {}
+                }
+                if let Err(error) = cua_driver_core::desktop_state::Dispatch::current().check() {
+                    return input_error_result(error);
                 }
             }
             if foreground_hyprland {

@@ -123,7 +123,7 @@ fn window_timeout_schema(default: u64) -> Value {
         "default": default,
         "description": format!(
             "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
-             Linux allows 2000 ms on the first read if unset. On timeout the tree is partial \
+             Linux allows 2000 ms on the first read (4000 ms for Chromium/Electron) if unset. On timeout the tree is partial \
              (truncated:true, elements_complete:false). Raise the budget or narrow the read."
         )
     })
@@ -138,18 +138,20 @@ pub fn refresh_window_timeout(schema: &mut Value) {
     }
 }
 
-/// Shared `get_desktop_state.max_image_dimension`: an opt-in long-edge cap
-/// whose downsizing is mapped back for later desktop-scope actions
+/// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
+/// downsizing is mapped back for later desktop-scope actions
 /// (`crate::desktop_capture_scale`) and by the capture's `capture_id`.
 pub fn desktop_max_image_dimension_schema() -> Value {
     json!({
         "type": "integer",
         "minimum": 0,
         "description": "Optional long-edge cap for the returned PNG, in pixels (aspect ratio \
-            preserved). Omitted or 0 returns the full-size capture. When the cap downsizes \
-            the image, the response reports `screenshot_original_width/height`, and x/y read \
-            off it for this session's later scope:\"desktop\" actions (or passed with its \
-            `capture_id`) are mapped back to the full-size frame automatically."
+            preserved). Pass 0 for full-size native capture. When omitted, macOS uses the \
+            configured default (1366 unless changed via config), while Linux and Windows \
+            return the full-size capture. When the cap downsizes the image, the response \
+            reports `screenshot_original_width/height`, and x/y read off it for this \
+            session's later scope:\"desktop\" actions (or passed with its `capture_id`) \
+            are mapped back to the full-size frame automatically."
     })
 }
 
@@ -315,6 +317,9 @@ mod tests {
         assert_eq!(resolve_timeout_ms(Some(&json!(10_000_000))), TIMEOUT_MS_MAX);
         let schema = timeout_ms_schema();
         assert_eq!(schema["default"], TIMEOUT_MS_DEFAULT);
+        assert!(schema["description"].as_str().is_some_and(
+            |d| d.contains("2000 ms on the first read (4000 ms for Chromium/Electron)")
+        ));
         assert!(shared_schema_violations(
             "get_window_state",
             &json!({"type":"object","properties":{"timeout_ms": schema}})

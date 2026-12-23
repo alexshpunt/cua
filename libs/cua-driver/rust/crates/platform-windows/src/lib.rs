@@ -87,6 +87,11 @@ mod process_selection;
 #[cfg(any(target_os = "windows", test))]
 mod typing_turn;
 
+// Pure routing and refusal contract for untargeted background `type_text` on an
+// unfocused window; cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod unfocused_text;
+
 #[cfg(target_os = "windows")]
 pub mod win32;
 
@@ -116,10 +121,20 @@ mod browser_installation_path;
 #[cfg(any(target_os = "windows", test))]
 mod explorer_handoff;
 
+// Pure packaged-app window discovery and bounded polling loop; cfg-independent
+// so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod packaged_launch;
+
 // Pure launch-token decision and command-line quoting for isolated browsers;
 // cfg-independent so its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod browser_launch_token;
+
+// Pure foreground-guard state machine for isolated browser launches;
+// cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod browser_launch_focus;
 
 #[cfg(target_os = "windows")]
 mod browser_standard_user;

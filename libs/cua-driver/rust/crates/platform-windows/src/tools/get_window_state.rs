@@ -316,7 +316,7 @@ impl Tool for GetWindowStateTool {
                 Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). \
                 `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission \
                 bubbles can lie outside the window. Check capture_coverage. For page dialogs use \
-                browser_dialog. After an ineffective action, use a fresh get_desktop_state only if \
+                browser_cdp with Page.handleJavaScriptDialog. After an ineffective action, use a fresh get_desktop_state only if \
                 authorized for desktop input, then verify with another desktop snapshot.".into(),
             input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid","window_id"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
@@ -529,17 +529,21 @@ impl Tool for GetWindowStateTool {
             // upstream agents saw an empty response with no signal.
             let mut frame = None;
             let (screenshot, screenshot_err, composited) = if do_shot {
-                match crate::capture::screenshot_window_bytes_with_source(hwnd) {
+                match crate::capture::screenshot_window_image_with_source(hwnd) {
                     Ok((raw, source, geometry)) => {
-                        let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+                        let (native_w, native_h) = raw.dimensions()?;
                         // Preserve the exact source crop. DWM can inset both
                         // edges, and another HWND read can race a resize.
                         frame = geometry.filter(|g| {
                             u32::try_from(g.width) == Ok(native_w)
                                 && u32::try_from(g.height) == Ok(native_h)
                         });
-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        // Resize and encode once from the raw pixels instead of
+                        // encoding a full-size PNG, decoding it, and re-encoding.
+                        let (png, w, h) = raw.encode(
+                            max_dim,
+                            cua_driver_core::image_utils::ScreenshotEncoding::Png,
+                        )?;
                         // `screenshot_out_file` set (any mode) → write to disk and
                         // surface the path, never embed bytes. Otherwise (vision,
                         // no out_file) → embed base64.

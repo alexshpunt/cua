@@ -1167,8 +1167,8 @@ where
     }
 
     let set_focus = set_focus();
-    // Stay below DesktopState's 250 ms idle handback cap while waiting for UIA
-    // `SetFocus` so a fallback click can still execute under the active loan.
+    // the idle clock pauses while this worker is busy. The 2 s borrow cap
+    // still bounds this wait and the fallback click.
     if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(180)) {
         return Ok(());
     }
@@ -1303,15 +1303,15 @@ fn winui3_uia_multi_invoke(
     outcome
 }
 
-/// WinUI3 background gesture resolution, shared by click / double_click /
-/// right_click / drag. For a WinUI3 (`WinUIDesktopWin32WindowClass`) target:
+/// WinUI3 background click resolution, shared by click / double_click /
+/// right_click. For a WinUI3 (`WinUIDesktopWin32WindowClass`) target:
 ///
 ///  - **double-click (left)** on a cached InvokePattern element → a double UIA
 ///    Invoke (lands + holds the no-foreground contract; see
 ///    [`winui3_uia_multi_invoke`]).
 ///  - **everything else** — right/middle click, double-click without an
-///    invokable cached element, any drag — cannot both land AND hold the
-///    contract on WinUI3: UIA has no right-click/drag analogue, the content
+///    invokable cached element — cannot both land AND hold the
+///    contract on WinUI3: UIA has no right-click analogue, the content
 ///    island ignores posted `WM_*BUTTON`, and the pointer injector
 ///    click-activates the frame. So we return the structured
 ///    `background_unavailable` error (the honest result — the caller can retry
@@ -1391,6 +1391,17 @@ pub fn build_registry_with_provider(
     }
     r.set_window_identity_resolver(Arc::new(|pid, window_id| {
         crate::win32::hosted_app_pid(u32::try_from(pid).ok()?, window_id).map(i64::from)
+    }));
+    // Snapshot running PIDs directly from ToolHelp so `launch_app` ownership
+    // tracking does not trigger `list_apps`'s uncached Start Menu and WinRT
+    // package catalog scan on every launch (#9740). Fail closed (`None`) if
+    // the snapshot returns no processes.
+    r.set_running_pids_resolver(Arc::new(|| {
+        let pids: std::collections::BTreeSet<i64> = crate::win32::list_processes()
+            .into_iter()
+            .filter_map(|p| (p.pid != 0).then_some(i64::from(p.pid)))
+            .collect();
+        (!pids.is_empty()).then_some(pids)
     }));
     let cursor_outcome_reader = {
         let cursor_registry = state.cursor_registry.clone();
@@ -1609,9 +1620,7 @@ pub fn build_registry_with_provider(
         std::sync::Arc::new(super::page::WindowsPageBackend::new()),
     )));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform),
         r.approval_broker(),
         r.protected_resource_ownership(),
     );
