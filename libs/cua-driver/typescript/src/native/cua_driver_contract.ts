@@ -2641,6 +2641,38 @@ const FfiConverterTypeDesktopActivityLastAction = (() => {
     return new FFIConverter();
 })();
 
+export enum DesktopActivityMarkKind {
+    Act,
+    Look,
+    Wait
+}
+
+const FfiConverterTypeDesktopActivityMarkKind = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = DesktopActivityMarkKind;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return DesktopActivityMarkKind.Act;
+                case 2: return DesktopActivityMarkKind.Look;
+                case 3: return DesktopActivityMarkKind.Wait;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case DesktopActivityMarkKind.Act: return ordinalConverter.write(1, into);
+                case DesktopActivityMarkKind.Look: return ordinalConverter.write(2, into);
+                case DesktopActivityMarkKind.Wait: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
 export type DesktopActivityWindow = {
     windowId: bigint,
     pid: number,
@@ -2682,6 +2714,209 @@ const FfiConverterTypeDesktopActivityWindow = (() => {
             return FfiConverterUInt64.allocationSize(value.windowId) +
              FfiConverterUInt32.allocationSize(value.pid) +
              FfiConverterString.allocationSize(value.identity);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * Physical screen pixels. Presentation only, never input authority.
+ */
+export type DesktopActivityRect = {
+    x: number,
+    y: number,
+    width: number,
+    height: number
+}
+
+/**
+ * Generated factory for {@link DesktopActivityRect} record objects.
+ */
+export const DesktopActivityRect = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<DesktopActivityRect, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<DesktopActivityRect>,
+    });
+})();
+
+const FfiConverterTypeDesktopActivityRect = (() => {
+    type TypeName = DesktopActivityRect;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                x: FfiConverterInt32.read(from),
+                y: FfiConverterInt32.read(from),
+                width: FfiConverterUInt32.read(from),
+                height: FfiConverterUInt32.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterInt32.write(value.x, into);
+            FfiConverterInt32.write(value.y, into);
+            FfiConverterUInt32.write(value.width, into);
+            FfiConverterUInt32.write(value.height, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterInt32.allocationSize(value.x) +
+             FfiConverterInt32.allocationSize(value.y) +
+             FfiConverterUInt32.allocationSize(value.width) +
+             FfiConverterUInt32.allocationSize(value.height);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * A physical screen pixel. Presentation only, never input authority.
+ */
+export type DesktopActivityPoint = {
+    x: number,
+    y: number
+}
+
+/**
+ * Generated factory for {@link DesktopActivityPoint} record objects.
+ */
+export const DesktopActivityPoint = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<DesktopActivityPoint, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<DesktopActivityPoint>,
+    });
+})();
+
+const FfiConverterTypeDesktopActivityPoint = (() => {
+    type TypeName = DesktopActivityPoint;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                x: FfiConverterInt32.read(from),
+                y: FfiConverterInt32.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterInt32.write(value.x, into);
+            FfiConverterInt32.write(value.y, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterInt32.allocationSize(value.x) +
+             FfiConverterInt32.allocationSize(value.y);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * One visible step of an agent. Kept in memory only, never in a snapshot or a log.
+ */
+export type DesktopActivityMark = {
+    kind: DesktopActivityMarkKind,
+    /**
+     * What the agent does, such as `Click "Save"`. No typed secrets.
+     */
+    label: string,
+    window?: DesktopActivityWindow,
+    /**
+     * Short public name of the window, such as its application.
+     */
+    windowName?: string,
+    /**
+     * Window bounds of the observation that the element rectangle comes from.
+     */
+    windowRect?: DesktopActivityRect,
+    /**
+     * Element the step concerns.
+     */
+    rect?: DesktopActivityRect,
+    /**
+     * Point of a step by coordinates.
+     */
+    point?: DesktopActivityPoint,
+    /**
+     * Bounds of the display that the agent reads.
+     */
+    display?: DesktopActivityRect,
+    /**
+     * Show a short ring at the target.
+     */
+    ripple: boolean,
+    /**
+     * `rect` and `point` are physical pixels from the top-left of the web page
+     * area of a browser window, which the driver locates itself.
+     */
+    viewport: boolean
+}
+
+/**
+ * Generated factory for {@link DesktopActivityMark} record objects.
+ */
+export const DesktopActivityMark = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<DesktopActivityMark, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<DesktopActivityMark>,
+    });
+})();
+
+const FfiConverterTypeDesktopActivityMark = (() => {
+    type TypeName = DesktopActivityMark;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                kind: FfiConverterTypeDesktopActivityMarkKind.read(from),
+                label: FfiConverterString.read(from),
+                window: FfiConverterOptionalTypeDesktopActivityWindow.read(from),
+                windowName: FfiConverterOptionalString.read(from),
+                windowRect: FfiConverterOptionalTypeDesktopActivityRect.read(from),
+                rect: FfiConverterOptionalTypeDesktopActivityRect.read(from),
+                point: FfiConverterOptionalTypeDesktopActivityPoint.read(from),
+                display: FfiConverterOptionalTypeDesktopActivityRect.read(from),
+                ripple: FfiConverterBool.read(from),
+                viewport: FfiConverterBool.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterTypeDesktopActivityMarkKind.write(value.kind, into);
+            FfiConverterString.write(value.label, into);
+            FfiConverterOptionalTypeDesktopActivityWindow.write(value.window, into);
+            FfiConverterOptionalString.write(value.windowName, into);
+            FfiConverterOptionalTypeDesktopActivityRect.write(value.windowRect, into);
+            FfiConverterOptionalTypeDesktopActivityRect.write(value.rect, into);
+            FfiConverterOptionalTypeDesktopActivityPoint.write(value.point, into);
+            FfiConverterOptionalTypeDesktopActivityRect.write(value.display, into);
+            FfiConverterBool.write(value.ripple, into);
+            FfiConverterBool.write(value.viewport, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterTypeDesktopActivityMarkKind.allocationSize(value.kind) +
+             FfiConverterString.allocationSize(value.label) +
+             FfiConverterOptionalTypeDesktopActivityWindow.allocationSize(value.window) +
+             FfiConverterOptionalString.allocationSize(value.windowName) +
+             FfiConverterOptionalTypeDesktopActivityRect.allocationSize(value.windowRect) +
+             FfiConverterOptionalTypeDesktopActivityRect.allocationSize(value.rect) +
+             FfiConverterOptionalTypeDesktopActivityPoint.allocationSize(value.point) +
+             FfiConverterOptionalTypeDesktopActivityRect.allocationSize(value.display) +
+             FfiConverterBool.allocationSize(value.ripple) +
+             FfiConverterBool.allocationSize(value.viewport);
 
         }
     };
@@ -9046,6 +9281,50 @@ const FfiConverterTypeDesktopActivityLocation = (() => {
     return new FFIConverter();
 })();
 
+export enum DesktopActivityMarkResult {
+    Done,
+    Seen,
+    Verified,
+    NotMet,
+    Refused,
+    Unknown,
+    Stopped
+}
+
+const FfiConverterTypeDesktopActivityMarkResult = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = DesktopActivityMarkResult;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return DesktopActivityMarkResult.Done;
+                case 2: return DesktopActivityMarkResult.Seen;
+                case 3: return DesktopActivityMarkResult.Verified;
+                case 4: return DesktopActivityMarkResult.NotMet;
+                case 5: return DesktopActivityMarkResult.Refused;
+                case 6: return DesktopActivityMarkResult.Unknown;
+                case 7: return DesktopActivityMarkResult.Stopped;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case DesktopActivityMarkResult.Done: return ordinalConverter.write(1, into);
+                case DesktopActivityMarkResult.Seen: return ordinalConverter.write(2, into);
+                case DesktopActivityMarkResult.Verified: return ordinalConverter.write(3, into);
+                case DesktopActivityMarkResult.NotMet: return ordinalConverter.write(4, into);
+                case DesktopActivityMarkResult.Refused: return ordinalConverter.write(5, into);
+                case DesktopActivityMarkResult.Unknown: return ordinalConverter.write(6, into);
+                case DesktopActivityMarkResult.Stopped: return ordinalConverter.write(7, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
 
 // Enum: DesktopActivityInput
 export enum DesktopActivityInput_Tags {
@@ -9056,7 +9335,9 @@ export enum DesktopActivityInput_Tags {
     PreviewUpdate = "PreviewUpdate",
     End = "End",
     ActionStart = "ActionStart",
-    ActionEnd = "ActionEnd"
+    ActionEnd = "ActionEnd",
+    MarkStart = "MarkStart",
+    MarkEnd = "MarkEnd"
 }
 /**
  * Metadata for the calling transport's desktop activity. No input is sent by this tool.
@@ -9311,6 +9592,74 @@ inner: {id: bigint; outcome: DesktopActivityOutcome }): ActionEnd_ {
 
     }
 
+    type MarkStart__interface = {
+        tag: DesktopActivityInput_Tags.MarkStart;
+        inner:
+Readonly<{generation: bigint; id: bigint; mark: DesktopActivityMark}>
+    };
+    /**
+     * Show where the agent acts or looks, before the call is dispatched.
+     */
+    class MarkStart_ extends UniffiEnum implements MarkStart__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "DesktopActivityInput";
+        readonly tag = DesktopActivityInput_Tags.MarkStart;
+        readonly inner:
+Readonly<{generation: bigint; id: bigint; mark: DesktopActivityMark}>;
+        constructor(
+inner: {generation: bigint; id: bigint; mark: DesktopActivityMark }) {
+            super("DesktopActivityInput", "MarkStart");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {generation: bigint; id: bigint; mark: DesktopActivityMark }): MarkStart_ {
+            return new MarkStart_(inner);
+        }
+
+        static instanceOf(obj: any): obj is MarkStart_ {
+            return obj.tag === DesktopActivityInput_Tags.MarkStart;
+        }
+
+    }
+
+    type MarkEnd__interface = {
+        tag: DesktopActivityInput_Tags.MarkEnd;
+        inner:
+Readonly<{generation: bigint; id: bigint; result: DesktopActivityMarkResult; finalLabel?: string}>
+    };
+    /**
+     * Close a mark with its result. A refused or unknown call keeps the mark on screen.
+     */
+    class MarkEnd_ extends UniffiEnum implements MarkEnd__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "DesktopActivityInput";
+        readonly tag = DesktopActivityInput_Tags.MarkEnd;
+        readonly inner:
+Readonly<{generation: bigint; id: bigint; result: DesktopActivityMarkResult; finalLabel?: string}>;
+        constructor(
+inner: {generation: bigint; id: bigint; result: DesktopActivityMarkResult; finalLabel?: string }) {
+            super("DesktopActivityInput", "MarkEnd");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {generation: bigint; id: bigint; result: DesktopActivityMarkResult; finalLabel?: string }): MarkEnd_ {
+            return new MarkEnd_(inner);
+        }
+
+        static instanceOf(obj: any): obj is MarkEnd_ {
+            return obj.tag === DesktopActivityInput_Tags.MarkEnd;
+        }
+
+    }
+
     function instanceOf(obj: any): obj is DesktopActivityInput {
         return obj[uniffiTypeNameSymbol] === "DesktopActivityInput";
     }
@@ -9324,7 +9673,9 @@ inner: {id: bigint; outcome: DesktopActivityOutcome }): ActionEnd_ {
   PreviewUpdate: PreviewUpdate_,
   End: End_,
   ActionStart: ActionStart_,
-  ActionEnd: ActionEnd_
+  ActionEnd: ActionEnd_,
+  MarkStart: MarkStart_,
+  MarkEnd: MarkEnd_
     });
 
 })();
@@ -9332,7 +9683,7 @@ inner: {id: bigint; outcome: DesktopActivityOutcome }): ActionEnd_ {
  * Metadata for the calling transport's desktop activity. No input is sent by this tool.
  */
 export type DesktopActivityInput = InstanceType<
-    typeof DesktopActivityInput['Configure' | 'Begin' | 'StatusUpdate' | 'ClearStatus' | 'PreviewUpdate' | 'End' | 'ActionStart' | 'ActionEnd']
+    typeof DesktopActivityInput['Configure' | 'Begin' | 'StatusUpdate' | 'ClearStatus' | 'PreviewUpdate' | 'End' | 'ActionStart' | 'ActionEnd' | 'MarkStart' | 'MarkEnd']
 >;
 
 // FfiConverter for enum DesktopActivityInput
@@ -9350,6 +9701,8 @@ const FfiConverterTypeDesktopActivityInput = (() => {
                 case 6: return new DesktopActivityInput.End({outcome: FfiConverterTypeDesktopActivityOutcome.read(from) });
                 case 7: return new DesktopActivityInput.ActionStart({id: FfiConverterUInt64.read(from), kind: FfiConverterTypeDesktopActivityKind.read(from), location: FfiConverterTypeDesktopActivityLocation.read(from), window: FfiConverterOptionalTypeDesktopActivityWindow.read(from), delivery: FfiConverterOptionalTypeDesktopActivityDelivery.read(from) });
                 case 8: return new DesktopActivityInput.ActionEnd({id: FfiConverterUInt64.read(from), outcome: FfiConverterTypeDesktopActivityOutcome.read(from) });
+                case 9: return new DesktopActivityInput.MarkStart({generation: FfiConverterUInt64.read(from), id: FfiConverterUInt64.read(from), mark: FfiConverterTypeDesktopActivityMark.read(from) });
+                case 10: return new DesktopActivityInput.MarkEnd({generation: FfiConverterUInt64.read(from), id: FfiConverterUInt64.read(from), result: FfiConverterTypeDesktopActivityMarkResult.read(from), finalLabel: FfiConverterOptionalString.read(from) });
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -9420,6 +9773,23 @@ const FfiConverterTypeDesktopActivityInput = (() => {
                     const inner = value.inner;
                     FfiConverterUInt64.write(inner.id, into);
                     FfiConverterTypeDesktopActivityOutcome.write(inner.outcome, into);
+                    return;
+                }
+                case DesktopActivityInput_Tags.MarkStart: {
+                    ordinalConverter.write(9, into);
+                    const inner = value.inner;
+                    FfiConverterUInt64.write(inner.generation, into);
+                    FfiConverterUInt64.write(inner.id, into);
+                    FfiConverterTypeDesktopActivityMark.write(inner.mark, into);
+                    return;
+                }
+                case DesktopActivityInput_Tags.MarkEnd: {
+                    ordinalConverter.write(10, into);
+                    const inner = value.inner;
+                    FfiConverterUInt64.write(inner.generation, into);
+                    FfiConverterUInt64.write(inner.id, into);
+                    FfiConverterTypeDesktopActivityMarkResult.write(inner.result, into);
+                    FfiConverterOptionalString.write(inner.finalLabel, into);
                     return;
                 }
                 default:
@@ -9494,6 +9864,23 @@ const FfiConverterTypeDesktopActivityInput = (() => {
                     let size = ordinalConverter.allocationSize(8);
                     size += FfiConverterUInt64.allocationSize(inner.id);
                     size += FfiConverterTypeDesktopActivityOutcome.allocationSize(inner.outcome);
+                    return size;
+                }
+                case DesktopActivityInput_Tags.MarkStart: {
+                    const inner = value.inner;
+                    let size = ordinalConverter.allocationSize(9);
+                    size += FfiConverterUInt64.allocationSize(inner.generation);
+                    size += FfiConverterUInt64.allocationSize(inner.id);
+                    size += FfiConverterTypeDesktopActivityMark.allocationSize(inner.mark);
+                    return size;
+                }
+                case DesktopActivityInput_Tags.MarkEnd: {
+                    const inner = value.inner;
+                    let size = ordinalConverter.allocationSize(10);
+                    size += FfiConverterUInt64.allocationSize(inner.generation);
+                    size += FfiConverterUInt64.allocationSize(inner.id);
+                    size += FfiConverterTypeDesktopActivityMarkResult.allocationSize(inner.result);
+                    size += FfiConverterOptionalString.allocationSize(inner.finalLabel);
                     return size;
                 }
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
@@ -9588,6 +9975,15 @@ const FfiConverterOptionalTypeCursorMotionEffectsOutput = new FfiConverterOption
 
 // FfiConverter for CursorMotionEffects | undefined
 const FfiConverterOptionalTypeCursorMotionEffects = new FfiConverterOptional(FfiConverterTypeCursorMotionEffects);
+
+// FfiConverter for DesktopActivityWindow | undefined
+const FfiConverterOptionalTypeDesktopActivityWindow = new FfiConverterOptional(FfiConverterTypeDesktopActivityWindow);
+
+// FfiConverter for DesktopActivityRect | undefined
+const FfiConverterOptionalTypeDesktopActivityRect = new FfiConverterOptional(FfiConverterTypeDesktopActivityRect);
+
+// FfiConverter for DesktopActivityPoint | undefined
+const FfiConverterOptionalTypeDesktopActivityPoint = new FfiConverterOptional(FfiConverterTypeDesktopActivityPoint);
 
 // FfiConverter for number | undefined
 const FfiConverterOptionalInt32 = new FfiConverterOptional(FfiConverterInt32);
@@ -9736,9 +10132,6 @@ const FfiConverterOptionalTypeWindowBounds = new FfiConverterOptional(FfiConvert
 // FfiConverter for Array<SnapshotImage>
 const FfiConverterSequenceTypeSnapshotImage = new FfiConverterArray(FfiConverterTypeSnapshotImage);
 
-// FfiConverter for DesktopActivityWindow | undefined
-const FfiConverterOptionalTypeDesktopActivityWindow = new FfiConverterOptional(FfiConverterTypeDesktopActivityWindow);
-
 // FfiConverter for DesktopActivityWindowCaption | undefined
 const FfiConverterOptionalTypeDesktopActivityWindowCaption = new FfiConverterOptional(FfiConverterTypeDesktopActivityWindowCaption);
 
@@ -9827,9 +10220,14 @@ export default Object.freeze({
     FfiConverterTypeDesktopActivityKind,
     FfiConverterTypeDesktopActivityLastAction,
     FfiConverterTypeDesktopActivityLocation,
+    FfiConverterTypeDesktopActivityMark,
+    FfiConverterTypeDesktopActivityMarkKind,
+    FfiConverterTypeDesktopActivityMarkResult,
     FfiConverterTypeDesktopActivityOutcome,
+    FfiConverterTypeDesktopActivityPoint,
     FfiConverterTypeDesktopActivityPreview,
     FfiConverterTypeDesktopActivityReceipt,
+    FfiConverterTypeDesktopActivityRect,
     FfiConverterTypeDesktopActivityWindow,
     FfiConverterTypeDesktopActivityWindowCaption,
     FfiConverterTypeDesktopQueryError,

@@ -35,6 +35,12 @@
             ],
             "type": "string"
           },
+          "final_label": {
+            "description": "Label that replaces the mark's label at mark_end.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
           "generation": {
             "description": "Persistent lifecycle generation, strictly increasing between begins.",
             "maximum": 9007199254740991,
@@ -131,6 +137,76 @@
             ],
             "type": "string"
           },
+          "mark": {
+            "additionalProperties": false,
+            "description": "One visible step for mark_start: where the agent acts or looks, in physical screen pixels. Memory-only.",
+            "properties": {
+              "display": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "act",
+                  "look",
+                  "wait"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "point": {
+                "type": "object"
+              },
+              "rect": {
+                "type": "object"
+              },
+              "ripple": {
+                "type": "boolean"
+              },
+              "window": {
+                "additionalProperties": false,
+                "description": "Exact native target lifetime for a desktop action.",
+                "properties": {
+                  "identity": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "pid": {
+                    "maximum": 4294967295,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "window_id": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "window_id",
+                  "pid",
+                  "identity"
+                ],
+                "type": "object"
+              },
+              "window_name": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "window_rect": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "label"
+            ],
+            "type": "object"
+          },
           "name": {
             "description": "Public agent name without PID.",
             "maxLength": 48,
@@ -147,7 +223,9 @@
               "action_end",
               "status_update",
               "clear_status",
-              "preview_update"
+              "preview_update",
+              "mark_start",
+              "mark_end"
             ],
             "type": "string"
           },
@@ -219,6 +297,19 @@
               "data"
             ],
             "type": "object"
+          },
+          "result": {
+            "description": "Result for mark_end.",
+            "enum": [
+              "done",
+              "seen",
+              "verified",
+              "not_met",
+              "refused",
+              "unknown",
+              "stopped"
+            ],
+            "type": "string"
           },
           "sequence": {
             "description": "Strictly increasing status number within a generation.",
