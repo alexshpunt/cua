@@ -581,6 +581,7 @@ pub(super) fn target_window(window: Option<&super::Window>) -> TargetWindow {
         TargetWindow::Gone
     }
 }
+
 /// The window of a mark, and the mark placed on the desktop if it measures from a web page.
 pub(super) fn located(mark: &Mark) -> (Cow<'_, Mark>, TargetWindow) {
     let window = target_window(mark.window.as_ref());
@@ -791,7 +792,7 @@ pub(super) struct Layer {
     parts: HashMap<Key, Hud<Item>>,
     /// Back to front, as last laid out.
     order: Vec<Key>,
-    /// A ripple or a fresh mark needs the fast frame rate.
+    /// A moving ripple needs the fast frame rate.
     pub(super) animating: bool,
     /// When each mark of a row was first drawn.
     pub(super) seen: HashMap<(String, u64), u64>,
@@ -979,6 +980,21 @@ mod tests {
         assert!(strips
             .iter()
             .all(|(_, bounds, _)| inside(screens[0].bounds, *bounds)));
+    }
+
+    #[test]
+    fn an_unknown_result_shows_a_gray_box() {
+        let window = screen(0, 100).bounds;
+        let mut mark = resolved(1, Kind::Act, at(window, Some((300, 300))));
+        mark.result = Some(Outcome::Unknown);
+        let parts = scene(
+            &[subject("Ada", vec![mark])],
+            &[screen(0, 100)],
+            Vec::new(),
+            false,
+        );
+        assert!(parts.iter().any(|(_, _, item)| matches!(item,
+            Item::Box { color, .. } if *color == GRAY)));
     }
 
     #[test]

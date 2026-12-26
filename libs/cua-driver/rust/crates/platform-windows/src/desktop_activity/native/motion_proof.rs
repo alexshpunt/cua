@@ -653,6 +653,16 @@ fn a_row_click_counts_when_the_button_reads_up_before_its_up_event() {
 }
 
 #[test]
+fn reduced_motion_jumps_the_cursor() {
+    let mut cursor = super::PersistentMark::default();
+    cursor.aim(1, (0, 0), 1_000, false);
+    cursor.aim(1, (400, 300), 1_000, false);
+    assert_ne!(cursor.position(1_001), (400, 300));
+    cursor.aim(1, (800, 100), 2_000, true);
+    assert_eq!(cursor.position(2_000), (800, 100));
+}
+
+#[test]
 fn card_reversal_and_reduced_motion() {
     let mut reveal = Reveal::default();
     assert!(reveal.sample(true, 400, false) == RevealFrame::default());

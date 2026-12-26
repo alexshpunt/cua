@@ -262,8 +262,6 @@ fn unclipped(rect: DesktopActivityRect) -> ActivityRect {
     }
 }
 
-/// What a mark may draw now. `None` when nothing is certain: a position inside a
-/// window holds only while the window stays where it was observed.
 /// A web page mark measures from the page area of its browser window. Rebases it
 /// onto the desktop, or drops its element and point when there is no such area.
 pub(super) fn from_viewport(mark: &Mark, area: Option<ActivityRect>, frame: ActivityRect) -> Mark {
@@ -301,6 +299,8 @@ pub(super) fn from_viewport(mark: &Mark, area: Option<ActivityRect>, frame: Acti
     placed
 }
 
+/// What a mark may draw now. `None` when nothing is certain: a position inside a
+/// window holds only while the window stays where it was observed.
 pub(super) fn place(mark: &Mark, window: TargetWindow) -> Option<Placement> {
     let point = mark.point.map(|point| (point.x, point.y));
     match window {

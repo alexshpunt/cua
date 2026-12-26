@@ -257,7 +257,8 @@ fn desktop_activity_schema() -> Value {
                     "rect":{"type":"object"},
                     "point":{"type":"object"},
                     "display":{"type":"object"},
-                    "ripple":{"type":"boolean"}
+                    "ripple":{"type":"boolean"},
+                    "viewport":{"type":"boolean","description":"rect and point are pixels from the top-left of the web page area of the browser window."}
                 }
             },
             "result":{"type":"string","enum":["done","seen","verified","not_met","refused","unknown","stopped"],"description":"Result for mark_end."},

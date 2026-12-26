@@ -744,8 +744,7 @@ fn row_content(agent: &Agent, now: u64, private: Option<&PrivateDetails>) -> Row
                 .map_or_else(|| "Thinking".to_owned(), |mark| mark.step())
         }),
         list: private.map_or_else(Vec::new, |data| {
-            let skip = data.marks.len().saturating_sub(5);
-            data.marks[skip..]
+            data.marks
                 .iter()
                 .map(|mark| (mark.step(), mark.state()))
                 .collect()
@@ -1053,6 +1052,25 @@ impl PersistentMark {
         (lerp(self.from.0, self.to.0), lerp(self.from.1, self.to.1))
     }
 
+    /// Move towards a new destination. A new lifecycle and reduced motion jump there.
+    fn aim(&mut self, generation: u64, destination: (i32, i32), now: u64, reduced: bool) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.expanded = false;
+            self.reveal.snap(false);
+            self.pressed = false;
+            self.from = destination;
+            self.to = destination;
+        } else if reduced {
+            self.from = destination;
+            self.to = destination;
+        } else if self.to != destination {
+            self.from = self.position(now);
+            self.to = destination;
+            self.since = now;
+        }
+    }
+
     fn prepare(
         &mut self,
         row: &Agent,
@@ -1068,21 +1086,7 @@ impl PersistentMark {
     ) -> Option<MarkFrame> {
         let destination_monitor = monitor(point.position(), MONITOR_DEFAULTTONEAREST)?;
         let (destination, destination_area) = place_cursor(point, destination_monitor);
-        if self.generation != cursor.generation {
-            self.generation = cursor.generation;
-            self.expanded = false;
-            self.reveal.snap(false);
-            self.pressed = false;
-            self.from = destination;
-            self.to = destination;
-        } else if reduced {
-            self.from = destination;
-            self.to = destination;
-        } else if self.to != destination {
-            self.from = self.position(now);
-            self.to = destination;
-            self.since = now;
-        }
+        self.aim(cursor.generation, destination, now, reduced);
         let interpolated = self.position(now);
         let (position, area) = if interpolated == destination {
             (destination, destination_area)

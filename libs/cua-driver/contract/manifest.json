@@ -166,6 +166,10 @@
               "ripple": {
                 "type": "boolean"
               },
+              "viewport": {
+                "description": "rect and point are pixels from the top-left of the web page area of the browser window.",
+                "type": "boolean"
+              },
               "window": {
                 "additionalProperties": false,
                 "description": "Exact native target lifetime for a desktop action.",

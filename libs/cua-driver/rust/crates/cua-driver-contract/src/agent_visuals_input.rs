@@ -184,6 +184,8 @@ impl DesktopActivityMark {
                     || !(1..=MAX_MARK_COORDINATE).contains(&r.height)
             })
             || self.point.is_some_and(|point| !near(point.x, point.y))
+            // Page positions mean nothing without the browser window they measure from.
+            || (self.viewport && self.window.is_none())
         {
             return Err("invalid_activity_geometry");
         }
