@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Aleksandr Shpuntenko
+
 //! Refuses the test-only `recordable-marks` feature in a release-profile build.
 
 fn main() {
