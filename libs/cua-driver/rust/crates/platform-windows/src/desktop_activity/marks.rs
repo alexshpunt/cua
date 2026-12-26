@@ -11,9 +11,12 @@ use cua_driver_contract::{
 };
 use cursor_overlay::activity::ActivityRect;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// A mark stays at least this long, however fast the call is.
 pub(super) const MIN_MS: u64 = 1_200;
+/// The longest a first draw can move the start of a mark.
+const DRAW_DELAY_MS: u64 = 500;
 /// A finished mark stays this much after a call that outlived the minimum.
 const LINGER_MS: u64 = 250;
 /// The cursor leaves this long after the last action.
@@ -125,6 +128,26 @@ pub(super) fn end(
     entry.result = Some(result);
     entry.final_label = final_label;
     true
+}
+
+/// The renderer gets a mark a few frames after the call starts it, so the times of a mark
+/// count from its first draw. A late renderer does not replay an old mark.
+pub(super) fn from_first_draw(
+    entries: &[Entry],
+    row: &str,
+    seen: &mut HashMap<(String, u64), u64>,
+    now: u64,
+) -> Vec<Entry> {
+    seen.retain(|_, at| now < at.saturating_add(60_000));
+    entries
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            let first = *seen.entry((row.to_owned(), entry.id)).or_insert(now);
+            entry.start = first.clamp(entry.start, entry.start + DRAW_DELAY_MS);
+            entry
+        })
+        .collect()
 }
 
 pub(super) struct Shown<'a> {
@@ -437,6 +460,18 @@ mod tests {
         act(&mut entries, 1, 200, 1_000, 20);
         assert_eq!(shown(&entries, 1_000 + MIN_MS - 1), [(1, false, true)]);
         assert!(shown(&entries, 1_000 + MIN_MS).is_empty());
+    }
+    #[test]
+    fn the_minimum_counts_from_the_first_draw_of_a_late_renderer() {
+        let mut entries = Vec::new();
+        act(&mut entries, 1, 200, 1_000, 20);
+        let mut seen = HashMap::new();
+        let drawn = from_first_draw(&entries, "row", &mut seen, 1_200);
+        assert_eq!(shown(&drawn, 1_200 + MIN_MS - 1), [(1, false, true)]);
+        let later = from_first_draw(&entries, "row", &mut seen, 1_200 + MIN_MS);
+        assert!(shown(&later, 1_200 + MIN_MS).is_empty());
+        let stale = from_first_draw(&entries, "other", &mut seen, 9_000);
+        assert!(shown(&stale, 9_000).is_empty());
     }
 
     #[test]

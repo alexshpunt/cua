@@ -724,10 +724,12 @@ pub(super) fn subject(
     name: String,
     accent: [u8; 4],
     private: &PrivateDetails,
+    seen: &mut HashMap<(String, u64), u64>,
     now: u64,
 ) -> Subject {
+    let entries = marks::from_first_draw(&private.marks, &row.id, seen, now);
     // With cursors and outlines both off, the steps stay in the list only.
-    let marks = marks::view(&private.marks, now)
+    let marks = marks::view(&entries, now)
         .into_iter()
         .filter(|_| row.point || row.outline)
         .filter_map(|shown| {
@@ -791,6 +793,8 @@ pub(super) struct Layer {
     order: Vec<Key>,
     /// A ripple or a fresh mark needs the fast frame rate.
     pub(super) animating: bool,
+    /// When each mark of a row was first drawn.
+    pub(super) seen: HashMap<(String, u64), u64>,
 }
 
 impl Layer {

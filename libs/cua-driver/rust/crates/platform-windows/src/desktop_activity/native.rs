@@ -437,7 +437,15 @@ impl Renderer {
             .filter_map(|row| {
                 let details = private.and_then(|cache| cache.sample(row))?;
                 let name = row_content(row, now, Some(details)).name;
-                Some(marks::subject(row, name, agent_accent(row), details, now))
+                let accent = agent_accent(row);
+                Some(marks::subject(
+                    row,
+                    name,
+                    accent,
+                    details,
+                    &mut self.marks.seen,
+                    now,
+                ))
             })
             .collect::<Vec<_>>();
         let panel = self.panel.as_ref().map(|panel| panel.view.bounds);
