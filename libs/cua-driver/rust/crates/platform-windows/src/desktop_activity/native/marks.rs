@@ -726,8 +726,10 @@ pub(super) fn subject(
     private: &PrivateDetails,
     now: u64,
 ) -> Subject {
+    // With cursors and outlines both off, the steps stay in the list only.
     let marks = marks::view(&private.marks, now)
         .into_iter()
+        .filter(|_| row.point || row.outline)
         .filter_map(|shown| {
             let entry = shown.entry;
             let (located, window) = located(&entry.mark);
