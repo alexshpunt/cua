@@ -189,6 +189,25 @@ fn desktop_activity_schema() -> Value {
         "record",
         "other"
     ]);
+    // A separate value keeps the schema below the recursion limit of `json!`.
+    let mark = json!({
+        "type":"object",
+        "description":"One visible step for mark_start: where the agent acts or looks, in physical screen pixels. Memory-only.",
+        "required":["kind","label"],
+        "additionalProperties":false,
+        "properties":{
+            "kind":{"type":"string","enum":["act","look","wait"]},
+            "label":{"type":"string","minLength":1,"maxLength":crate::MAX_ACTIVITY_MARK_LABEL},
+            "window":window.clone(),
+            "window_name":{"type":"string","minLength":1,"maxLength":64},
+            "window_rect":{"type":"object"},
+            "rect":{"type":"object"},
+            "point":{"type":"object"},
+            "display":{"type":"object"},
+            "ripple":{"type":"boolean"},
+            "viewport":{"type":"boolean","description":"rect and point are pixels from the top-left of the web page area of the browser window."}
+        }
+    });
     // Keep tools/list provider-compatible. The tagged desktop activity input enforces
     // the required fields and allowed keys for each operation at dispatch.
     json!({
@@ -243,24 +262,7 @@ fn desktop_activity_schema() -> Value {
                     "receipt":{"type":"string","enum":["delivered","refused","unknown","verified","observed","listed"]}
                 }
             },
-            "mark":{
-                "type":"object",
-                "description":"One visible step for mark_start: where the agent acts or looks, in physical screen pixels. Memory-only.",
-                "required":["kind","label"],
-                "additionalProperties":false,
-                "properties":{
-                    "kind":{"type":"string","enum":["act","look","wait"]},
-                    "label":{"type":"string","minLength":1,"maxLength":crate::MAX_ACTIVITY_MARK_LABEL},
-                    "window":window.clone(),
-                    "window_name":{"type":"string","minLength":1,"maxLength":64},
-                    "window_rect":{"type":"object"},
-                    "rect":{"type":"object"},
-                    "point":{"type":"object"},
-                    "display":{"type":"object"},
-                    "ripple":{"type":"boolean"},
-                    "viewport":{"type":"boolean","description":"rect and point are pixels from the top-left of the web page area of the browser window."}
-                }
-            },
+            "mark":mark,
             "result":{"type":"string","enum":["done","seen","verified","not_met","refused","unknown","stopped"],"description":"Result for mark_end."},
             "final_label":{"type":"string","minLength":1,"maxLength":crate::MAX_ACTIVITY_MARK_LABEL,"description":"Label that replaces the mark's label at mark_end."}
         }
