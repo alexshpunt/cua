@@ -21,6 +21,7 @@ pub use action::Request;
 pub mod delivery;
 pub mod focus_guard;
 pub mod foreground;
+pub(crate) mod handback;
 mod hover;
 /// Low-latency ordered input batches for one target (embedders).
 pub mod interactive;
@@ -34,8 +35,9 @@ pub(crate) use xtest_drag::send_gtk3_drag;
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
 
-pub use focus_guard::{FocusGuardReport, FocusSnapshot, SameAppWindow};
-pub use foreground::{FocusAfter, ForegroundOptions, ForegroundReport};
+pub use focus_guard::FocusSnapshot;
+pub use foreground::{ForegroundOptions, ForegroundReport};
+pub use handback::FocusGuardReport;
 pub use hover::{
     clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
     HoverObservation, HoverPopup, VirtualPointerHover, MPX_HOVER_PATH, REAL_HOVER_PATH,
@@ -2873,14 +2875,16 @@ fn step_and_confirm(
     if emit_relative_motion(req, device, dx, 0).is_err() {
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < deadline {
-        if master_input(display, ids.pointer_id).is_some_and(|state| state.position == expect) {
-            return true;
-        }
-        sleep(Duration::from_millis(2));
-    }
-    false
+    cua_driver_core::pacing::poll_until(
+        Duration::from_millis(300),
+        Duration::from_millis(2),
+        || {
+            master_input(display, ids.pointer_id)
+                .is_some_and(|state| state.position == expect)
+                .then_some(())
+        },
+    )
+    .is_some()
 }
 
 /// Make the uinput slave the master's last-used device before the first
@@ -3553,7 +3557,10 @@ fn type_text_on(
         Window(Window),
         XTest {
             shift: u8,
+            // Fields drop in declaration order: restore Caps Lock before
+            // restoring latched and locked modifiers.
             _caps: Option<CapsLockOff<'a>>,
+            _modifiers: Option<ModifiersOff<'a>>,
         },
     }
     let delivery = if let Some(window) = target {
@@ -3568,9 +3575,16 @@ fn type_text_on(
             .copied()
             .find(|&k| k != 0)
             .unwrap_or(50);
+        // Clear latches first: the Caps Lock check reads the core state, which
+        // counts a latched Lock as on.
+        let modifiers = ModifiersOff::engage(req, conn, &modmap, &mapping)?;
         let caps =
             CapsLockOff::engage(req, conn, modmap.keycodes.get(kpm..2 * kpm).unwrap_or(&[]))?;
-        Delivery::XTest { shift, _caps: caps }
+        Delivery::XTest {
+            shift,
+            _caps: caps,
+            _modifiers: modifiers,
+        }
     };
     let client = RefCell::new(TextClient::new(req, conn, target));
     x11_text_plan::run_planned_batches(
@@ -3654,6 +3668,156 @@ fn type_text_on(
     // The server must process the final release before this connection closes.
     conn.get_input_focus()?.reply()?;
     Ok(())
+}
+
+/// Latched and locked modifiers that typing turns off for the text and puts
+/// back afterwards. XTest key events go through the core keyboard's live XKB
+/// state, so a modifier latched by StickyKeys or locked would turn each
+/// character into a shortcut: with Ctrl latched, `c` arrives as Ctrl+C.
+/// Caps Lock is left to [`CapsLockOff`]; Num Lock only changes the keypad,
+/// which typing does not use, so it stays on. A modifier key that is held
+/// down cannot be cleared this way, so the text is refused before any key.
+struct ModifiersOff<'a> {
+    req: Request<'a>,
+    conn: &'a RustConnection,
+    latched: u8,
+    locked: u8,
+}
+
+impl<'a> ModifiersOff<'a> {
+    fn engage(
+        req: Request<'a>,
+        conn: &'a RustConnection,
+        modmap: &GetModifierMappingReply,
+        mapping: &GetKeyboardMappingReply,
+    ) -> Result<Option<Self>> {
+        use x11rb::protocol::xkb::{self, ConnectionExt as _};
+        if !use_xkb(conn)? {
+            // Without XKB there are no latches, and only Lock locks.
+            return Ok(None);
+        }
+        let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?.reply()?;
+        if u16::from(state.base_mods) != 0 {
+            bail!(
+                "foreground_unavailable: a modifier key is held, so keys would not type what \
+                 they say; {}",
+                crate::wayland::NOTHING_TYPED
+            );
+        }
+        let kept = u16::from(ModMask::LOCK) as u8 | num_lock_mask(modmap, mapping);
+        let latched = u16::from(state.latched_mods) as u8;
+        let locked = u16::from(state.locked_mods) as u8 & !kept;
+        if latched | locked == 0 {
+            return Ok(None);
+        }
+        let cleared = req.send(|| latch_lock_modifiers(conn, locked, 0, latched, 0))?;
+        // Armed before the reply: a call abandoned while it waits has had
+        // its modifiers cleared all the same, and dropping this restores them.
+        let guard = Self {
+            req,
+            conn,
+            latched,
+            locked,
+        };
+        // A server that refuses the change stops the text before any key.
+        cleared.check()?;
+        Ok(Some(guard))
+    }
+}
+
+/// Latch `latched` and lock `locked` on the core keyboard again.
+fn restore_modifiers(conn: &RustConnection, latched: u8, locked: u8) -> Result<()> {
+    if !use_xkb(conn)? {
+        bail!("the X server no longer offers XKB");
+    }
+    latch_lock_modifiers(conn, locked, locked, latched, latched)?.check()?;
+    Ok(())
+}
+
+impl Drop for ModifiersOff<'_> {
+    fn drop(&mut self) {
+        let (latched, locked) = (self.latched, self.locked);
+        if restore_modifiers(self.conn, latched, locked).is_ok() {
+            return;
+        }
+        let Some(action) = self.req.abandoned() else {
+            return;
+        };
+        let restore = move |conn: &RustConnection| restore_modifiers(conn, latched, locked);
+        if let Err(error) = send_abandoned(action, restore) {
+            tracing::warn!(
+                "restoring latched and locked modifiers after an abandoned call failed: {error:#}"
+            );
+        }
+    }
+}
+
+/// Ask for XKB on `conn`; the server refuses other XKB requests until then.
+fn use_xkb(conn: &RustConnection) -> Result<bool> {
+    use x11rb::protocol::xkb::ConnectionExt as _;
+    match conn.xkb_use_extension(1, 0) {
+        Ok(cookie) => Ok(cookie.reply()?.supported),
+        Err(x11rb::errors::ConnectionError::UnsupportedExtension) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The modifier bits whose keys carry `Num_Lock`.
+fn num_lock_mask(modmap: &GetModifierMappingReply, mapping: &GetKeyboardMappingReply) -> u8 {
+    const NUM_LOCK: u32 = 0xff7f;
+    let kpm = modmap.keycodes_per_modifier() as usize;
+    let per = mapping.keysyms_per_keycode as usize;
+    let mut mask = 0;
+    for (index, row) in modmap.keycodes.chunks(kpm.max(1)).take(8).enumerate() {
+        let num_lock = row.iter().any(|&keycode| {
+            // An empty slot in a modifier row is keycode 0.
+            let Some(slot) = (keycode as usize).checked_sub(8) else {
+                return false;
+            };
+            mapping
+                .keysyms
+                .get(slot * per..(slot + 1) * per)
+                .is_some_and(|syms| syms.contains(&NUM_LOCK))
+        });
+        if num_lock {
+            mask |= 1 << index;
+        }
+    }
+    mask
+}
+
+/// XkbLatchModifiers and XkbLockModifiers on the core keyboard in one
+/// request. xcb-proto, and with it x11rb, has the latch values byte as
+/// padding, so the request is sent with that byte filled in, as Xlib does.
+fn latch_lock_modifiers(
+    conn: &RustConnection,
+    affect_locks: u8,
+    locks: u8,
+    affect_latches: u8,
+    latches: u8,
+) -> Result<x11rb::cookie::VoidCookie<'_, RustConnection>> {
+    use x11rb::connection::RequestConnection as _;
+    use x11rb::protocol::xkb;
+    let opcode = conn
+        .extension_information(xkb::X11_EXTENSION_NAME)?
+        .ok_or(x11rb::errors::ConnectionError::UnsupportedExtension)?
+        .major_opcode;
+    let request = xkb::LatchLockStateRequest {
+        device_spec: xkb::ID::USE_CORE_KBD.into(),
+        affect_mod_locks: affect_locks.into(),
+        mod_locks: locks.into(),
+        lock_group: false,
+        group_lock: xkb::Group::M1,
+        affect_mod_latches: affect_latches.into(),
+        latch_group: false,
+        group_latch: 0,
+    };
+    let (buffers, fds) = request.serialize(opcode);
+    let mut bytes = buffers[0].to_vec();
+    // modLatches: deviceSpec at 4..6, then affectModLocks, modLocks,
+    // lockGroup, groupLock, affectModLatches, and modLatches at 11.
+    bytes[11] = latches;
+    Ok(conn.send_request_without_reply(&[std::io::IoSlice::new(&bytes)], fds)?)
 }
 
 struct CapsLockOff<'a> {
@@ -4497,7 +4661,7 @@ mod spare_keycode_restore_tests {
 }
 
 #[cfg(test)]
-mod caps_lock_tests {
+mod xtest_typing_modifier_tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
@@ -4525,7 +4689,7 @@ mod caps_lock_tests {
                 .args(["-displayfd", "1", "-nolisten", "tcp"])
                 .stdout(Stdio::piped())
                 .spawn()
-                .expect("install xvfb to run caps lock tests"),
+                .expect("install xvfb to run these tests"),
         );
         let mut number = String::new();
         BufReader::new(server.0.stdout.take().unwrap())
@@ -4599,7 +4763,7 @@ mod caps_lock_tests {
                 .args(["-displayfd", "1", "-nolisten", "tcp"])
                 .stdout(Stdio::piped())
                 .spawn()
-                .expect("install xvfb to run caps lock tests"),
+                .expect("install xvfb to run these tests"),
         );
         let mut number = String::new();
         BufReader::new(server.0.stdout.take().unwrap())
@@ -4645,6 +4809,120 @@ mod caps_lock_tests {
             locked(&conn, root),
             "the abandoned typing left Caps Lock off"
         );
+    }
+
+    /// A display of its own, with a focused window that takes key presses.
+    fn focused_window() -> (Server, RustConnection, Window) {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run these tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let (conn, screen) = RustConnection::connect(Some(&format!(":{}", number.trim()))).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let win = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            50,
+            50,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS),
+        )
+        .unwrap();
+        conn.map_window(win).unwrap();
+        conn.set_input_focus(InputFocus::PARENT, win, 0u32).unwrap();
+        assert!(use_xkb(&conn).unwrap());
+        (server, conn, root)
+    }
+
+    fn xkb_state(conn: &RustConnection) -> x11rb::protocol::xkb::GetStateReply {
+        use x11rb::protocol::xkb::{self, ConnectionExt as _};
+        conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+            .unwrap()
+            .reply()
+            .unwrap()
+    }
+
+    /// The state of every key press that reached the window.
+    fn press_states(conn: &RustConnection) -> Vec<KeyButMask> {
+        let mut states = Vec::new();
+        while let Some(event) = conn.poll_for_event().unwrap() {
+            if let Event::KeyPress(press) = event {
+                states.push(press.state);
+            }
+        }
+        states
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn xtest_typing_types_plain_keys_under_latched_and_locked_modifiers() {
+        let (_server, conn, _root) = focused_window();
+        let control = u16::from(ModMask::CONTROL) as u8;
+        let alt = u16::from(ModMask::M1) as u8;
+        latch_lock_modifiers(&conn, alt, alt, control, control)
+            .unwrap()
+            .check()
+            .unwrap();
+        let before = xkb_state(&conn);
+        assert_eq!(u16::from(before.latched_mods) as u8, control);
+        assert_eq!(u16::from(before.locked_mods) as u8, alt);
+
+        type_text_xtest(Request::default(), &conn, "cv", TypePacing::default()).unwrap();
+
+        let states = press_states(&conn);
+        assert_eq!(states.len(), 2, "{states:?}");
+        for state in states {
+            assert!(
+                !state.intersects(KeyButMask::CONTROL | KeyButMask::MOD1),
+                "a typed key carried a modifier: {state:?}"
+            );
+        }
+        let after = xkb_state(&conn);
+        assert_eq!(u16::from(after.latched_mods) as u8, control);
+        assert_eq!(u16::from(after.locked_mods) as u8, alt);
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn xtest_typing_refuses_while_a_modifier_key_is_held() {
+        let (_server, conn, _root) = focused_window();
+        let modmap = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let kpm = modmap.keycodes_per_modifier() as usize;
+        let control = modmap.keycodes[2 * kpm..3 * kpm]
+            .iter()
+            .copied()
+            .find(|&k| k != 0)
+            .unwrap();
+        conn.xtest_fake_input(KEY_PRESS_EVENT, control, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        press_states(&conn);
+
+        let error =
+            type_text_xtest(Request::default(), &conn, "c", TypePacing::default()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "foreground_unavailable: a modifier key is held, so keys would not type what they \
+             say; nothing was typed"
+        );
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!(press_states(&conn), []);
+        conn.xtest_fake_input(KEY_RELEASE_EVENT, control, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
     }
 }
 
@@ -5450,37 +5728,25 @@ exit 0"#,
     // deadline. Guarantees the driver task can never hang on a blocked Tk send,
     // regardless of whether the Tcl-level timer fired.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        match child.try_wait()? {
-            Some(status) => {
-                let mut stderr = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = err.read_to_string(&mut stderr);
-                }
-                if status.success() {
-                    return Ok(true);
-                }
-                // Target not registered or send timed out → not a usable Tk
-                // target; let the caller fall back to XSendEvent.
-                if stderr.contains("application named")
-                    || stderr.contains("no registered")
-                    || stderr.contains("timed out")
-                {
-                    return Ok(false);
-                }
-                anyhow::bail!("wish send failed: {}", stderr);
-            }
-            None => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(false);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
+    let poll = std::time::Duration::from_millis(50);
+    let Some(status) = cua_driver_core::process::wait_or_kill(&mut child, deadline, poll)? else {
+        return Ok(false);
+    };
+    if status.success() {
+        return Ok(true);
     }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let _ = err.read_to_string(&mut stderr);
+    }
+    // Target not registered or send timed out → not a usable Tk target; let
+    // the caller fall back to XSendEvent.
+    let unusable = ["application named", "no registered", "timed out"];
+    if unusable.iter().any(|reason| stderr.contains(reason)) {
+        return Ok(false);
+    }
+    anyhow::bail!("wish send failed: {}", stderr);
 }
 
 #[cfg(test)]

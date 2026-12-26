@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.35.7](https://github.com/trycua/cua/compare/cua-sdk-v0.35.6...cua-sdk-v0.35.7) (2026-12-25)
+
+
+### Performance Improvements
+
+* **keyvault:** save the index once per delivery ([#10353](https://github.com/trycua/cua/issues/10353)) ([482f9c0](https://github.com/trycua/cua/commit/482f9c037a5c6c77ca2048f53a5414d7cf51ffc6))
+
+## [0.35.6](https://github.com/trycua/cua/compare/cua-sdk-v0.35.5...cua-sdk-v0.35.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua:** defer Lume start metadata until the VM exists ([#10393](https://github.com/trycua/cua/issues/10393)) ([8fd0647](https://github.com/trycua/cua/commit/8fd0647a582631508764f226ae37d8e8a8479495))
+
+
+### Performance Improvements
+
+* **cua-cli:** stop loading the system certificates in every command ([#10348](https://github.com/trycua/cua/issues/10348)) ([54508c4](https://github.com/trycua/cua/commit/54508c4e2d0f79311071ee10650dddd7c9dc1bcb))
+
+## [0.35.5](https://github.com/trycua/cua/compare/cua-sdk-v0.35.4...cua-sdk-v0.35.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **sdk:** say "not found" once when a Volume path is missing ([#6276](https://github.com/trycua/cua/issues/6276)) ([e3cd39a](https://github.com/trycua/cua/commit/e3cd39a17f757a3e970202dba876ce303721b8ba))
+
+## [0.35.4](https://github.com/trycua/cua/compare/cua-sdk-v0.35.3...cua-sdk-v0.35.4) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua:** secure container starts probe the engine host once, and the RL-rollout guard times cold creates ([#9149](https://github.com/trycua/cua/issues/9149)) ([7f42da4](https://github.com/trycua/cua/commit/7f42da4161e167e36430207ccea0d4be9284438c)), closes [#7624](https://github.com/trycua/cua/issues/7624)
+
+## [0.35.3](https://github.com/trycua/cua/compare/cua-sdk-v0.35.2...cua-sdk-v0.35.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **bench:** report peak running count for density runs ([#9922](https://github.com/trycua/cua/issues/9922)) ([c847bdd](https://github.com/trycua/cua/commit/c847bdd0378e9f7032e23066b8b2afb3db34df04))
+
+## [0.35.2](https://github.com/trycua/cua/compare/cua-sdk-v0.35.1...cua-sdk-v0.35.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** cut a long error to fit in a status ([#9203](https://github.com/trycua/cua/issues/9203)) ([41f2453](https://github.com/trycua/cua/commit/41f2453a5d93a39080f6f35cf0d21223403d64a7))
+* **cua-sdk:** keep presence cursors off QUIC through a daemon passthrough ([#8944](https://github.com/trycua/cua/issues/8944)) ([f5c9e0a](https://github.com/trycua/cua/commit/f5c9e0a2bf021e108a85a45439cad88584dd7eae))
+* **spaces:** cancel the volume relay after guest detach ([#8962](https://github.com/trycua/cua/issues/8962)) ([2d5d993](https://github.com/trycua/cua/commit/2d5d993f30c1280886efdb6cc9498909a2ec5c21))
+
 ## [0.35.1](https://github.com/trycua/cua/compare/cua-sdk-v0.35.0...cua-sdk-v0.35.1) (2026-12-25)
 
 

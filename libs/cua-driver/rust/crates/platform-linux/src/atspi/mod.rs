@@ -112,13 +112,6 @@ pub struct AtspiNode {
 }
 
 impl AtspiNode {
-    pub(crate) fn role_is(&self, accepted: &[&str]) -> bool {
-        let role = self.role.trim();
-        accepted
-            .iter()
-            .any(|candidate| role.eq_ignore_ascii_case(candidate))
-    }
-
     pub(crate) fn row(&self, bounds: Option<(i32, i32, u32, u32)>) -> Node<'_> {
         // A sibling ordinal disambiguates otherwise unnamed value controls.
         // Neither the ordinal nor the numeric value is the control's name.
@@ -531,28 +524,6 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
         );
     }
     native::perform_action(pid, idx)
-}
-
-pub fn perform_action_walked(
-    req: crate::input::Request<'_>,
-    pid: u32,
-    xid: u64,
-    node: &AtspiNode,
-) -> Result<(String, bool, bool)> {
-    let (identity, object_ref) = walked_object(node)?;
-    require_window_element(pid, xid, WindowElement::Identity(identity))?;
-    native::perform_action_ref(req, object_ref)
-}
-
-/// The proven identity and the D-Bus object of a walked node: what an action
-/// on that node addresses.
-fn walked_object(node: &AtspiNode) -> Result<(AtspiIdentity, &native::ObjectRef)> {
-    match (&node.identity, &node.object_ref) {
-        (Some(identity), Some(object_ref)) => Ok((identity.clone(), object_ref)),
-        _ => Err(anyhow::anyhow!(
-            "the walked element has no proven AT-SPI identity"
-        )),
-    }
 }
 
 /// [`perform_action`] on the exact object a snapshot observed. Never re-walks
@@ -978,11 +949,11 @@ pub(crate) fn type_into_token_target(
 pub(crate) fn verify_typed(
     written: &WrittenEditable,
     text: &str,
-) -> crate::type_text_readback::ReadbackVerdict {
+) -> cua_driver_core::typed_text::ReadbackVerdict {
     native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
-pub(crate) fn kwin_window_frame(
+pub(crate) fn window_frame(
     pid: u32,
     xid: u64,
     budget: std::time::Duration,
@@ -990,14 +961,14 @@ pub(crate) fn kwin_window_frame(
     native::resolve_kwin_frame_ref(pid, xid, budget)
 }
 
-pub(crate) fn probe_kwin_frame_focus(
+pub(crate) fn probe_frame_focus(
     frame: &native::ObjectRef,
     budget: std::time::Duration,
 ) -> crate::kwin_input_ready::ClientFocus {
     native::probe_kwin_frame_focus(frame, budget)
 }
 
-pub(crate) fn sync_kwin_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+pub(crate) fn sync_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
     native::sync_kwin_frame(frame, budget);
 }
 
@@ -1020,7 +991,7 @@ pub(crate) fn snapshot_token_editable(
 pub(crate) fn read_readback_ref(
     object_ref: &native::ObjectRef,
     budget: std::time::Duration,
-) -> crate::type_text_readback::ReadbackValue {
+) -> cua_driver_core::typed_text::ReadbackValue {
     native::read_readback_ref(object_ref, budget)
 }
 
@@ -1392,7 +1363,7 @@ mod budget_tests {
 
     #[test]
     fn x11_property_metadata_does_not_advertise_snapshot_rows_or_actions() {
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let result = x11_property_tree(42, "Fallback window".into(), "fixture".into(), None);
         assert_eq!(result.tree_markdown, "- window \"Fallback window\"\n");
@@ -1424,7 +1395,7 @@ mod budget_tests {
     #[test]
     fn x11_fallback_handles_empty_metadata_line_breaks_and_empty_snapshot() {
         use cua_driver_core::element_token::token_for;
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let empty = x11_property_tree(7, String::new(), String::new(), None);
         assert_eq!(empty.tree_markdown, "- window \"\"\n");
@@ -1528,57 +1499,6 @@ mod token_dispatch_tests {
         // A failure before anything was sent still re-resolves.
         let retried = token(false).act(gone, |_| Ok("by index".to_owned()));
         assert_eq!(retried.unwrap(), "by index");
-    }
-
-    #[test]
-    fn a_walked_action_addresses_the_node_it_walked_not_another_window_at_its_index() {
-        // Window A's snapshot is retained with an element at the same index
-        // as the consent control a walk of window B found.
-        let pid = 515_252;
-        let node = |path: &str| AtspiNode {
-            element_index: Some(3),
-            role: "push button".into(),
-            name: Some("Cancel".into()),
-            value: None,
-            checked: None,
-            expanded: None,
-            enabled: Some(true),
-            selected: None,
-            focused: None,
-            description: None,
-            document_uri: None,
-            actions: vec!["click".into()],
-            element_key: 0,
-            identity: Some(AtspiIdentity {
-                bus_name: ":1.42".into(),
-                path: path.into(),
-                frame_bus_name: ":1.42".into(),
-                frame_path: "/frame".into(),
-            }),
-            depth: 0,
-            parent_element_index: None,
-            in_web_content: false,
-            object_ref: Some(native::ObjectRef {
-                bus: ":1.42".into(),
-                path: path.into(),
-            }),
-        };
-        cache::update_snapshot(pid, 1, &[node("/window_a/button")], &[]);
-        let walked = node("/window_b/button");
-        let (identity, object) = walked_object(&walked).expect("walked node is addressable");
-        assert_eq!(identity.path, "/window_b/button");
-        assert_eq!(object.path, "/window_b/button");
-        // The PID-only lookup the earlier dispatch used names window A's node.
-        let pid_only = cache::cached_element(pid, None, 3).and_then(|element| element.object_ref);
-        assert_eq!(
-            pid_only.map(|object| object.path).as_deref(),
-            Some("/window_a/button")
-        );
-        cache::forget_window(pid, 1);
-
-        let mut unproven = node("/window_b/button");
-        unproven.identity = None;
-        assert!(walked_object(&unproven).is_err());
     }
 
     #[test]

@@ -13,11 +13,13 @@
 //! layer-shell prompts are not yet enumerated and are therefore not detected by
 //! this guard.
 
-use std::{collections::HashSet, future::Future};
+use std::future::Future;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
+    recording::DispatchClick,
     security_prompt::{self, LinuxProcessIdentity, PromptInput},
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
@@ -26,14 +28,6 @@ use serde_json::Value;
 use crate::x11::WindowInfo;
 
 const ENUMERATION_UNAVAILABLE_OWNER: &str = "linux_security_prompt_enumeration_unavailable";
-
-/// Input refused because a Linux security or credential prompt is active on
-/// screen, or window enumeration could not rule one out.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{owner} is showing a system security or consent prompt; nothing was sent")]
-pub struct PromptProtected {
-    pub owner: String,
-}
 
 #[derive(Debug, Default)]
 struct OwnedProcessIdentity {
@@ -87,12 +81,6 @@ pub fn prompt_owner_for(pid: Option<u32>, app_name: Option<&str>) -> Option<Stri
     security_prompt::matching_linux_prompt_owner(&identity.as_identity(app_name)).map(str::to_owned)
 }
 
-fn credential_prompt_owner_for(pid: Option<u32>, app_name: Option<&str>) -> Option<String> {
-    let identity = pid.map(OwnedProcessIdentity::read).unwrap_or_default();
-    security_prompt::matching_linux_credential_prompt_owner(&identity.as_identity(app_name))
-        .map(str::to_owned)
-}
-
 fn prompt_owner_for_window(win: &WindowInfo) -> Option<String> {
     prompt_owner_for(win.pid, Some(win.app_name.as_str()))
 }
@@ -102,62 +90,6 @@ fn active_prompt_owner(windows: &[WindowInfo]) -> Option<String> {
         .iter()
         .filter(|w| w.is_on_screen)
         .find_map(prompt_owner_for_window)
-}
-
-/// Refuse internal focused or desktop input (such as browser setup or consent
-/// helpers) while any Linux polkit or credential prompt is visible on screen,
-/// or when window enumeration fails.
-pub fn refuse_active_prompt() -> Result<(), PromptProtected> {
-    refuse_active_prompt_in(crate::wayland::list_windows_checked(None))
-}
-
-fn refuse_active_prompt_in(
-    windows: anyhow::Result<Vec<WindowInfo>>,
-) -> Result<(), PromptProtected> {
-    match windows {
-        Ok(windows) => match active_prompt_owner(&windows) {
-            Some(owner) => Err(PromptProtected { owner }),
-            None => Ok(()),
-        },
-        Err(error) => {
-            tracing::warn!("linux security prompt window enumeration failed closed: {error:#}");
-            Err(PromptProtected {
-                owner: ENUMERATION_UNAVAILABLE_OWNER.to_owned(),
-            })
-        }
-    }
-}
-
-/// Whether a Linux keyring or credential prompt (`gcr-prompter`, `kwalletd`,
-/// `pinentry`, `ssh-askpass`, etc.) is currently visible on screen.
-///
-/// Used by the isolated-browser launch circuit breaker (matching macOS
-/// `SecurityAgent`/`coreautha` semantics): polkit authentication agents are
-/// ignored, and transient window-enumeration errors fail open (`false`) so an
-/// unrelated compositor IPC error does not trip the browser circuit breaker.
-pub fn credential_prompt_on_screen() -> bool {
-    credential_prompt_on_screen_in(crate::wayland::list_windows_checked(None))
-}
-
-fn credential_prompt_on_screen_in(windows: anyhow::Result<Vec<WindowInfo>>) -> bool {
-    match windows {
-        Ok(windows) => {
-            let mut seen_pids = HashSet::new();
-            windows.into_iter().any(|w| {
-                if !w.is_on_screen {
-                    return false;
-                }
-                let pid = w.pid.filter(|pid| seen_pids.insert(*pid));
-                credential_prompt_owner_for(pid, Some(w.app_name.as_str())).is_some()
-            })
-        }
-        Err(error) => {
-            tracing::debug!(
-                "linux credential prompt check could not enumerate windows; failing open for browser launch: {error:#}"
-            );
-            false
-        }
-    }
 }
 
 fn targeted_pid(args: &Value) -> Option<u32> {
@@ -248,12 +180,13 @@ pub(crate) trait PromptTarget: Tool {
         &self,
         args: Value,
         check: impl Future<Output = Option<ToolResult>> + Send,
+        click: Option<Arc<DispatchClick>>,
     ) -> impl Future<Output = ToolResult> + Send {
         async move {
             if let Some(refusal) = check.await {
                 return refusal;
             }
-            self.invoke(args).await
+            self.invoke_recorded(args, click).await
         }
     }
 }
@@ -265,8 +198,9 @@ impl<B: cua_driver_core::os_backend::OsBackend> PromptTarget
         &self,
         args: Value,
         check: impl Future<Output = Option<ToolResult>> + Send,
+        click: Option<Arc<DispatchClick>>,
     ) -> ToolResult {
-        self.invoke_checked(args, check).await
+        self.invoke_checked(args, check, click).await
     }
 }
 
@@ -282,6 +216,7 @@ impl<T: PromptTarget> SecurityPromptGuardTool<T> {
         args: Value,
         prompt_owner_for_pid: FPid,
         check_windows: FWin,
+        click: Option<Arc<DispatchClick>>,
     ) -> ToolResult
     where
         FPid: FnOnce(u32) -> Option<String> + Send,
@@ -289,14 +224,14 @@ impl<T: PromptTarget> SecurityPromptGuardTool<T> {
         Fut: std::future::Future<Output = Option<ToolResult>> + Send,
     {
         if PromptInput::from_args(&args) == PromptInput::Allow {
-            return self.0.invoke(args).await;
+            return self.0.invoke_recorded(args, click).await;
         }
         if let Some(owner) = targeted_pid(&args).and_then(prompt_owner_for_pid) {
             return security_prompt::refusal(&owner);
         }
         let check_args = args.clone();
         self.0
-            .invoke_protected(args, async move { check_windows(check_args).await })
+            .invoke_protected(args, async move { check_windows(check_args).await }, click)
             .await
     }
 }
@@ -339,6 +274,10 @@ impl<T: PromptTarget> Tool for SecurityPromptGuardTool<T> {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(&self, args: Value, click: Option<Arc<DispatchClick>>) -> ToolResult {
         self.invoke_with_checks(
             args,
             |pid| prompt_owner_for(Some(pid), None),
@@ -357,6 +296,7 @@ impl<T: PromptTarget> Tool for SecurityPromptGuardTool<T> {
                     }
                 }
             },
+            click,
         )
         .await
     }
@@ -504,69 +444,6 @@ mod tests {
             ]
         });
         assert!(check_input_args_with_windows(&targeting_normal, Ok(windows), true).is_none());
-    }
-
-    #[test]
-    fn refuse_active_prompt_blocks_visible_prompts_and_errors() {
-        assert!(refuse_active_prompt_in(Ok(vec![sample_window(1, "kitty", 0, 0, true)])).is_ok());
-        assert!(
-            refuse_active_prompt_in(Ok(vec![sample_window(2, "gcr-prompter", 0, 0, false)]))
-                .is_ok()
-        );
-        assert_eq!(
-            refuse_active_prompt_in(Ok(vec![sample_window(3, "gcr-prompter", 0, 0, true)])),
-            Err(PromptProtected {
-                owner: "gcr-prompter".to_owned(),
-            })
-        );
-        assert_eq!(
-            refuse_active_prompt_in(Err(anyhow::anyhow!("socket closed"))),
-            Err(PromptProtected {
-                owner: ENUMERATION_UNAVAILABLE_OWNER.to_owned(),
-            })
-        );
-    }
-
-    #[test]
-    fn credential_prompt_on_screen_ignores_polkit_and_fails_open_on_error() {
-        assert!(credential_prompt_on_screen_in(Ok(vec![sample_window(
-            1,
-            "gcr-prompter",
-            0,
-            0,
-            true
-        )])));
-        assert!(credential_prompt_on_screen_in(Ok(vec![sample_window(
-            2,
-            "kwalletd6",
-            0,
-            0,
-            true
-        )])));
-        assert!(!credential_prompt_on_screen_in(Ok(vec![sample_window(
-            3,
-            "gcr-prompter",
-            0,
-            0,
-            false
-        )])));
-        assert!(!credential_prompt_on_screen_in(Ok(vec![sample_window(
-            4,
-            "polkit-gnome-authentication-agent-1",
-            0,
-            0,
-            true
-        )])));
-        assert!(!credential_prompt_on_screen_in(Ok(vec![sample_window(
-            5,
-            "hyprpolkitagent",
-            0,
-            0,
-            true
-        )])));
-        assert!(!credential_prompt_on_screen_in(Err(anyhow::anyhow!(
-            "transient compositor ipc error"
-        ))));
     }
 
     #[tokio::test]
@@ -737,6 +614,7 @@ mod tests {
                 &self,
                 args: Value,
                 check: impl Future<Output = Option<ToolResult>> + Send,
+                _click: Option<Arc<DispatchClick>>,
             ) -> ToolResult {
                 if let Err(err) = require_token(&args) {
                     return err;
@@ -792,6 +670,7 @@ mod tests {
                         check_windows_result(&args, Err(anyhow::anyhow!("no display configured")))
                     }
                 },
+                None,
             )
             .await;
         assert_eq!(invalid.is_error, Some(true));
@@ -812,6 +691,7 @@ mod tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Ok(Vec::new())) }
                 },
+                None,
             )
             .await;
         assert_refused_with_owner(Some(prompt_pid), "polkit-gnome-authentication-agent-1");
@@ -830,6 +710,7 @@ mod tests {
                         check_windows_result(&args, Err(anyhow::anyhow!("no display configured")))
                     }
                 },
+                None,
             )
             .await;
         assert_refused_with_owner(Some(enum_err), ENUMERATION_UNAVAILABLE_OWNER);
@@ -851,6 +732,7 @@ mod tests {
                         )
                     }
                 },
+                None,
             )
             .await;
         assert_refused_with_owner(Some(prompt_win), "gcr-prompter");
@@ -869,6 +751,7 @@ mod tests {
                         check_windows_result(&args, Ok(vec![sample_window(1, "kitty", 0, 0, true)]))
                     }
                 },
+                None,
             )
             .await;
         assert_ne!(ok.is_error, Some(true));

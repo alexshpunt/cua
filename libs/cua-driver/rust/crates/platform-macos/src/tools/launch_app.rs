@@ -81,7 +81,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     };
 
     // Guard synchronous activations before LaunchServices reports the pid.
-    let prior_frontmost = crate::focus_guard::prior_front();
+    let prior_frontmost = crate::key_focus_guard::KEY_FOCUS.prior();
     let finder_folder_handoff = response_bundle_id.as_deref().is_some_and(|bundle_id| {
         additional_arguments.is_empty()
             && env.is_empty()
@@ -95,7 +95,13 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     let wildcard_lease = prior_frontmost
         .filter(|_| !finder_folder_handoff)
         .and_then(|prior| {
-            crate::focus_steal::suppress(None, None, prior, "launch_app.pre", watch.clone(), None)
+            crate::key_focus_guard::KEY_FOCUS.suppress(
+                None,
+                None,
+                prior,
+                "launch_app.pre",
+                watch.clone(),
+            )
         });
 
     // Opening files can trigger a second activation after startup.
@@ -271,19 +277,17 @@ async fn protect_launch(
     pid: i32,
     prior: i32,
     watch: cua_driver_core::desktop_state::UndoWatch,
-    wildcard: Option<cua_driver_core::desktop_state::SuppressionLease>,
+    wildcard: Option<crate::focus::undo::SuppressionLease>,
     slow: bool,
 ) -> bool {
-    use cua_driver_core::desktop_state::Decision;
     use std::time::Duration;
     // Overlap the leases so no notification slips between them.
-    let lease = crate::focus_steal::suppress(
+    let lease = crate::key_focus_guard::KEY_FOCUS.suppress(
         Some(pid),
         None,
         prior,
         "launch_app.post",
         watch.clone(),
-        None,
     );
     drop(wildcard);
     // Electron may raise again 700–2000 ms after an open-file event.
@@ -291,24 +295,23 @@ async fn protect_launch(
     drop(lease);
     for _ in 0..5 {
         if !watch.is_armed()
-            || crate::apps::frontmost_pid() != Some(pid)
-            || watch.decide(crate::focus_guard::user_switched_recently) == Decision::Leave
+            || crate::apps::frontmost_pid_fresh() != Some(pid)
+            || !watch.may_undo(crate::hid_activity::user_switched_recently)
         {
             break;
         }
         crate::apps::reactivate_app(prior);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let suppressed = crate::apps::frontmost_pid() != Some(pid);
+    let suppressed = crate::apps::frontmost_pid_fresh() != Some(pid);
     if slow && watch.is_armed() {
         tokio::spawn(async move {
-            let _lease = crate::focus_steal::suppress(
+            let _lease = crate::key_focus_guard::KEY_FOCUS.suppress(
                 Some(pid),
                 None,
                 prior,
                 "launch_app.watchdog",
                 watch.clone(),
-                None,
             );
             let period = Duration::from_millis(250);
             watch
@@ -316,8 +319,8 @@ async fn protect_launch(
                     period,
                     period,
                     Duration::from_secs(8),
-                    || crate::apps::frontmost_pid() == Some(pid),
-                    crate::focus_guard::user_switched_recently,
+                    || crate::apps::frontmost_pid_fresh() == Some(pid),
+                    crate::hid_activity::user_switched_recently,
                     || {
                         crate::apps::reactivate_app(prior);
                         false

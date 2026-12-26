@@ -4,6 +4,7 @@
 use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::typed_text::{retype_dropped_tail, typed_text_observed};
 use serde_json::json;
 
 use super::impl_::{
@@ -312,10 +313,9 @@ impl super::backend::Native {
                             // text in there, replacing a selection the way a keystroke
                             // would (a Save dialog preselects the file name). When the
                             // selection is unreadable, append, and say so in the result.
-                            let current = vp
-                                .CurrentValue()
-                                .map(|value| value.to_string())
-                                .unwrap_or_default();
+                            // A value that cannot be read is never written: the write
+                            // would replace the whole document.
+                            let current = vp.CurrentValue().ok()?.to_string();
                             let split = read_text_selection_split(&elem);
                             let insertion = plan_value_insertion(
                                 &current,
@@ -325,7 +325,7 @@ impl super::backend::Native {
                                 &text_for_uia,
                             );
                             let status = vp.SetValue(&BSTR::from(insertion.value.as_str()));
-                            (current, insertion, status)
+                            Some((current, insertion, status))
                         })
                     });
                     std::mem::forget(elem);
@@ -338,12 +338,18 @@ impl super::backend::Native {
                     "UIA write task failed. The text may have been applied. Take a fresh snapshot before retrying.",
                 );
             };
-            if let Some(ValueWrite {
-                before,
-                insertion,
-                provider_failed,
-            }) = set_result
-            {
+            if let Some(attempt) = set_result {
+                let ValueAttempt::Written(ValueWrite {
+                    before,
+                    insertion,
+                    provider_failed,
+                }) = attempt
+                else {
+                    return crate::input::delivery::background_unavailable_error(
+                        hwnd,
+                        EventKind::TextInput,
+                    );
+                };
                 let ValueInsertion {
                     value: expected,
                     insertion_known,
@@ -473,7 +479,10 @@ impl super::backend::Native {
         let verify_idx = elem_idx;
         let targeted = elem_idx.is_some() || admitted.is_some() || px_focus;
         enum BackgroundTextOutcome {
-            Refused(crate::unfocused_text::UntargetedTextRefusal, String),
+            Refused(
+                cua_driver_core::unfocused_text::UntargetedTextRefusal,
+                String,
+            ),
             Posted {
                 post_res: anyhow::Result<()>,
                 before: Option<String>,
@@ -487,7 +496,7 @@ impl super::backend::Native {
                 let _admission = &admitted;
                 // Resolved once, before the first post: the text itself can
                 // move focus or change which controls are usable.
-                let route = crate::unfocused_text::decide_untargeted_background_text_route(
+                let route = cua_driver_core::unfocused_text::decide_untargeted_background_text_route(
                     targeted,
                     hwnd,
                     || {
@@ -497,16 +506,16 @@ impl super::backend::Native {
                     || crate::input::keyboard::probe_unfocused_text_target(hwnd, pid),
                 );
                 let inferred = match route {
-                    crate::unfocused_text::UntargetedTextRoute::Refuse(refusal) => {
+                    cua_driver_core::unfocused_text::UntargetedTextRoute::Refuse(refusal) => {
                         return BackgroundTextOutcome::Refused(
                             refusal,
                             crate::input::delivery::read_class_name(hwnd),
                         );
                     }
-                    crate::unfocused_text::UntargetedTextRoute::DirectUnfocusedControl(target) => {
+                    cua_driver_core::unfocused_text::UntargetedTextRoute::DirectUnfocusedControl(target) => {
                         Some(target)
                     }
-                    crate::unfocused_text::UntargetedTextRoute::UseFrame => None,
+                    cua_driver_core::unfocused_text::UntargetedTextRoute::UseFrame => None,
                 };
                 // Prefer a focus-independent read of the *specific* cached element
                 // when we have its index; only fall back to the (flaky, focus-
@@ -545,34 +554,16 @@ impl super::backend::Native {
                     None => crate::input::post_type_text_with_delay(hwnd, text, delay),
                 };
                 let before = read(verify_idx);
-                let mut post_res = post(&text_for_post, delay_ms);
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                let mut after = read(verify_idx);
-                // Read the field back, wait for it to settle, and retype only
-                // the tail the target dropped. Bounded; never retypes unless a
-                // non-empty strict prefix of the text is proven to be there.
-                for _ in 0..MAX_TAIL_RETRIES {
-                    if post_res.is_err() {
-                        break;
-                    }
-                    let settled = settle_value(|| read(verify_idx), after.clone());
-                    after = settled;
-                    let (Some(b), Some(a)) = (before.as_deref(), after.as_deref()) else {
-                        break;
-                    };
-                    match plan_tail_retry(b, a, &text_for_post) {
-                        TailPlan::Retype(tail) => {
-                            // A target that took only part of the batch gets
-                            // the rest one paced key at a time.
-                            post_res =
-                                post(&tail, delay_ms.max(cua_driver_core::pacing::TAIL_DELAY_MS));
-                            std::thread::sleep(std::time::Duration::from_millis(40));
-                            after = read(verify_idx);
-                        }
-                        TailPlan::Done => break,
-                    }
-                }
-                let observed = post_message_readback_observed(
+                // A target that took only part of the batch gets the rest one
+                // paced key at a time.
+                let (post_res, after) = retype_dropped_tail(
+                    before.as_deref(),
+                    &text_for_post,
+                    post(&text_for_post, delay_ms),
+                    || read(verify_idx),
+                    |tail| post(tail, delay_ms.max(cua_driver_core::pacing::TAIL_DELAY_MS)),
+                );
+                let observed = typed_text_observed(
                     before.as_deref(),
                     after.as_deref(),
                     &text_for_post,
@@ -588,7 +579,11 @@ impl super::backend::Native {
         .await;
         match result {
             Ok(BackgroundTextOutcome::Refused(refusal, target_class)) => {
-                crate::unfocused_text::unfocused_text_refusal_result(hwnd, &target_class, refusal)
+                cua_driver_core::unfocused_text::unfocused_text_refusal_result(
+                    hwnd,
+                    &target_class,
+                    refusal,
+                )
             }
             Ok(BackgroundTextOutcome::Posted {
                 post_res: Ok(()),
@@ -835,144 +830,6 @@ mod focused_document_result_tests {
     }
 }
 
-const MAX_TAIL_RETRIES: usize = 2;
-
-#[derive(Debug, PartialEq, Eq)]
-enum TailPlan {
-    /// Nothing provable to repair (complete, nothing landed, or garbled).
-    Done,
-    /// The target dropped the end of the text; type exactly this tail.
-    Retype(String),
-}
-
-/// Map CRLF and a bare CR to LF, as keyboard dispatch sends each as one Enter.
-fn normalize_newlines(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-/// Decide whether a typing diff can be repaired by retyping a tail. A field
-/// that the whole text was typed into, at the caret or over a selection, is
-/// done. Otherwise only a non-empty strict prefix of the requested text counts:
-/// an empty insert means the target ignores WM_CHAR (retrying cannot help), and
-/// a non-prefix insert is reordered or garbled (retyping would make it worse).
-fn plan_tail_retry(before: &str, after: &str, requested: &str) -> TailPlan {
-    let w: Vec<char> = normalize_newlines(requested).chars().collect();
-    let b: Vec<char> = normalize_newlines(before).chars().collect();
-    let a: Vec<char> = normalize_newlines(after).chars().collect();
-    if typed_over(&b, &a, &w) {
-        return TailPlan::Done;
-    }
-    let p = b.iter().zip(a.iter()).take_while(|(x, y)| x == y).count();
-    let s = b[p..]
-        .iter()
-        .rev()
-        .zip(a[p..].iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let got = &a[p..a.len() - s];
-    if got.is_empty() || got.len() >= w.len() || !w.starts_with(got) {
-        return TailPlan::Done;
-    }
-    TailPlan::Retype(w[got.len()..].iter().collect())
-}
-
-/// True when `after` is a prefix of `before`, then all of `typed`, then a
-/// suffix of `before`, with the prefix and suffix not overlapping in `before`:
-/// the text was typed at a caret or over a selection. A drop whose missing tail
-/// happens to equal the text after the caret reads the same way; it is left
-/// alone, because retyping a real selection replacement duplicates text.
-fn typed_over(before: &[char], after: &[char], typed: &[char]) -> bool {
-    let p = before
-        .iter()
-        .zip(after.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let tail = before
-        .iter()
-        .rev()
-        .zip(after.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    after
-        .len()
-        .checked_sub(typed.len())
-        .filter(|room| *room <= before.len())
-        .is_some_and(|room| {
-            (room.saturating_sub(tail)..=p.min(room)).any(|q| after[q..q + typed.len()] == *typed)
-        })
-}
-
-/// Poll `read` until two consecutive reads agree (or ~600 ms pass), so the
-/// diff is taken after the target has drained its queue.
-fn settle_value(read: impl Fn() -> Option<String>, mut last: Option<String>) -> Option<String> {
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let now = read();
-        if now == last {
-            return now;
-        }
-        last = now;
-    }
-    last
-}
-
-#[cfg(test)]
-mod tail_retry_tests {
-    use super::*;
-
-    #[test]
-    fn complete_insert_needs_no_retry() {
-        assert_eq!(plan_tail_retry("ab", "abXY\r\nZ", "XY\nZ"), TailPlan::Done);
-    }
-
-    #[test]
-    fn text_that_replaced_a_selection_ending_like_it_is_not_retyped() {
-        assert_eq!(plan_tail_retry("c", "abc", "abc"), TailPlan::Done);
-        assert_eq!(plan_tail_retry("xyz", "abz", "abz"), TailPlan::Done);
-        assert_eq!(plan_tail_retry("c", "abc", "ab"), TailPlan::Done);
-        assert_eq!(plan_tail_retry("10", "110", "110"), TailPlan::Done);
-        assert_eq!(plan_tail_retry("c", "cc", "cc"), TailPlan::Done);
-        assert_eq!(plan_tail_retry("ab", "abab", "abab"), TailPlan::Done);
-    }
-
-    #[test]
-    fn dropped_tail_is_retyped() {
-        assert_eq!(
-            plan_tail_retry("", "hello wo", "hello world!"),
-            TailPlan::Retype("rld!".into())
-        );
-    }
-
-    #[test]
-    fn insert_in_the_middle_is_diffed() {
-        assert_eq!(
-            plan_tail_retry("ad", "abcd", "bcXY"),
-            TailPlan::Retype("XY".into())
-        );
-    }
-
-    #[test]
-    fn nothing_landed_or_garbled_is_not_retyped() {
-        assert_eq!(plan_tail_retry("x", "x", "abc"), TailPlan::Done);
-        assert_eq!(plan_tail_retry("", "acb", "abc"), TailPlan::Done);
-    }
-}
-
-fn post_message_readback_observed(
-    before: Option<&str>,
-    after: Option<&str>,
-    requested_text: &str,
-) -> bool {
-    let chars = |s: &str| normalize_newlines(s).chars().collect::<Vec<char>>();
-    matches!(
-        (before, after),
-        (Some(before), Some(after))
-            if before != after
-                && (after.contains(requested_text)
-                    || typed_over(&chars(before), &chars(after), &chars(requested_text)))
-    )
-}
-
 fn value_write_structured_result(
     text_len: usize,
     verify: &str,
@@ -1014,73 +871,10 @@ fn changed_contains_post_message_result(text_len: usize) -> serde_json::Value {
 
 #[cfg(test)]
 mod post_message_readback_tests {
-    use super::{
-        changed_contains_post_message_result, post_message_readback_observed,
-        unchanged_post_message_result,
-    };
+    use super::{changed_contains_post_message_result, unchanged_post_message_result};
 
     #[test]
-    fn observes_only_a_changed_value_containing_the_requested_text() {
-        assert!(post_message_readback_observed(
-            Some("prefix"),
-            Some("prefixhello"),
-            "hello"
-        ));
-        assert!(!post_message_readback_observed(None, None, "hello"));
-        assert!(!post_message_readback_observed(
-            Some("hello"),
-            Some("hello"),
-            "hello"
-        ));
-        assert!(!post_message_readback_observed(
-            Some(""),
-            Some("h"),
-            "hello"
-        ));
-        assert!(!post_message_readback_observed(
-            Some("before"),
-            Some("different"),
-            "hello"
-        ));
-    }
-
-    #[test]
-    fn text_typed_over_a_selection_is_observed_and_an_unchanged_value_is_not() {
-        assert!(!post_message_readback_observed(
-            Some(""),
-            Some("ab"),
-            "a\rb"
-        ));
-        assert!(post_message_readback_observed(
-            Some(""),
-            Some("a\r\nb"),
-            "a\rb"
-        ));
-        assert!(post_message_readback_observed(
-            Some(""),
-            Some("a\r\nb"),
-            "a\nb"
-        ));
-        assert!(post_message_readback_observed(
-            Some("10"),
-            Some("110"),
-            "110"
-        ));
-        assert!(post_message_readback_observed(
-            Some("xyz"),
-            Some("abz"),
-            "abz"
-        ));
-        assert!(!post_message_readback_observed(
-            Some("abc"),
-            Some("abc"),
-            "abc"
-        ));
-        assert!(!post_message_readback_observed(
-            Some("hello world"),
-            Some("hello world"),
-            "lo"
-        ));
+    fn an_unchanged_value_is_unverifiable() {
         let unchanged = unchanged_post_message_result(2);
         assert_eq!(unchanged["verify"], "unchanged");
         assert_eq!(unchanged["effect"], "unverifiable");
@@ -1114,18 +908,27 @@ struct ValueWrite {
     provider_failed: bool,
 }
 
+enum ValueAttempt {
+    Written(ValueWrite),
+    /// The field's current value could not be read, so nothing was written.
+    Unreadable,
+}
+
 // Only the absence of a writable pattern permits WM_CHAR fallback. A provider
 // can apply the write and then return a COM error, so every attempt needs a
-// fresh read-back.
+// fresh read-back. A dispatch that returns None wrote nothing: its field's value
+// was unreadable.
 fn attempt_value_write<P, E>(
     pattern: Option<P>,
-    dispatch: impl FnOnce(P) -> (String, ValueInsertion, Result<(), E>),
-) -> Option<ValueWrite> {
-    let (before, insertion, status) = dispatch(pattern?);
-    Some(ValueWrite {
-        before,
-        insertion,
-        provider_failed: status.is_err(),
+    dispatch: impl FnOnce(P) -> Option<(String, ValueInsertion, Result<(), E>)>,
+) -> Option<ValueAttempt> {
+    Some(match dispatch(pattern?) {
+        Some((before, insertion, status)) => ValueAttempt::Written(ValueWrite {
+            before,
+            insertion,
+            provider_failed: status.is_err(),
+        }),
+        None => ValueAttempt::Unreadable,
     })
 }
 
@@ -1321,9 +1124,12 @@ mod value_write_readback_tests {
             let before = field.clone();
             let insertion = plan_value_insertion(&before, Some(("100", "", "")), "Q");
             field.clone_from(&insertion.value);
-            (before, insertion, Err("E_FAIL"))
+            Some((before, insertion, Err("E_FAIL")))
         })
         .expect("an attempted SetValue must not fall through to WM_CHAR");
+        let super::ValueAttempt::Written(write) = write else {
+            panic!("a readable value is written");
+        };
         assert!(write.provider_failed);
         assert_eq!(field, "100Q");
         for (observed, expected) in [
@@ -1341,6 +1147,13 @@ mod value_write_readback_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn an_unreadable_value_is_never_written() {
+        let attempt = super::attempt_value_write::<(), ()>(Some(()), |()| None)
+            .expect("a pattern that exists never falls through to WM_CHAR");
+        assert!(matches!(attempt, super::ValueAttempt::Unreadable));
     }
 
     #[test]

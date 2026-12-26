@@ -344,6 +344,23 @@ pub(crate) fn walk_window_state(
     unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, Some(pid)) }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TreeReader {
+    Msaa,
+    Uia,
+    Refused(String),
+}
+
+/// Refuse only a UIA walk: walking a higher-integrity window's tree has crashed
+/// uiautomationcore.dll inside the Driver (#3656). A window read through MSAA
+/// never enters that DLL's walk, so it needs no integrity check.
+fn tree_reader(msaa: bool, refusal: impl FnOnce() -> Option<String>) -> TreeReader {
+    if msaa {
+        return TreeReader::Msaa;
+    }
+    refusal().map_or(TreeReader::Uia, TreeReader::Refused)
+}
+
 unsafe fn walk_tree_unsafe(
     hwnd: u64,
     query: Option<&str>,
@@ -380,8 +397,14 @@ unsafe fn walk_tree_unsafe(
     // The UIA pattern dispatches we lose for SALFRAME (Toggle / Select /
     // ExpandCollapse) only matter for WinUI3 controls, which VCL doesn't
     // host. Net win.
-    if floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL") {
-        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
+    let msaa =
+        floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL");
+    match tree_reader(msaa, || crate::input::uia_walk_blocked_by_uipi(hwnd)) {
+        TreeReader::Msaa => {
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget)
+        }
+        TreeReader::Refused(refusal) => return unread_tree(refusal),
+        TreeReader::Uia => {}
     }
 
     nav::with_client(|client| walk_client(client, hwnd_win, query, max_depth, budget, popup_pid))
@@ -433,10 +456,7 @@ unsafe fn walk_client(
         state.budget.count_matches(q);
     }
     state.complete = client.complete;
-    let whole_window = Walker {
-        client,
-        native_only: false,
-    };
+    let whole_window = Walker { client };
     whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate
@@ -497,7 +517,6 @@ struct Place {
 
 struct Walker<'a> {
     client: &'a nav::Client,
-    native_only: bool,
 }
 
 impl Walker<'_> {
@@ -569,15 +588,9 @@ impl Walker<'_> {
             place.parent_index,
             place.in_web_content,
             state,
-            !self.native_only,
         );
         if !state.can_fetch() {
             return false;
-        }
-        // Native browser evidence stops at Document itself. Never ask a page
-        // for even its first child or treat page-controlled nodes as chrome.
-        if self.native_only && (emitted.document || place.depth == DEFAULT_MAX_DEPTH) {
-            return true;
         }
         let (depth, logical_depth) =
             child_depths(place.depth, place.logical_depth, emitted.anonymous_wrapper);
@@ -616,42 +629,6 @@ const NODE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_SelectionItemIsSelectedPropertyId,
 ];
 
-/// Walk only a window's native (non-renderer) accessibility tree.
-///
-/// [`walk_tree`] descends into the active tab's web document. When a Chromium
-/// renderer stops answering UIA, a call into that document blocks until it
-/// times out, even though the browser's own tab strip, toolbar and omnibox
-/// are still live (#4121: Edge 153 after a CDP session, about 10 s per
-/// walk). The bounded walker stops at each `Document` so browser chrome
-/// stays observable. The `Document`
-/// node itself is still reported, so callers can prove which page is
-/// committed without trusting any renderer-owned descendant.
-///
-/// Returns `Err` when any native level cannot be read. A partial native tree
-/// would misstate tab topology, so callers must treat it as unavailable.
-pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
-    nav::with_client(|client| unsafe {
-        let root = client
-            .automation
-            .ElementFromHandleBuildCache(HWND(hwnd as *mut _), &client.one)
-            .map_err(|e| format!("native UIA root could not be read: {e}"))?;
-        let mut budget = WalkBudget::nodes_only(DEFAULT_MAX_TOTAL_ELEMENTS);
-        let mut state = WalkState::new(&mut budget, DEFAULT_MAX_DEPTH);
-        state.complete = client.complete;
-        let native = Walker {
-            client,
-            native_only: true,
-        };
-        native.walk_root(&root, &mut state);
-        if state.complete {
-            Ok(state.nodes)
-        } else {
-            release_walk_nodes(state.nodes);
-            Err("the native UIA tree was incomplete".to_owned())
-        }
-    })?
-}
-
 /// What [`emit_cached_node`] tells the walker about one element.
 struct Emitted {
     document: bool,
@@ -668,7 +645,6 @@ fn emit_cached_node(
     parent_index: Option<usize>,
     in_web_content: bool,
     state: &mut WalkState<'_>,
-    render: bool,
 ) -> Emitted {
     let raw_control_type = read_cached_control_type(element);
     let projected_hwnd = (!in_web_content
@@ -768,7 +744,7 @@ fn emit_cached_node(
             parent_element_index: parent_index,
             in_web_content,
         };
-        let line = render.then(|| format_node_line(&node));
+        let line = Some(format_node_line(&node));
         state.push(node, depth, element_index, line);
     }
     Emitted {
@@ -800,7 +776,7 @@ fn win32_control_role(class: &str, style: i32) -> Option<&'static str> {
     }
 }
 
-fn inspect_win32_control_role(raw_hwnd: isize) -> Option<&'static str> {
+pub(crate) fn inspect_win32_control_role(raw_hwnd: isize) -> Option<&'static str> {
     let class = crate::win32::combo::class_name(raw_hwnd);
     if class.is_empty() {
         return None;
@@ -988,6 +964,9 @@ fn cached_actions(
             continue;
         }
         actions.push(action.to_owned());
+        if id == UIA_IsExpandCollapsePatternAvailablePropertyId {
+            actions.push("collapse".into());
+        }
         if id == UIA_IsTogglePatternAvailablePropertyId {
             toggle = true;
             selected = cached_toggle(element);
@@ -1080,6 +1059,17 @@ pub(crate) fn format_node_line(node: &UiaNode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_uia_refusal_does_not_stop_an_msaa_read() {
+        let refused = || Some("uia_integrity_unknown: denied".to_owned());
+        assert_eq!(tree_reader(true, refused), TreeReader::Msaa);
+        assert_eq!(
+            tree_reader(false, refused),
+            TreeReader::Refused("uia_integrity_unknown: denied".into())
+        );
+        assert_eq!(tree_reader(false, || None), TreeReader::Uia);
+    }
 
     #[test]
     fn desktop_fallback_excludes_other_frames_in_the_same_host_process() {

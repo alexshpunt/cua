@@ -139,7 +139,7 @@ impl Drop for AbandonOnDrop {
 pub struct Request<'a> {
     pub(crate) action: Option<&'a Arc<Action>>,
     pub(crate) target: Option<cua_driver_core::desktop_state::Window>,
-    pub(crate) gate: Option<&'a crate::wayland::kwin_gate::Gate>,
+    pub(crate) gate: Option<&'a dyn crate::wayland::gate::InputGate>,
     pub(crate) transaction: Option<&'a cua_driver_core::tool::DesktopLease>,
 }
 
@@ -180,7 +180,7 @@ impl<'a> Request<'a> {
     }
 
     pub(crate) fn deadline(self, cap: Duration) -> Instant {
-        let end = crate::interaction::operation_deadline(cap);
+        let end = cua_driver_core::desktop_state::foreground::operation_deadline(cap);
         self.action.map_or(end, |action| end.min(action.deadline))
     }
 

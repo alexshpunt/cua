@@ -33,13 +33,18 @@ pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
 #[cfg(target_os = "macos")]
-mod events;
-#[cfg(target_os = "macos")]
-pub mod fast_path_guard;
-#[cfg(target_os = "macos")]
-pub mod focus_guard;
+#[doc(hidden)]
+pub mod events;
+// Asks the system for nothing, so its tests run on every host.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod focus;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
+#[cfg(target_os = "macos")]
+pub mod grant_prompt;
+#[cfg(target_os = "macos")]
+pub mod hid_activity;
 #[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
@@ -59,8 +64,6 @@ pub mod security_prompt;
 #[cfg(target_os = "macos")]
 pub mod session;
 #[cfg(target_os = "macos")]
-pub mod session_resources;
-#[cfg(target_os = "macos")]
 pub mod terminal;
 #[cfg(target_os = "macos")]
 pub mod tools;
@@ -74,6 +77,9 @@ pub mod window_change_detector;
 mod window_kind;
 #[cfg(target_os = "macos")]
 pub mod windows;
+
+#[cfg(target_os = "macos")]
+pub use ax::main_thread::{run_main_runloop, stop_main_runloop};
 
 use cua_driver_core::tool::ToolRegistry;
 

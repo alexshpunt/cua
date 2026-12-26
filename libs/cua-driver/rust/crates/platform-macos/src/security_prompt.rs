@@ -62,7 +62,7 @@ pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), ToolResult> {
     let protected = match owner.kind {
         PromptOwner::None => false,
         PromptOwner::Always => true,
-        PromptOwner::ConsentAlertsOnly => crate::windows::on_screen_windows_any_layer()
+        PromptOwner::ConsentAlertsOnly => crate::windows::on_screen_descriptions()
             .into_iter()
             .any(|window| window.pid == pid && is_consent_window(pid, window.window_id)),
     };
@@ -77,6 +77,18 @@ pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), ToolResult> {
 /// layer and in any order: prompts float above app windows, and a
 /// transparent overlay in front of one must not hide it.
 pub fn refuse_point(input: PromptInput, x: f64, y: f64) -> Result<(), PromptProtected> {
+    refuse_points(input, &[(x, y)])
+}
+
+/// Like [`refuse_point`], inspecting a fresh all-layer on-screen window list
+/// captured earlier in the same call with no intervening sleep, warp,
+/// activation, or input dispatch.
+pub(crate) fn refuse_point_in(
+    windows: &[crate::windows::WindowDescription],
+    input: PromptInput,
+    x: f64,
+    y: f64,
+) -> Result<(), PromptProtected> {
     if input == PromptInput::Allow {
         return Ok(());
     }
@@ -87,21 +99,72 @@ pub fn refuse_point(input: PromptInput, x: f64, y: f64) -> Result<(), PromptProt
             false => Ok(()),
         };
     }
-    let covering = crate::windows::on_screen_windows_any_layer()
-        .into_iter()
-        .filter(|window| {
+    refuse_points_in_with(&[(x, y)], windows, Owner::of, is_consent_window)
+}
+
+/// Like [`refuse_point`], checking every point in `points` against a single
+/// fresh all-layer on-screen window snapshot (for multi-point gestures such as
+/// foreground drags). Points are checked in order so an earlier point's
+/// refusal takes precedence.
+pub fn refuse_points(input: PromptInput, points: &[(f64, f64)]) -> Result<(), PromptProtected> {
+    if input == PromptInput::Allow || points.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(shown) = fixture::shown() {
+        return match points.iter().any(|&(x, y)| shown.covers(x, y)) {
+            true => Err(shown.refusal()),
+            false => Ok(()),
+        };
+    }
+    refuse_points_with(
+        points,
+        crate::windows::on_screen_descriptions,
+        Owner::of,
+        is_consent_window,
+    )
+}
+
+fn refuse_points_with(
+    points: &[(f64, f64)],
+    capture: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
+    owner_of: impl FnMut(i32) -> Owner,
+    is_consent: impl FnMut(i32, u32) -> bool,
+) -> Result<(), PromptProtected> {
+    if points.is_empty() {
+        return Ok(());
+    }
+    let windows = capture();
+    refuse_points_in_with(points, &windows, owner_of, is_consent)
+}
+
+fn refuse_points_in_with(
+    points: &[(f64, f64)],
+    windows: &[crate::windows::WindowDescription],
+    mut owner_of: impl FnMut(i32) -> Owner,
+    mut is_consent: impl FnMut(i32, u32) -> bool,
+) -> Result<(), PromptProtected> {
+    if points.is_empty() {
+        return Ok(());
+    }
+    let mut owners = std::collections::HashMap::new();
+    for &(x, y) in points {
+        let covering = windows.iter().filter(|window| {
             let b = &window.bounds;
             x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
         });
-    for window in covering {
-        let owner = Owner::of(window.pid);
-        let protected = match owner.kind {
-            PromptOwner::None => false,
-            PromptOwner::Always => true,
-            PromptOwner::ConsentAlertsOnly => is_consent_window(window.pid, window.window_id),
-        };
-        if protected {
-            return Err(owner.refusal());
+        for window in covering {
+            let owner = owners
+                .entry(window.pid)
+                .or_insert_with(|| owner_of(window.pid));
+            let protected = match owner.kind {
+                PromptOwner::None => false,
+                PromptOwner::Always => true,
+                PromptOwner::ConsentAlertsOnly => is_consent(window.pid, window.window_id),
+            };
+            if protected {
+                return Err(owner.refusal());
+            }
         }
     }
     Ok(())
@@ -119,47 +182,10 @@ pub fn refuse_frontmost_keys(input: PromptInput) -> Result<(), PromptProtected> 
     if let Some(shown) = fixture::shown() {
         return Err(shown.refusal());
     }
-    let Some(pid) = crate::apps::frontmost_pid() else {
+    let Some(pid) = crate::apps::frontmost_pid_fresh() else {
         return Ok(());
     };
     refuse_pid(input, pid).map_err(|_| Owner::of(pid).refusal())
-}
-
-/// The processes that draw keychain and password prompts: SecurityAgent
-/// ("… wants to use your confidential information stored in … in your
-/// keychain", administrator password sheets) and LocalAuthentication's Touch
-/// ID / password panel. Bundle id and executable name; either one matches.
-const KEYCHAIN_PROMPT_OWNERS: &[(&str, &str)] = &[
-    ("com.apple.SecurityAgent", "SecurityAgent"),
-    ("com.apple.LocalAuthentication.UIAgent", "coreautha"),
-];
-
-fn is_keychain_prompt_owner(bundle_id: Option<&str>, process_name: Option<&str>) -> bool {
-    KEYCHAIN_PROMPT_OWNERS
-        .iter()
-        .any(|(bundle, name)| bundle_id == Some(*bundle) || process_name == Some(*name))
-}
-
-/// Whether a keychain or password prompt is on screen. A browser that reads
-/// a keychain secret waits on such a prompt, and each further launch queues
-/// another, so isolated browser launches stop while one is open. Other
-/// prompts (privacy consent, Gatekeeper) do not hold a launch up and do not
-/// count. Only looks: nothing here answers, dismisses or types into a prompt.
-pub fn security_prompt_on_screen() -> bool {
-    #[cfg(test)]
-    if fixture::shown().is_some() {
-        return true;
-    }
-    let mut seen = std::collections::HashSet::new();
-    crate::windows::on_screen_windows_any_layer()
-        .into_iter()
-        .filter(|window| seen.insert(window.pid))
-        .any(|window| {
-            is_keychain_prompt_owner(
-                crate::apps::bundle_id_for_pid(window.pid).as_deref(),
-                process_name(window.pid).as_deref(),
-            )
-        })
 }
 
 struct Owner {
@@ -426,43 +452,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_keychain_and_password_prompts_hold_up_browser_launches() {
-        assert!(is_keychain_prompt_owner(
-            Some("com.apple.SecurityAgent"),
-            None
-        ));
-        assert!(is_keychain_prompt_owner(None, Some("SecurityAgent")));
-        assert!(is_keychain_prompt_owner(None, Some("coreautha")));
-        for (bundle, name) in [
-            (
-                "com.apple.accessibility.universalAccessAuthWarn",
-                "universalAccessAuthWarn",
-            ),
-            ("com.apple.coreservices.uiagent", "CoreServicesUIAgent"),
-            ("com.apple.UserNotificationCenter", "UserNotificationCenter"),
-            ("com.google.Chrome", "Google Chrome"),
-        ] {
-            assert!(
-                !is_keychain_prompt_owner(Some(bundle), Some(name)),
-                "{name}"
-            );
-        }
-        // Every keychain prompt owner is also a prompt that input never reaches.
-        for (bundle, name) in KEYCHAIN_PROMPT_OWNERS {
-            assert_eq!(
-                security_prompt::macos_prompt_owner(Some(bundle), Some(name)),
-                PromptOwner::Always
-            );
-        }
-    }
-
-    #[test]
-    fn a_shown_prompt_is_reported_to_browser_launches() {
-        let _shown = fixture::PromptShown::start();
-        assert!(security_prompt_on_screen());
-    }
-
-    #[test]
     fn this_process_is_not_a_prompt() {
         let pid = std::process::id() as i32;
         assert!(refuse_pid(PromptInput::Refuse, pid).is_ok());
@@ -498,7 +487,7 @@ mod tests {
     #[test]
     #[ignore = "reads the live desktop's prompt windows"]
     fn on_screen_prompts_are_classified() {
-        for window in crate::windows::on_screen_windows_any_layer() {
+        for window in crate::windows::on_screen_descriptions() {
             let owner = Owner::of(window.pid);
             let consent = match owner.kind {
                 PromptOwner::None => continue,
@@ -565,5 +554,180 @@ mod tests {
         );
         assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
         assert!(tool_result(&anyhow::anyhow!("other failure")).is_none());
+    }
+
+    #[test]
+    fn refuse_points_scans_once_checks_all_layers_and_preserves_order() {
+        use crate::windows::{WindowBounds, WindowDescription};
+        let win = |id, pid, layer, x, y, width, height, alpha| WindowDescription {
+            window_id: id,
+            pid,
+            app_name: format!("App{id}"),
+            title: String::new(),
+            bounds: WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer,
+            is_on_screen: true,
+            alpha,
+        };
+        let owner = |pid| match pid {
+            10 => Owner {
+                kind: PromptOwner::None,
+                name: "Overlay".to_owned(),
+            },
+            20 => Owner {
+                kind: PromptOwner::Always,
+                name: "SecurityAgent".to_owned(),
+            },
+            30 => Owner {
+                kind: PromptOwner::Always,
+                name: "coreautha".to_owned(),
+            },
+            40 => Owner {
+                kind: PromptOwner::ConsentAlertsOnly,
+                name: "UserNotificationCenter".to_owned(),
+            },
+            _ => Owner {
+                kind: PromptOwner::None,
+                name: "Other".to_owned(),
+            },
+        };
+
+        // Empty points list skips capture completely.
+        assert!(refuse_points_with(
+            &[],
+            || panic!("empty points must not capture"),
+            owner,
+            |_, _| false,
+        )
+        .is_ok());
+
+        // Allow skips capture completely.
+        assert!(refuse_points(PromptInput::Allow, &[(50.0, 50.0), (250.0, 50.0)]).is_ok());
+
+        // Two safe points scan once and memoize Owner::of per pid.
+        let mut captures = 0usize;
+        let mut owner_calls = 0usize;
+        let res = refuse_points_with(
+            &[(50.0, 50.0), (80.0, 80.0)],
+            || {
+                captures += 1;
+                vec![win(1, 10, 0, 0.0, 0.0, 200.0, 200.0, 1.0)]
+            },
+            |pid| {
+                owner_calls += 1;
+                owner(pid)
+            },
+            |_, _| false,
+        );
+        assert!(res.is_ok());
+        assert_eq!(captures, 1);
+        assert_eq!(owner_calls, 1);
+
+        // Second point landing on a floating high-layer prompt behind a
+        // transparent overlay is still refused in a single scan.
+        let mut captures = 0usize;
+        let err = refuse_points_with(
+            &[(10.0, 10.0), (250.0, 50.0)],
+            || {
+                captures += 1;
+                vec![
+                    win(1, 10, 2000, 0.0, 0.0, 400.0, 400.0, 0.0),
+                    win(2, 20, 1000, 200.0, 0.0, 100.0, 100.0, 1.0),
+                ]
+            },
+            owner,
+            |_, _| false,
+        )
+        .unwrap_err();
+        assert_eq!(captures, 1);
+        assert_eq!(err.owner, "SecurityAgent");
+
+        // Earlier point's refusal takes precedence over a later point's refusal.
+        let err = refuse_points_with(
+            &[(50.0, 50.0), (250.0, 50.0)],
+            || {
+                vec![
+                    win(2, 20, 1000, 0.0, 0.0, 100.0, 100.0, 1.0),
+                    win(3, 30, 1000, 200.0, 0.0, 100.0, 100.0, 1.0),
+                ]
+            },
+            owner,
+            |_, _| false,
+        )
+        .unwrap_err();
+        assert_eq!(err.owner, "SecurityAgent");
+
+        // ConsentAlertsOnly checks is_consent per window.
+        let err = refuse_points_with(
+            &[(50.0, 50.0), (250.0, 50.0)],
+            || {
+                vec![
+                    win(4, 40, 25, 0.0, 0.0, 100.0, 100.0, 1.0),
+                    win(5, 40, 25, 200.0, 0.0, 100.0, 100.0, 1.0),
+                ]
+            },
+            owner,
+            |pid, wid| pid == 40 && wid == 5,
+        )
+        .unwrap_err();
+        assert_eq!(err.owner, "UserNotificationCenter");
+    }
+
+    #[test]
+    fn refuse_point_in_checks_precaptured_windows_and_respects_allow_and_fixture() {
+        use crate::windows::{WindowBounds, WindowDescription};
+        let prompt_win = WindowDescription {
+            window_id: 7,
+            pid: 20,
+            app_name: "SecurityAgent".into(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            layer: 1000,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let owner = |pid| match pid {
+            20 => Owner {
+                kind: PromptOwner::Always,
+                name: "SecurityAgent".to_owned(),
+            },
+            _ => Owner {
+                kind: PromptOwner::None,
+                name: "Other".to_owned(),
+            },
+        };
+        let err = refuse_points_in_with(
+            &[(50.0, 50.0)],
+            std::slice::from_ref(&prompt_win),
+            owner,
+            |_, _| false,
+        )
+        .unwrap_err();
+        assert_eq!(err.owner, "SecurityAgent");
+        assert!(
+            refuse_points_in_with(&[(150.0, 50.0)], &[prompt_win], owner, |_, _| false).is_ok()
+        );
+
+        // Fixture prompt on the current thread is enforced by refuse_point_in,
+        // while PromptInput::Allow bypasses it.
+        let _guard = fixture::PromptShown::over((10.0, 10.0, 50.0, 50.0));
+        assert_eq!(
+            refuse_point_in(&[], PromptInput::Refuse, 25.0, 25.0)
+                .unwrap_err()
+                .owner,
+            "SecurityAgent"
+        );
+        assert!(refuse_point_in(&[], PromptInput::Refuse, 90.0, 90.0).is_ok());
+        assert!(refuse_point_in(&[], PromptInput::Allow, 25.0, 25.0).is_ok());
     }
 }

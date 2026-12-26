@@ -57,6 +57,7 @@ mod linux_wayland;
 pub(crate) mod linux_x11;
 mod tool_input;
 
+use cua_driver_core::driver_surface::DriverSurface;
 use cua_driver_core::protocol::{Content, ToolResult};
 use cua_driver_core::tool::ToolRegistry;
 use cua_media_protocol::{
@@ -786,8 +787,8 @@ pub struct CuaDisplayProvider(#[allow(dead_code)] Arc<CuaProviderInner>);
 
 const DISPLAY_KEY_PREFIX: &str = "display:";
 
-/// Whether the desktop is a Hyprland (Wayland) session, which the X11
-/// backends cannot see into (see [`linux_wayland`]).
+/// Whether the desktop is a supported Wayland session (Hyprland or niri),
+/// which the X11 backends cannot see into (see [`linux_wayland`]).
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_session() -> bool {
     linux_wayland::active()
@@ -899,10 +900,10 @@ pub struct CuaProviderBundle {
     pub presence: Arc<CuaPresenceOverlay>,
     pub displays: Arc<CuaDisplayProvider>,
     pub launcher: Arc<CuaAppLauncher>,
-    /// The embedded cua-driver tool registry, so an embedder (cua-spacesd) can serve
+    /// The embedded cua-driver, so an embedder (cua-spacesd) can serve
     /// cua-driver's own MCP over it — driving THIS process's cua-driver, whose
-    /// cursor moves fire the cursor hook.
-    pub registry: Arc<cua_driver_core::tool::ToolRegistry>,
+    /// cursor moves fire the cursor hook. It ends driver sessions left idle.
+    pub driver: Arc<DriverSurface>,
 }
 
 /// Stable, server-side application selection. The `Id` value maps to a
@@ -968,25 +969,10 @@ impl CuaProviderBundle {
                 "application selector must not be empty",
             ));
         }
-        // Build under the runtime scope the registry's own invocations run in
-        // (the process authorization's legacy context), as cua-driver-sdk
-        // does: element caches remember the scope they were created in, and
-        // a mismatch refuses every element token they hand out.
-        let scope = cua_driver_core::session_authorization::configured_registry()
-            .and_then(|registry| registry.legacy_context())
-            .map(|context| context.runtime_scope_key());
-        let registry = match scope {
-            Ok(scope) => cua_driver_core::tool::with_runtime_scope(scope, platform_registry)?,
-            Err(error) => {
-                tracing::warn!(%error, "no driver authorization context; element tokens use the legacy scope");
-                platform_registry()?
-            }
-        };
-        let registry = Arc::new(registry);
-        registry.init_self_weak();
+        let driver = DriverSurface::for_process(platform_registry)?;
         let inner = Arc::new(CuaProviderInner {
             catalog: Mutex::new(TargetCatalog::default()),
-            registry,
+            registry: driver.registry().clone(),
             next_snapshot: AtomicU32::new(1),
             coordinate_session_configured: AtomicBool::new(false),
             human_sessions_configured: Mutex::new(std::collections::HashSet::new()),
@@ -1005,7 +991,6 @@ impl CuaProviderBundle {
                 hook_inner.on_cursor_event(ev)
             });
         }
-        let registry = inner.registry.clone();
         Ok(Self {
             targets: Arc::new(CuaTargetProvider(inner.clone())),
             captures: Arc::new(CuaCaptureProvider(inner.clone())),
@@ -1016,7 +1001,7 @@ impl CuaProviderBundle {
             presence: Arc::new(CuaPresenceOverlay(inner.clone())),
             displays: Arc::new(CuaDisplayProvider(inner.clone())),
             launcher: Arc::new(CuaAppLauncher(inner)),
-            registry,
+            driver,
         })
     }
 }
@@ -2626,33 +2611,38 @@ async fn resize_native_window(
             "target window identifier is invalid",
         )
     })?;
-    platform_macos::focus_guard::with_focus_suppressed_now(
-        Some(pid),
-        "rcdp.window_geometry",
-        || async move {
-            tokio::task::spawn_blocking(move || {
-                macos_geometry::resize_window_by_id(
-                    pid,
-                    window_id,
-                    f64::from(width_points),
-                    f64::from(height_points),
-                )
-            })
-            .await
-        },
-    )
-    .await
-    .map_err(|error| {
-        ProviderError::new(
-            ProviderErrorCode::DeliveryFailed,
-            format!("host window resize task failed: {error}"),
+    let guard = platform_macos::key_focus_guard::KEY_FOCUS;
+    let resized = guard
+        .suppressed(
+            Some(pid),
+            guard.prior(),
+            "rcdp.window_geometry",
+            None,
+            || async move {
+                tokio::task::spawn_blocking(move || {
+                    macos_geometry::resize_window_by_id(
+                        pid,
+                        window_id,
+                        f64::from(width_points),
+                        f64::from(height_points),
+                    )
+                })
+                .await
+            },
         )
-    })?
-    .map(|bounds| AppliedWindowGeometry {
-        width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-        height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-    })
-    .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
+        .await;
+    resized
+        .map_err(|error| {
+            ProviderError::new(
+                ProviderErrorCode::DeliveryFailed,
+                format!("host window resize task failed: {error}"),
+            )
+        })?
+        .map(|bounds| AppliedWindowGeometry {
+            width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+            height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+        })
+        .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
 }
 
 #[cfg(target_os = "windows")]

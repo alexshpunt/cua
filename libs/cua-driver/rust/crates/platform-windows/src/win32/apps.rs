@@ -90,6 +90,51 @@ pub(crate) fn process_name_and_path(pid: u32) -> Option<(String, Option<String>)
         .map(|process| (process.name, None))
 }
 
+/// The arguments `pid` was started with, its program first.
+pub(crate) fn process_arguments(pid: u32) -> Option<Vec<String>> {
+    use windows::core::PCWSTR;
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL, UNICODE_STRING};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+    const PROCESS_COMMAND_LINE_INFORMATION: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
+
+    // SAFETY: each buffer outlives the call that fills it and is as large as
+    // that call is told, and Windows returns a string inside the buffer.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let read = |buffer: *mut std::ffi::c_void, size: u32, needed: &mut u32| {
+            let class = PROCESS_COMMAND_LINE_INFORMATION;
+            NtQueryInformationProcess(process, class, buffer, size, needed)
+        };
+        let mut size = 0;
+        let _ = read(std::ptr::null_mut(), 0, &mut size);
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(2)];
+        let status = read(buffer.as_mut_ptr().cast(), size, &mut 0);
+        let _ = CloseHandle(process);
+        status.ok().ok()?;
+        let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+        if text.Buffer.is_null() || text.Length == 0 {
+            return None;
+        }
+        let mut line =
+            std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2).to_vec();
+        line.push(0);
+        let mut count = 0;
+        let list = CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count);
+        if list.is_null() {
+            return None;
+        }
+        let args = std::slice::from_raw_parts(list, count as usize)
+            .iter()
+            .map(|arg| String::from_utf16_lossy(arg.as_wide()))
+            .collect();
+        LocalFree(Some(HLOCAL(list.cast())));
+        Some(args)
+    }
+}
+
 /// Return `true` only when `pid` is positively known to have exited.
 ///
 /// PID `0` (unknown/brokered) and processes that cannot be opened due to
@@ -206,6 +251,23 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
+/// When `pid` started, as raw `FILETIME` ticks. With the pid it names one
+/// process run, since Windows reuses pids.
+pub(crate) fn process_started(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the handle is owned below and the four times outlive the call.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = windows::core::Owned::new(process);
+        GetProcessTimes(*process, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
+    }
+    Some(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+}
+
 /// Return the launch receipt root and its transitive descendants, root first.
 /// Executable-name similarity does not establish launch ancestry.
 pub fn related_processes(root_pid: u32, _exe_basename: &str) -> Vec<u32> {
@@ -240,6 +302,20 @@ mod tests {
         child.wait().unwrap();
         // `child` still holds the process object, so its pid is not reused.
         assert!(!process_exists(child.id()));
+    }
+
+    #[test]
+    fn a_process_start_time_is_stable_and_tells_runs_apart() {
+        let own = process_started(std::process::id()).expect("query own start time");
+        assert_eq!(process_started(std::process::id()), Some(own));
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let started = process_started(child.id()).expect("query child start time");
+        child.wait().unwrap();
+        assert!(started > own, "the child started after this process");
+        assert_eq!(process_started(0), None);
     }
 
     #[test]

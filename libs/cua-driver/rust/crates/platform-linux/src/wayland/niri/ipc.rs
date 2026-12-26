@@ -12,7 +12,7 @@ const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
 // ── Session ──────────────────────────────────────────────────────────────────
 
-use crate::wayland_display::WaylandCompositor::Niri;
+use crate::wayland_display::IpcCompositor::Niri;
 
 /// Prefer the configured socket. Otherwise derive niri's socket name from
 /// the display and its peer PID. The probe still attests every connection.
@@ -59,7 +59,7 @@ pub fn is_session() -> bool {
     if let Some(known) = Niri.known() {
         return known;
     }
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = operation_deadline(QUERY_TIMEOUT);
     let Some(path) = socket_path(deadline) else {
         return false;
     };
@@ -77,9 +77,7 @@ pub(super) fn attested_connection(deadline: Instant) -> Result<UnixStream> {
 
 pub(in crate::wayland) fn attested_wayland_socket() -> Result<UnixStream> {
     let pinned = Niri.peer()?;
-    let socket = wayland_socket_with_timeout(
-        Niri.remaining(crate::interaction::operation_deadline(QUERY_TIMEOUT))?,
-    )?;
+    let socket = wayland_socket_with_timeout(Niri.remaining(operation_deadline(QUERY_TIMEOUT))?)?;
     let peer = peer_pid(socket.as_raw_fd())?;
     if peer != pinned {
         bail!("WAYLAND_DISPLAY is served by pid {peer}, not the recognised niri pid {pinned}");
@@ -452,7 +450,7 @@ impl IpcOutput {
             .current_mode
             .and_then(|index| self.modes.get(index))
             .with_context(|| format!("niri output {} has no current mode", self.name))?;
-        let (width, height) = super::super::logical_output_size(
+        let (width, height) = super::super::geometry::logical_output_size(
             (mode.width, mode.height),
             transform_code(&logical.transform)?,
         );

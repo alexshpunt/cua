@@ -52,6 +52,50 @@ use x11rb::COPY_DEPTH_FROM_PARENT;
 pub const CODE_UNAVAILABLE: &str = "foreground_unavailable";
 pub const CODE_TIMEOUT: &str = "foreground_timeout";
 
+/// Where the input focus was after the body ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusAfter {
+    /// Inside the target toplevel.
+    Target,
+    /// Inside another toplevel owned by the same process (a dialog opened or
+    /// closed, a new document window, ...).
+    SamePid,
+    /// Somewhere else entirely.
+    Elsewhere,
+    /// Could not be determined before the post-check deadline.
+    Unknown,
+}
+
+impl FocusAfter {
+    /// Judge from where the focused window sits: inside the target, inside
+    /// another window of the target process, or owned by the target's pid.
+    /// The pid was read before the body, so a body that closed the target
+    /// (Escape on a dialog, alt+F4, a popup item click) still compares.
+    /// Unknown owners are elsewhere.
+    pub fn of(
+        in_target: bool,
+        in_target_process_window: bool,
+        target_pid: Option<u32>,
+        focused_pid: Option<u32>,
+    ) -> Self {
+        match (target_pid, focused_pid) {
+            _ if in_target => Self::Target,
+            _ if in_target_process_window => Self::SamePid,
+            (Some(target), Some(focused)) if target == focused => Self::SamePid,
+            _ => Self::Elsewhere,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::SamePid => "same_pid",
+            Self::Elsewhere => "elsewhere",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Tunables for one foreground transaction.
 #[derive(Clone, Copy, Debug)]
 pub struct ForegroundOptions {
@@ -84,31 +128,6 @@ impl ForegroundOptions {
             settle: Duration::from_millis(1500),
             keyboard: true,
             target_pid: None,
-        }
-    }
-}
-
-/// Where the X input focus was after the body ran.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusAfter {
-    /// Inside the target toplevel.
-    Target,
-    /// Inside another toplevel owned by the same process (a dialog opened or
-    /// closed, a new document window, ...).
-    SamePid,
-    /// Somewhere else entirely.
-    Elsewhere,
-    /// Could not be determined before the post-check deadline.
-    Unknown,
-}
-
-impl FocusAfter {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Target => "target",
-            Self::SamePid => "same_pid",
-            Self::Elsewhere => "elsewhere",
-            Self::Unknown => "unknown",
         }
     }
 }
@@ -958,10 +977,7 @@ struct ConfirmOutcome {
 }
 
 fn confirmed(target: Window, active: Option<Window>, focus_within: bool) -> bool {
-    crate::interaction::policy::focused(
-        &target,
-        &crate::interaction::facts::Fact::Known(active.filter(|_| focus_within)),
-    )
+    focus_within && active == Some(target)
 }
 
 fn confirm_phase(
@@ -1083,7 +1099,7 @@ fn post_check(
     ) else {
         return FocusAfter::Unknown;
     };
-    crate::interaction::policy::focus_after(
+    FocusAfter::of(
         x.is_within(focused, target),
         pid_windows
             .iter()
@@ -1367,6 +1383,17 @@ fn describe_focus_holder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_after_prefers_the_target_then_its_process_and_never_guesses_an_owner() {
+        use FocusAfter::{Elsewhere, SamePid, Target};
+        assert_eq!(FocusAfter::of(true, false, None, None), Target);
+        assert_eq!(FocusAfter::of(false, true, None, None), SamePid);
+        assert_eq!(FocusAfter::of(false, false, Some(7), Some(7)), SamePid);
+        for (target, focused) in [(Some(7), Some(8)), (Some(7), None), (None, Some(7))] {
+            assert_eq!(FocusAfter::of(false, false, target, focused), Elsewhere);
+        }
+    }
 
     #[test]
     fn focus_holder_names_the_owner() {

@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.35.1"
+version = "0.35.7"
 dependencies = [
  "base64",
  "chrono",
@@ -1184,7 +1184,6 @@ dependencies = [
  "futures-util",
  "icu_normalizer",
  "image",
- "indexmap",
  "jsonschema",
  "libc",
  "memmap2",
@@ -1300,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.35.1"
+version = "0.35.7"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1323,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.35.1"
+version = "0.35.7"
 dependencies = [
  "hex",
  "rand 0.9.5",

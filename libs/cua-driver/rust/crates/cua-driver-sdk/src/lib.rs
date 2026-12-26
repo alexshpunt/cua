@@ -1402,7 +1402,14 @@ impl CuaDriver {
     /// Canonical tool inventory for MCP and other protocol adapters.
     pub async fn list_tools_json(&self) -> Result<String, DriverError> {
         let result = match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.tools_list()?,
+            DriverBackend::Embedded(runtime) => {
+                let runtime = runtime.clone();
+                tokio::task::spawn_blocking(move || runtime.tools_list())
+                    .await
+                    .map_err(|error| DriverError::Protocol {
+                        reason: format!("list task failed: {error}"),
+                    })??
+            }
             DriverBackend::PrivateWorker(worker) => worker.list_tools().await?,
             DriverBackend::Remote(remote) => remote.list_tools().await?,
             DriverBackend::Daemon(daemon) => {
@@ -1680,6 +1687,33 @@ impl CuaDriver {
             cua_driver_core::tool_args::sanitize_reserved_args(&mut arguments);
         }
         self.invoke(name, arguments).await
+    }
+
+    /// Rust-only ingress for packed `browser`'s pinned read-only `view.js`
+    /// snapshot. Only available on the in-process embedded backend; never
+    /// reachable from public SDK callers, the C ABI, or any wire transport.
+    #[doc(hidden)]
+    pub async fn call_browser_view_from_trusted_adapter(
+        &self,
+        arguments: Value,
+    ) -> Result<ToolResult, DriverError> {
+        if !arguments.is_object() {
+            return Err(DriverError::InvalidArguments {
+                tool: "browser_cdp".into(),
+                reason: "arguments must be a JSON object".into(),
+            });
+        }
+        match &self.backend {
+            DriverBackend::Embedded(runtime) => {
+                let raw = runtime
+                    .invoke_browser_view_from_trusted_adapter(arguments)
+                    .await?;
+                normalize_result("browser_cdp", raw)
+            }
+            _ => Err(DriverError::Protocol {
+                reason: "internal browser view is only available on an in-process runtime".into(),
+            }),
+        }
     }
 
     async fn invoke_typed<T: ToolInput>(

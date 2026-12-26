@@ -8,7 +8,7 @@ use cua_driver_core::{
     protocol::ToolResult,
 };
 
-use cua_driver_core::pacing::poll_until;
+use cua_driver_core::pacing::{poll_until, poll_until_held};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -304,14 +304,15 @@ fn select_frontmost_pid(
 fn live_frontmost_pid(pid: i32, window_id: u32) -> Option<i32> {
     select_frontmost_pid(
         crate::input::skylight::front_process_matches(pid, window_id),
-        crate::apps::frontmost_pid,
+        crate::apps::frontmost_pid_fresh,
         pid,
     )
 }
 
 fn live_frontmost_app() -> Option<i32> {
-    crate::windows::visible_windows()
+    crate::windows::on_screen_descriptions()
         .into_iter()
+        .filter(|window| window.layer == 0)
         .find(|window| {
             crate::input::skylight::front_process_matches(window.pid, window.window_id)
                 == Some(true)
@@ -378,30 +379,21 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
     // WindowServer activation is still settling. Menu validation observes the
     // latter. Require the exact app/window pair to remain stable briefly so a
     // loaded desktop cannot expose a transiently disabled contextual item.
-    let deadline = std::time::Instant::now() + Duration::from_millis(800);
-    let mut stable_since = None;
-    loop {
-        let now = std::time::Instant::now();
-        if exact_window_is_ready(
+    let ms = Duration::from_millis;
+    let ready = || {
+        exact_window_is_ready(
             live_frontmost_pid(pid, window_id),
             pid,
             crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
             window_id,
-        ) {
-            let since = stable_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(120) {
-                return Ok(());
-            }
-        } else {
-            stable_since = None;
-        }
-        if now >= deadline {
-            return Err(format!(
-                "invoke_menu: target window {window_id} did not become stably key and frontmost"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        )
+    };
+    if !poll_until_held(ms(800), ms(20), ms(120), ready) {
+        return Err(format!(
+            "invoke_menu: target window {window_id} did not become stably key and frontmost"
+        ));
     }
+    Ok(())
 }
 
 /// How `invoke_menu` reaches the menu of its target window.
@@ -551,7 +543,7 @@ fn make_menu_window_key(
     window_id: u32,
     admission: &PressAdmission,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, BackgroundPressError> {
-    if live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid) {
+    if live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh) == Some(pid) {
         return Ok(None);
     }
     match live_menu_window_status(pid, window_id) {
@@ -1061,7 +1053,7 @@ unsafe fn opens_menu(item: AXUIElementRef) -> bool {
 /// records to it, unless it has come to the front meanwhile: the record would
 /// then defocus the user's own front app.
 fn defocus_if_still_background(pid: i32, window_id: u32) {
-    if live_frontmost_app().or_else(crate::apps::frontmost_pid) != Some(pid) {
+    if live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh) != Some(pid) {
         crate::input::skylight::post_app_defocus_record(pid, window_id);
     }
 }
@@ -1219,7 +1211,7 @@ pub(super) async fn run_in_background(
         MenuRequest::Path => None,
     };
     let outcome = run_admitted(move |admission| {
-        let _key_focus = crate::key_focus_guard::protect(pid);
+        let _key_focus = crate::key_focus_guard::KEY_FOCUS.protect(pid, None);
         let mut menu_left_open = false;
         let scope = if make_key {
             match make_menu_window_key(pid, window_id, admission) {
@@ -1480,7 +1472,7 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
     if !direct {
         let (app_in_front, route) = cua_driver_core::desktop_state::spawn_blocking(move || {
             let app_in_front =
-                live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid);
+                live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh) == Some(pid);
             let route = menu_route(
                 app_in_front,
                 crate::windows::window_on_current_space_by_id(window_id),
@@ -1495,7 +1487,7 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
     }
     let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
         let prior_frontmost = cua_driver_core::desktop_state::DesktopMode::prior(|| {
-            live_frontmost_app().or_else(crate::apps::frontmost_pid)
+            live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh)
         });
         let prior_frontmost_window = prior_frontmost.and_then(|prior| {
             crate::ax::bindings::focused_window_id_of_pid(prior).map(|window| window.own)

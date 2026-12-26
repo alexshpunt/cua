@@ -76,20 +76,48 @@ impl AxWindows {
 /// reports, and is added when the list left it out.
 ///
 /// `spaces_known` says the Space query worked. Without it a window on another
-/// Space looks like a helper window.
-pub(crate) fn classify(windows: &mut Vec<WindowInfo>, spaces_known: bool) {
+/// Space looks like an unmapped off-screen window.
+/// When `all_descriptions` is `Some`, it must be the unfiltered
+/// `kCGWindowListExcludeDesktopElements` snapshot (every layer and owner,
+/// including off-screen windows) from the same enumeration so sharing-indicator
+/// detection avoids a second full window-list query. When `None` (for example
+/// on-screen-only enumerations), sharing-indicator detection fetches the full
+/// list on demand if any window is indicator-shaped.
+pub(crate) fn classify(
+    windows: &mut Vec<WindowInfo>,
+    spaces_known: bool,
+    all_descriptions: Option<&[WindowDescription]>,
+) {
     classify_with(
         windows,
         spaces_known,
         AxWindows::read,
         crate::windows::describe_window,
     );
-    if windows.iter().any(crate::windows::is_indicator_shaped) {
-        let indicators = crate::windows::window_sharing_indicator_ids();
-        for window in windows {
-            if indicators.contains(&window.window_id) {
-                window.kind = WindowKind::SharingIndicator;
-            }
+    mark_sharing_indicators(
+        windows,
+        all_descriptions,
+        crate::windows::window_sharing_indicator_ids_in,
+        crate::windows::window_sharing_indicator_ids,
+    );
+}
+
+fn mark_sharing_indicators(
+    windows: &mut [WindowInfo],
+    all_descriptions: Option<&[WindowDescription]>,
+    from_descriptions: impl FnOnce(&[WindowDescription]) -> HashSet<u32>,
+    fetch_live: impl FnOnce() -> HashSet<u32>,
+) {
+    if !windows.iter().any(crate::windows::is_indicator_shaped) {
+        return;
+    }
+    let indicators = match all_descriptions {
+        Some(descriptions) => from_descriptions(descriptions),
+        None => fetch_live(),
+    };
+    for window in windows {
+        if indicators.contains(&window.window_id) {
+            window.kind = WindowKind::SharingIndicator;
         }
     }
 }
@@ -109,7 +137,7 @@ fn classify_with(
                 .entry(window.pid)
                 .or_default()
                 .insert(window.window_id);
-        } else if spaces_known && is_helper_shaped(window) {
+        } else if spaces_known && is_unmapped_offscreen_candidate(window) {
             unclear.entry(window.pid).or_default();
         }
     }
@@ -136,7 +164,7 @@ fn classify_with(
             } else if ax.popups.contains(&window.window_id) {
                 WindowKind::TransientPopup
             } else if unlisted
-                && (spaces_known && is_helper_shaped(window)
+                && (spaces_known && is_unmapped_offscreen_candidate(window)
                     // The glass drawn behind an attached sheet (#10317).
                     || popup_shaped.contains(&window.window_id)
                         && sheet_bounds
@@ -192,13 +220,18 @@ fn show_sheet(
     );
 }
 
-/// The shape of an AppKit-internal helper: off screen, untitled and in no
-/// Space. A window that is minimized, hidden or on another Space keeps a
-/// Space or stays listed in `AXWindows` (#4525).
-fn is_helper_shaped(window: &WindowInfo) -> bool {
+/// Off screen and either in no Space or still reported on the active Space:
+/// an AppKit-internal helper or a window retained briefly by WindowServer after
+/// closing, which can still keep its last `kCGWindowName` title and active
+/// Space membership after leaving Accessibility. A window on another Space
+/// (`on_current_space == Some(false)`) or with an unresolved non-empty Space
+/// set (`on_current_space == None`) stays untouched without reading
+/// Accessibility, and a live minimized or hidden window on the active Space
+/// stays listed in Accessibility (#4525, #10359).
+fn is_unmapped_offscreen_candidate(window: &WindowInfo) -> bool {
     !window.is_on_screen
-        && window.title.trim().is_empty()
-        && window.space_ids.as_ref().is_none_or(Vec::is_empty)
+        && (window.space_ids.as_ref().is_none_or(Vec::is_empty)
+            || window.on_current_space == Some(true))
 }
 
 fn is_popup_shaped(window: &WindowInfo) -> bool {
@@ -466,7 +499,9 @@ mod tests {
 
         let mut off_space = window(1, false, "");
         off_space.space_ids = Some(vec![4]);
-        let mut windows = vec![off_space, window(2, false, "Notes"), window(3, true, "")];
+        let mut off_space_titled = window(2, false, "Notes");
+        off_space_titled.space_ids = Some(vec![4]);
+        let mut windows = vec![off_space, off_space_titled, window(3, true, "")];
         classify_with(
             &mut windows,
             true,
@@ -474,6 +509,259 @@ mod tests {
             |_| None,
         );
         assert_eq!(windows.len(), 3);
+    }
+
+    #[test]
+    fn closed_titled_offscreen_windows_without_space_are_dropped_while_live_ones_stay() {
+        let on_screen = window(10, true, "Current Page");
+        let mut ghost_none = window(11, false, "Closed Page");
+        ghost_none.space_ids = None;
+        let ghost_empty = window(12, false, "Another Closed Page");
+        let mut minimized_none = window(13, false, "Minimized Window");
+        minimized_none.space_ids = None;
+        let mut other_space = window(14, false, "Other Space Window");
+        other_space.space_ids = Some(vec![4]);
+        let list = || {
+            vec![
+                on_screen.clone(),
+                ghost_none.clone(),
+                ghost_empty.clone(),
+                minimized_none.clone(),
+                other_space.clone(),
+            ]
+        };
+
+        let mut windows = list();
+        classify_with(
+            &mut windows,
+            true,
+            |_, _| Some(ax(&[10, 13], &[])),
+            |_| None,
+        );
+        assert_eq!(
+            kinds(&windows),
+            [
+                (10, WindowKind::Normal),
+                (13, WindowKind::Normal),
+                (14, WindowKind::Normal),
+            ]
+        );
+
+        // Partial AX read, missing AX read, or unknown Space metadata all fail safe.
+        let mut partial_windows = list();
+        classify_with(
+            &mut partial_windows,
+            true,
+            |_, _| {
+                Some(AxWindows {
+                    complete: false,
+                    ..ax(&[10, 13], &[])
+                })
+            },
+            |_| None,
+        );
+        assert_eq!(partial_windows.len(), 5);
+
+        let mut no_ax_windows = list();
+        classify_with(&mut no_ax_windows, true, |_, _| None, |_| None);
+        assert_eq!(no_ax_windows.len(), 5);
+
+        let mut no_spaces_windows = list();
+        classify_with(
+            &mut no_spaces_windows,
+            false,
+            |_, _| panic!("AX must not be read when Spaces are unknown"),
+            |_| None,
+        );
+        assert_eq!(no_spaces_windows.len(), 5);
+    }
+
+    #[test]
+    fn closed_offscreen_windows_on_current_space_are_dropped_while_live_ones_stay() {
+        let off_screen_on_space = |id, title, space| {
+            let mut w = window(id, false, title);
+            w.space_ids = Some(vec![space]);
+            w.current_space_id = Some(space);
+            w.on_current_space = Some(true);
+            w
+        };
+        let visible = window(20, true, "Active Tab");
+        let closed_titled = off_screen_on_space(21, "Closed Safari Page", 1);
+        let closed_untitled = off_screen_on_space(22, "", 1);
+        let mut closed_spanning = window(23, false, "Pinned Closed Page");
+        closed_spanning.space_ids = Some(vec![1, 4]);
+        closed_spanning.current_space_id = Some(1);
+        closed_spanning.on_current_space = Some(true);
+        let closed_secondary_display = off_screen_on_space(24, "Secondary Display Closed", 9);
+        let minimized = off_screen_on_space(25, "Minimized Window", 1);
+        let hidden = off_screen_on_space(26, "Hidden Window", 1);
+        let sheet = off_screen_on_space(27, "Save", 1);
+        let mut other_space = window(28, false, "Other Space");
+        other_space.space_ids = Some(vec![4]);
+        other_space.on_current_space = Some(false);
+        let mut unresolved_space = window(29, false, "Unresolved Space");
+        unresolved_space.space_ids = Some(vec![7]);
+        unresolved_space.current_space_id = None;
+        unresolved_space.on_current_space = None;
+
+        let list = || {
+            vec![
+                visible.clone(),
+                closed_titled.clone(),
+                closed_untitled.clone(),
+                closed_spanning.clone(),
+                closed_secondary_display.clone(),
+                minimized.clone(),
+                hidden.clone(),
+                sheet.clone(),
+                other_space.clone(),
+                unresolved_space.clone(),
+            ]
+        };
+
+        let mut windows = list();
+        let mut asked = 0;
+        classify_with(
+            &mut windows,
+            true,
+            |pid, _| {
+                assert_eq!(pid, APP);
+                asked += 1;
+                Some(ax(&[20, 25, 26], &[(20, &[27])]))
+            },
+            |_| None,
+        );
+        assert_eq!(asked, 1, "one Accessibility read per candidate pid");
+        assert_eq!(
+            kinds(&windows),
+            [
+                (27, WindowKind::ModalOrSheet),
+                (20, WindowKind::Normal),
+                (25, WindowKind::Normal),
+                (26, WindowKind::Normal),
+                (28, WindowKind::Normal),
+                (29, WindowKind::Normal),
+            ]
+        );
+
+        // Partial AX, missing AX, or unknown Space metadata all fail safe.
+        let mut partial = list();
+        classify_with(
+            &mut partial,
+            true,
+            |_, _| {
+                Some(AxWindows {
+                    complete: false,
+                    ..ax(&[20], &[])
+                })
+            },
+            |_| None,
+        );
+        assert_eq!(partial.len(), 10);
+
+        let mut no_ax = list();
+        classify_with(&mut no_ax, true, |_, _| None, |_| None);
+        assert_eq!(no_ax.len(), 10);
+
+        let mut no_spaces = list();
+        classify_with(
+            &mut no_spaces,
+            false,
+            |_, _| panic!("AX must not be read when Spaces are unknown"),
+            |_| None,
+        );
+        assert_eq!(no_spaces.len(), 10);
+    }
+
+    #[test]
+    fn closed_last_window_on_current_space_is_dropped_and_other_apps_stay() {
+        let mut safari_ghost = window(30, false, "Start Page");
+        safari_ghost.pid = 4001;
+        safari_ghost.app_name = "Safari".into();
+        safari_ghost.space_ids = Some(vec![1]);
+        safari_ghost.current_space_id = Some(1);
+        safari_ghost.on_current_space = Some(true);
+
+        let mut safari_only = vec![safari_ghost.clone()];
+        let mut asked = 0;
+        classify_with(
+            &mut safari_only,
+            true,
+            |pid, _| {
+                assert_eq!(pid, 4001);
+                asked += 1;
+                Some(ax(&[], &[]))
+            },
+            |_| None,
+        );
+        assert_eq!(asked, 1);
+        assert!(safari_only.is_empty());
+
+        // Visible windows stay even if complete AX returns empty, and apps
+        // without AX or without current-Space off-screen windows stay intact.
+        let mut non_ax_visible = window(31, true, "Canvas");
+        non_ax_visible.pid = 4002;
+        let mut non_ax_ghost = window(32, false, "Closed Popup");
+        non_ax_ghost.pid = 4002;
+        non_ax_ghost.space_ids = Some(vec![1]);
+        non_ax_ghost.on_current_space = Some(true);
+
+        let mut unavailable_ax_offscreen = window(33, false, "Helper");
+        unavailable_ax_offscreen.pid = 4003;
+        unavailable_ax_offscreen.space_ids = Some(vec![1]);
+        unavailable_ax_offscreen.on_current_space = Some(true);
+
+        let mut finder_other_space = window(34, false, "Documents");
+        finder_other_space.pid = 4004;
+        finder_other_space.app_name = "Finder".into();
+        finder_other_space.space_ids = Some(vec![2, 5]);
+        finder_other_space.on_current_space = Some(false);
+
+        let mut finder_unresolved = window(35, false, "Desktop");
+        finder_unresolved.pid = 4004;
+        finder_unresolved.app_name = "Finder".into();
+        finder_unresolved.space_ids = Some(vec![6]);
+        finder_unresolved.current_space_id = None;
+        finder_unresolved.on_current_space = None;
+
+        let mut visible_only = window(36, true, "Notes");
+        visible_only.pid = 4005;
+
+        let mut unfiltered = vec![
+            safari_ghost,
+            non_ax_visible,
+            non_ax_ghost,
+            unavailable_ax_offscreen,
+            finder_other_space,
+            finder_unresolved,
+            visible_only,
+        ];
+        let mut queried_pids = Vec::new();
+        classify_with(
+            &mut unfiltered,
+            true,
+            |pid, _| {
+                queried_pids.push(pid);
+                match pid {
+                    4001 | 4002 => Some(ax(&[], &[])),
+                    4003 => None,
+                    other => panic!("unexpected AX read for pid {other}"),
+                }
+            },
+            |_| None,
+        );
+        queried_pids.sort_unstable();
+        assert_eq!(queried_pids, [4001, 4002, 4003]);
+        assert_eq!(
+            kinds(&unfiltered),
+            [
+                (31, WindowKind::Normal),
+                (33, WindowKind::Normal),
+                (34, WindowKind::Normal),
+                (35, WindowKind::Normal),
+                (36, WindowKind::Normal),
+            ]
+        );
     }
 
     #[test]
@@ -555,5 +843,55 @@ mod tests {
         for error in [kAXErrorSuccess, kAXErrorFailure, kAXErrorCannotComplete] {
             assert!(!is_absent_value_error(error), "{error}");
         }
+    }
+
+    #[test]
+    fn mark_sharing_indicators_reuses_snapshot_or_falls_back_only_when_indicator_shaped() {
+        let mut ordinary = vec![window(1, true, "Main")];
+        mark_sharing_indicators(
+            &mut ordinary,
+            Some(&[]),
+            |_| panic!("must not inspect descriptions without indicator-shaped windows"),
+            || panic!("must not fetch live windows without indicator-shaped windows"),
+        );
+        assert_eq!(kinds(&ordinary), [(1, WindowKind::Normal)]);
+
+        let indicator = sized(window(2, true, ""), 10.0, 10.0, 66.0, 20.0);
+        let raw = vec![describe(&indicator)];
+        let mut with_snapshot = vec![window(1, true, "Main"), indicator.clone()];
+        let mut used_snapshot = false;
+        mark_sharing_indicators(
+            &mut with_snapshot,
+            Some(&raw),
+            |descriptions| {
+                used_snapshot = true;
+                assert_eq!(descriptions.len(), 1);
+                assert_eq!(descriptions[0].window_id, 2);
+                HashSet::from([2])
+            },
+            || panic!("must not fetch live list when raw descriptions are provided"),
+        );
+        assert!(used_snapshot);
+        assert_eq!(
+            kinds(&with_snapshot),
+            [(1, WindowKind::Normal), (2, WindowKind::SharingIndicator)]
+        );
+
+        let mut without_snapshot = vec![window(1, true, "Main"), indicator];
+        let mut used_live = false;
+        mark_sharing_indicators(
+            &mut without_snapshot,
+            None,
+            |_| panic!("must not run snapshot callback when raw descriptions are absent"),
+            || {
+                used_live = true;
+                HashSet::from([2])
+            },
+        );
+        assert!(used_live);
+        assert_eq!(
+            kinds(&without_snapshot),
+            [(1, WindowKind::Normal), (2, WindowKind::SharingIndicator)]
+        );
     }
 }

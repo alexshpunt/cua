@@ -6,8 +6,9 @@
 //! Native IDs are full compositor addresses, never title matches or truncated
 //! protocol object IDs. IPC and capture must belong to the same compositor.
 
-use crate::wayland_display::WaylandCompositor::Hyprland;
+use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -30,6 +31,9 @@ const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 use super::frame::valid_dimensions;
 pub use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
 use crate::routes::Backend;
+
+mod adapter;
+pub(super) use adapter::Adapter;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Workspace {
@@ -144,7 +148,8 @@ impl DisplayMonitor {
         if !valid_dimensions(self.width, self.height) {
             bail!("invalid Hyprland display dimensions");
         }
-        let (width, height) = super::logical_output_size((self.width, self.height), self.transform);
+        let (width, height) =
+            super::geometry::logical_output_size((self.width, self.height), self.transform);
         let logical_width = (f64::from(width) / self.scale).round();
         let logical_height = (f64::from(height) / self.scale).round();
         if !logical_width.is_finite()
@@ -211,7 +216,7 @@ pub fn is_session() -> bool {
     if let Some(known) = Hyprland.known() {
         return known;
     }
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let ipc = connect_instance(deadline, None).map(|instance| instance.ipc);
     Hyprland.detect(ipc, is_hyprland_desktop(), deadline)
 }
@@ -355,7 +360,7 @@ fn connect_instance(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Res
 /// The directory of this session's instance, which also holds the input
 /// plugin's sockets.
 pub(super) fn instance_dir() -> Result<PathBuf> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     match connect_instance(deadline, None) {
         Ok(instance) => Ok(instance.dir),
         // Without a recovered instance the configured one stands: input to a
@@ -393,7 +398,7 @@ pub(super) fn wayland_connection() -> Result<wayland_client::Connection> {
 
 /// Bind the Wayland connection to the IPC compositor before accepting pixels.
 pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let wayland_peer = peer_pid(connection.backend().poll_fd().as_raw_fd())?;
     attested_ipc_connection(deadline, wayland_peer).map(drop)
 }
@@ -425,7 +430,7 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
 
 /// What is left of `cap` once capped by the action's deadline.
 fn action_capped(cap: Duration) -> Result<Duration> {
-    query_time_remaining(crate::interaction::operation_deadline(cap))
+    query_time_remaining(cua_driver_core::desktop_state::foreground::operation_deadline(cap))
 }
 
 fn query_time_remaining(deadline: Instant) -> Result<Duration> {
@@ -454,7 +459,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
 ) -> Result<T> {
-    let deadline = crate::interaction::operation_deadline(total);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
     let read_only = matches!(
@@ -710,7 +715,7 @@ fn pointer_space_from_monitors(
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
 /// copying one output of what may be a multi-monitor desktop.
-pub(super) fn composite_desktop_capture() -> Option<Result<super::CapturedImage>> {
+pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
     let monitors: Vec<DisplayMonitor> = match query("j/monitors") {
         Ok(monitors) => monitors,
         Err(error) => return Some(Err(error)),
@@ -721,7 +726,7 @@ pub(super) fn composite_desktop_capture() -> Option<Result<super::CapturedImage>
     }
     Some(
         desktop_frame_from_monitors(&monitors)
-            .and_then(|frame| super::Backend::Hyprland.compose_display(&frame)),
+            .and_then(|frame| Backend::Hyprland.compose_display(&frame)),
     )
 }
 
@@ -755,7 +760,7 @@ pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    crate::capture::pixels(super::CapturedImage::Png(out.stdout))
+    crate::capture::pixels(CapturedImage::Png(out.stdout))
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -808,7 +813,7 @@ pub(super) fn cursor_in_frame(frame: &DesktopFrame, (x, y): (f64, f64)) -> (i32,
 /// Move the pointer (`dispatch movecursor`), no button state. For the
 /// presence shape probe only.
 pub fn move_cursor(x: f64, y: f64) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let mut ipc = attested_ipc_connection(deadline, wayland_peer_pid(deadline)?)?;
     let command = format!(
         "dispatch movecursor {} {}",
@@ -860,15 +865,11 @@ pub fn window_for_address(address: u64) -> Option<Window> {
         .find(|w| w.address == address)
 }
 
-/// The window and its rect in the space Chromium's `Browser.getWindowBounds`
-/// reports on Hyprland: offset from its output's layout origin, in that
-/// output's device pixels. The rect is `None` when the window's output is not
-/// in the layout, so its geometry cannot be put in that space.
-pub fn browser_window(address: u64) -> Option<(Window, Option<[f64; 4]>)> {
-    let window = window_for_address(address)?;
-    let monitors: Vec<DisplayMonitor> = query("j/monitors").unwrap_or_default();
-    let bounds = output_device_rect(&window, &monitors);
-    Some((window, bounds))
+/// The window's rect as Chromium's `Browser.getWindowBounds` reports it.
+/// `None` when the window's output is not in the layout.
+pub fn browser_bounds(address: u64) -> Option<[f64; 4]> {
+    let monitors: Vec<DisplayMonitor> = query("j/monitors").ok()?;
+    output_device_rect(&window_for_address(address)?, &monitors)
 }
 
 /// Chromium on Hyprland reports window bounds relative to the window's own
@@ -958,10 +959,7 @@ pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
         .get("address")
         .and_then(|v| v.as_str())
         .zip(active.get("pid").and_then(|v| v.as_u64()));
-    Ok(crate::interaction::policy::focused(
-        &(format!("0x{address:x}").as_str(), u64::from(target.pid)),
-        &crate::interaction::facts::Fact::Known(observed),
-    ))
+    Ok(observed == Some((format!("0x{address:x}").as_str(), u64::from(target.pid))))
 }
 
 /// Pid of the currently focused client window, or `Ok(None)` when no client
@@ -1003,14 +1001,14 @@ fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<
     Ok(target.clone())
 }
 
-pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<super::RgbaFrame> {
+pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let before = capture_target(&list_windows()?, address, pid)?;
     let pixels = super::hyprland_capture::capture_toplevel_frame(address, false)?;
     let after = capture_target(&list_windows()?, address, pid)?;
     if before != after {
         bail!("Hyprland target changed during capture; refresh the snapshot");
     }
-    super::fit_window(
+    super::geometry::fit_window(
         pixels.into_rgba()?,
         (before.width, before.height),
         image::imageops::FilterType::Triangle,
@@ -1588,7 +1586,7 @@ mod tests {
             let layout =
                 pointer_layout_from_monitors(vec![scaled_monitor(mode_w, mode_h, scale)]).unwrap();
             let (origin_x, origin_y, extent_w, extent_h) =
-                super::super::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
+                super::super::layout::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
             let extent = (extent_w, extent_h);
             assert_eq!((origin_x, origin_y), (0, 0), "{mode_w}x{mode_h} @ {scale}");
             assert_eq!(extent, (frame_w, frame_h), "{mode_w}x{mode_h} @ {scale}");
@@ -1942,10 +1940,10 @@ mod tests {
         let frame = desktop_frame_from_monitors(&stacked_outputs()).unwrap();
         let layout = pointer_layout_from_monitors(stacked_outputs()).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (10, 80), (960, 1079), (960, 1080), (1919, 2159)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (
@@ -2053,10 +2051,10 @@ mod tests {
         // Virtual pointer round-trips frame points on both rotated and normal monitors.
         let layout = pointer_layout_from_monitors(monitors).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (764, 1401), (1824, 800), (3324, 1900)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (

@@ -62,7 +62,7 @@ PLIST
 To authorize attachment to an existing browser profile at **every** start,
 add `<string>--grant</string>` and `<string>existing-profile</string>` as two
 entries after `serve`. Only add grants you intend to keep. Put other launch
-settings such as `CUA_DRIVER_FAST_PATH` in `EnvironmentVariables`.
+settings such as `CUA_DRIVER_BATCH_PACING` in `EnvironmentVariables`.
 
 Stop any manually started daemon with `cua-driver stop`, then load the job:
 
@@ -211,7 +211,9 @@ cua-driver update --apply
 ```
 
 `check-update` only checks (`--json` for scripts, `--no-cache` to skip the
-1-hour cache). The `check_for_update` MCP tool runs the same check.
+1-hour cache). The `check_for_update` MCP tool runs the same check. If the
+lookup fails, `error` gives the reason, and `latest_version` keeps the last
+cached answer when there is one.
 `update --apply` runs the canonical installer. On macOS it reloads the active
 LaunchAgent above with its saved arguments and environment. An unloaded job
 stays unloaded. For other setups, restart the daemon with your usual start

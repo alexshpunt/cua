@@ -12,6 +12,10 @@
 //! the batched request, every read falls back to those helpers.
 
 use super::bindings::*;
+use super::responsiveness::{
+    apply_messaging_timeout, classify_ipc_error, AxIpcStop, RawTimeoutReset,
+    AX_MESSAGING_TIMEOUT_SECONDS,
+};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::{CFType, TCFType},
@@ -143,7 +147,8 @@ pub(crate) enum NodeAttributes {
     Batch(CFArray),
     Single {
         element: AXUIElementRef,
-        circuit_broken: Cell<bool>,
+        deadline: Option<Instant>,
+        stop: Cell<Option<AxIpcStop>>,
     },
     Unanswered(AXError),
 }
@@ -156,13 +161,27 @@ impl NodeAttributes {
     /// `element` must be a valid, live `AXUIElementRef` for as long as the
     /// returned value is used.
     pub(crate) unsafe fn read(element: AXUIElementRef, children: ChildrenRead) -> Self {
+        Self::read_within(element, children, None)
+    }
+
+    /// [`Self::read`] with any [`Self::Single`] fallback reads clamped to `deadline`.
+    ///
+    /// # Safety
+    ///
+    /// `element` must be a valid, live `AXUIElementRef` for as long as the
+    /// returned value is used.
+    pub(crate) unsafe fn read_within(
+        element: AXUIElementRef,
+        children: ChildrenRead,
+        deadline: Option<Instant>,
+    ) -> Self {
         let reply = match children {
             ChildrenRead::Batched => ATTRIBUTE_NAMES.with(|names| copy_multiple(element, names)),
             ChildrenRead::Deferred => {
                 ATTRIBUTE_NAMES_WITHOUT_CHILDREN.with(|names| copy_multiple(element, names))
             }
         };
-        Self::from_reply(element, reply)
+        Self::from_reply(element, reply, deadline)
     }
 
     /// Live identity and geometry only. Never reads children (which can
@@ -171,15 +190,17 @@ impl NodeAttributes {
         Self::from_reply(
             element,
             CLICK_ATTRIBUTES.with(|names| copy_multiple(element, names)),
+            None,
         )
     }
 
-    fn from_reply(element: AXUIElementRef, reply: Reply) -> Self {
+    fn from_reply(element: AXUIElementRef, reply: Reply, deadline: Option<Instant>) -> Self {
         match reply {
             Reply::Values(values) => NodeAttributes::Batch(values),
             Reply::Refused => NodeAttributes::Single {
                 element,
-                circuit_broken: Cell::new(false),
+                deadline,
+                stop: Cell::new(None),
             },
             Reply::Unanswered(error) => NodeAttributes::Unanswered(error),
         }
@@ -199,15 +220,29 @@ impl NodeAttributes {
             }
             Self::Single {
                 element,
-                circuit_broken,
+                deadline,
+                stop,
             } => {
-                if circuit_broken.get() {
+                if stop.get().is_some() {
                     return None;
                 }
+                let Some(applied) =
+                    apply_messaging_timeout(*element, *deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+                else {
+                    stop.set(Some(AxIpcStop::Timeout));
+                    return None;
+                };
+                let _reset = deadline.map(|_| RawTimeoutReset::new(*element));
                 let started = Instant::now();
                 read_attr(*element, attr.name()).unwrap_or_else(|error| {
-                    if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
-                        circuit_broken.set(true);
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        error,
+                        started.elapsed(),
+                        applied,
+                        *deadline,
+                        Instant::now(),
+                    ) {
+                        stop.set(Some(ipc_stop));
                     }
                     None
                 })
@@ -279,11 +314,17 @@ impl NodeAttributes {
     /// breaker (a single-attribute read waited out the messaging timeout).
     /// Always false for `Batch` and `Unanswered` (those are handled by their
     /// own paths).
-    pub(crate) fn timed_out(&self) -> bool {
+    /// The stop reason if a [`NodeAttributes::Single`] fallback tripped on a
+    /// deadline or waited-out timeout.
+    pub(crate) fn ipc_stop(&self) -> Option<AxIpcStop> {
         match self {
-            NodeAttributes::Single { circuit_broken, .. } => circuit_broken.get(),
-            _ => false,
+            NodeAttributes::Single { stop, .. } => stop.get(),
+            _ => None,
         }
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        self.ipc_stop().is_some()
     }
 
     /// [`Self::children`], reading them from `element` now when the batch
@@ -297,18 +338,46 @@ impl NodeAttributes {
     ///
     /// `element` must be the element this reply was read from.
     pub(crate) unsafe fn children_of(&self, element: AXUIElementRef) -> (Vec<Ax>, bool) {
+        let (children, stop) = self.children_of_within(element, None);
+        (children, stop.is_some())
+    }
+
+    /// [`Self::children_of`], clamping any deferred read to `deadline` and
+    /// returning the scaled [`AxIpcStop`] when the deadline expires or the IPC
+    /// waits out its timeout.
+    ///
+    /// # Safety
+    ///
+    /// `element` must be the element this reply was read from.
+    pub(crate) unsafe fn children_of_within(
+        &self,
+        element: AXUIElementRef,
+        deadline: Option<Instant>,
+    ) -> (Vec<Ax>, Option<AxIpcStop>) {
         match self {
             Self::Batch(values) if NodeAttr::Children.index() >= values.len() => {
+                let Some(applied) =
+                    apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+                else {
+                    return (Vec::new(), Some(AxIpcStop::Timeout));
+                };
+                let _reset = deadline.map(|_| RawTimeoutReset::new(element));
                 let started = Instant::now();
                 match copy_children_checked(element) {
-                    Ok(children) => (children, false),
+                    Ok(children) => (children, None),
                     Err(error) => (
                         Vec::new(),
-                        super::responsiveness::waited_out_timeout(error, started.elapsed()),
+                        classify_ipc_error(
+                            error,
+                            started.elapsed(),
+                            applied,
+                            deadline,
+                            Instant::now(),
+                        ),
                     ),
                 }
             }
-            _ => (self.children(), self.timed_out()),
+            _ => (self.children(), self.ipc_stop()),
         }
     }
 
@@ -373,24 +442,91 @@ pub(crate) unsafe fn copy_string_attrs<const N: usize>(
     element: AXUIElementRef,
     names: [&str; N],
 ) -> [Option<String>; N] {
-    let cf_names = CFArray::from_CFTypes(&names.map(CFString::new));
-    match copy_multiple(element, &cf_names) {
-        Reply::Values(values) => string_values(&values),
-        Reply::Refused => names.map(|name| copy_string_attr(element, name)),
-        Reply::Unanswered(_) => std::array::from_fn(|_| None),
-    }
+    copy_string_attrs_within(element, names, None).0
 }
 
-/// The `AXRows` of a table, list or outline and its `AXVisibleRows`, in one
-/// round trip; `None` when it does not publish both.
+/// [`copy_string_attrs`] with the batched request and each single-attribute
+/// fallback read clamped to `deadline`, stopping immediately on expiry or a
+/// waited-out timeout.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
-pub(crate) unsafe fn copy_rows(element: AXUIElementRef) -> Option<(Vec<Ax>, Vec<Ax>)> {
+pub(crate) unsafe fn copy_string_attrs_within<const N: usize>(
+    element: AXUIElementRef,
+    names: [&str; N],
+    deadline: Option<Instant>,
+) -> ([Option<String>; N], Option<AxIpcStop>) {
+    let Some(applied) = apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        return (std::array::from_fn(|_| None), Some(AxIpcStop::Timeout));
+    };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let cf_names = CFArray::from_CFTypes(&names.map(CFString::new));
+    let started = Instant::now();
+    match copy_multiple(element, &cf_names) {
+        Reply::Values(values) => (string_values(&values), None),
+        Reply::Refused => {
+            let mut out = std::array::from_fn(|_| None);
+            for (slot, name) in out.iter_mut().zip(names) {
+                let Some(applied) =
+                    apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+                else {
+                    return (out, Some(AxIpcStop::Timeout));
+                };
+                let started = Instant::now();
+                match read_attr(element, name) {
+                    Ok(value) => *slot = value.as_ref().and_then(string_of),
+                    Err(error) => {
+                        if let Some(stop) = classify_ipc_error(
+                            error,
+                            started.elapsed(),
+                            applied,
+                            deadline,
+                            Instant::now(),
+                        ) {
+                            return (out, Some(stop));
+                        }
+                    }
+                }
+            }
+            (out, None)
+        }
+        Reply::Unanswered(error) => (
+            std::array::from_fn(|_| None),
+            classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now()),
+        ),
+    }
+}
+
+/// The `AXRows` of a table, list or outline and its `AXVisibleRows`, in one
+/// round trip clamped to `deadline`; `None` when it does not publish both.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) type RowPair = (Vec<Ax>, Vec<Ax>);
+
+pub(crate) unsafe fn copy_rows_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+) -> (Option<RowPair>, Option<AxIpcStop>) {
+    let Some(applied) = apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        return (None, Some(AxIpcStop::Timeout));
+    };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
     let names = CFArray::from_CFTypes(&["AXRows", "AXVisibleRows"].map(CFString::new));
-    let Reply::Values(values) = copy_multiple(element, &names) else {
-        return None;
+    let started = Instant::now();
+    let values = match copy_multiple(element, &names) {
+        Reply::Values(values) => values,
+        Reply::Refused => return (None, None),
+        Reply::Unanswered(error) => {
+            return (
+                None,
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now()),
+            );
+        }
     };
     let rows = |index| {
         let value = *values.get(index)?;
@@ -398,7 +534,11 @@ pub(crate) unsafe fn copy_rows(element: AXUIElementRef) -> Option<(Vec<Ax>, Vec<
             .then(|| elements_of(&CFType::wrap_under_get_rule(value)))
             .flatten()
     };
-    Some((rows(0)?, rows(1)?))
+    let pair = match (rows(0), rows(1)) {
+        (Some(all), Some(visible)) => Some((all, visible)),
+        _ => None,
+    };
+    (pair, None)
 }
 
 /// Whether an AXError in a batched reply means the read failed, as opposed to
@@ -424,6 +564,72 @@ mod tests {
         ] {
             assert!(super::is_failed_read(error), "{error}");
         }
+    }
+
+    /// A batched reply as an application sends it for a Calculator-style digit
+    /// button: AXTitle unsupported, AXDescription "2", AXIdentifier present but
+    /// empty, AXHelp set, a numeric AXValue and a boolean AXEnabled. Every slot
+    /// the reply leaves unanswered is an AXError placeholder.
+    #[test]
+    fn batched_labels_keep_absent_empty_and_typed_values_apart() {
+        use super::super::bindings::*;
+        use super::NodeAttributes;
+        use core_foundation::{
+            array::CFArray,
+            base::{CFType, CFTypeRef, TCFType},
+            boolean::CFBoolean,
+            number::CFNumber,
+            string::CFString,
+        };
+
+        const AX_VALUE_AX_ERROR_TYPE: AXValueType = 5;
+        let unsupported = kAXErrorAttributeUnsupported;
+        let placeholder = unsafe {
+            AXValueCreate(
+                AX_VALUE_AX_ERROR_TYPE,
+                (&unsupported as *const AXError).cast(),
+            )
+        };
+        assert!(!placeholder.is_null());
+        let placeholder = unsafe { CFType::wrap_under_create_rule(placeholder as CFTypeRef) };
+
+        let slots: Vec<CFType> = NodeAttr::ALL
+            .iter()
+            .map(|attr| match attr {
+                NodeAttr::Role => CFString::new("AXButton").as_CFType(),
+                NodeAttr::Description => CFString::new("2").as_CFType(),
+                NodeAttr::Identifier => CFString::new("").as_CFType(),
+                NodeAttr::Help => CFString::new("Digit two").as_CFType(),
+                NodeAttr::Value => CFNumber::from(1_i32).as_CFType(),
+                NodeAttr::Enabled => CFBoolean::true_value().as_CFType(),
+                _ => placeholder.clone(),
+            })
+            .collect();
+        let reply = CFArray::from_CFTypes(&slots);
+        // NodeAttributes owns its CFArray and releases it on drop; `to_untyped`
+        // retains a separate reference so `reply` stays alive for the check below.
+        let attrs = NodeAttributes::Batch(reply.to_untyped());
+
+        unsafe {
+            assert_eq!(attrs.string(NodeAttr::Role).as_deref(), Some("AXButton"));
+            assert_eq!(attrs.string(NodeAttr::Title), None);
+            assert_eq!(attrs.string(NodeAttr::Description).as_deref(), Some("2"));
+            assert_eq!(attrs.string(NodeAttr::Identifier).as_deref(), Some(""));
+            assert_eq!(attrs.string(NodeAttr::Help).as_deref(), Some("Digit two"));
+            assert_eq!(attrs.string(NodeAttr::PlaceholderValue), None);
+            // A typed value is not a string label, but its state survives.
+            assert_eq!(attrs.string(NodeAttr::Value), None);
+            let value = attrs.stringish(NodeAttr::Value).expect("numeric AXValue");
+            assert_eq!(value.string_value, None);
+            assert_eq!(value.state_value, "1");
+            assert_eq!(attrs.bool(NodeAttr::Enabled), Some(true));
+            assert_eq!(attrs.bool(NodeAttr::Selected), None);
+            // An unsupported attribute is absent, not a failed read.
+            assert!(!attrs.read_failed(NodeAttr::Title));
+        }
+        drop(attrs);
+        // The reply outlives the drop with exactly the reference we kept.
+        assert_eq!(reply.retain_count(), 1);
     }
 
     #[test]
