@@ -146,6 +146,10 @@ pub struct DesktopActivityMark {
     /// Show a short ring at the target.
     #[serde(default)]
     pub ripple: bool,
+    /// `rect` and `point` are physical pixels from the top-left of the web page
+    /// area of a browser window, which the driver locates itself.
+    #[serde(default)]
+    pub viewport: bool,
 }
 
 pub const MAX_ACTIVITY_MARK_LABEL: usize = 200;

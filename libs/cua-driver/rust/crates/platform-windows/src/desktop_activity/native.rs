@@ -626,8 +626,8 @@ fn marking(agent: &Agent) -> bool {
 }
 
 fn mark_point(entries: &[super::marks::Entry], now: u64) -> Option<RestingPoint> {
-    let mark = &super::marks::cursor(entries, now)?.mark;
-    match super::marks::place(mark, marks::target_window(mark.window.as_ref()))? {
+    let (mark, window) = marks::located(&super::marks::cursor(entries, now)?.mark);
+    match super::marks::place(&mark, window)? {
         super::marks::Placement::Minimized => None,
         super::marks::Placement::Visible { element, point, .. } => point
             .or_else(|| element.map(|r| (r.x + r.width as i32 / 2, r.y + r.height as i32 / 2)))

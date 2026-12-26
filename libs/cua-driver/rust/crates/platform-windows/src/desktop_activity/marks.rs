@@ -241,6 +241,43 @@ fn unclipped(rect: DesktopActivityRect) -> ActivityRect {
 
 /// What a mark may draw now. `None` when nothing is certain: a position inside a
 /// window holds only while the window stays where it was observed.
+/// A web page mark measures from the page area of its browser window. Rebases it
+/// onto the desktop, or drops its element and point when there is no such area.
+pub(super) fn from_viewport(mark: &Mark, area: Option<ActivityRect>, frame: ActivityRect) -> Mark {
+    let mut placed = mark.clone();
+    placed.viewport = false;
+    let within = |x: i32, y: i32, area: ActivityRect| {
+        x >= 0 && y >= 0 && (x as u32) < area.width && (y as u32) < area.height
+    };
+    placed.rect = area.and_then(|area| {
+        let rect = mark.rect?;
+        let center = (
+            rect.x.saturating_add(rect.width as i32 / 2),
+            rect.y.saturating_add(rect.height as i32 / 2),
+        );
+        within(center.0, center.1, area).then_some(DesktopActivityRect {
+            x: area.x + rect.x,
+            y: area.y + rect.y,
+            ..rect
+        })
+    });
+    placed.point = area.and_then(|area| {
+        let mut point = mark.point?;
+        within(point.x, point.y, area).then(|| {
+            point.x += area.x;
+            point.y += area.y;
+            point
+        })
+    });
+    placed.window_rect = Some(DesktopActivityRect {
+        x: frame.x,
+        y: frame.y,
+        width: frame.width,
+        height: frame.height,
+    });
+    placed
+}
+
 pub(super) fn place(mark: &Mark, window: TargetWindow) -> Option<Placement> {
     let point = mark.point.map(|point| (point.x, point.y));
     match window {
@@ -343,7 +380,38 @@ mod tests {
             point: None,
             display: None,
             ripple: false,
+            viewport: false,
         }
+    }
+
+    #[test]
+    fn a_web_mark_measures_from_the_page_area() {
+        let area = ActivityRect {
+            x: 10,
+            y: 80,
+            width: 400,
+            height: 300,
+        };
+        let mut web = mark(
+            Kind::Act,
+            "Click",
+            Some(DesktopActivityRect {
+                x: 20,
+                y: 30,
+                width: 40,
+                height: 10,
+            }),
+        );
+        web.viewport = true;
+        let placed = from_viewport(&web, Some(area), WINDOW);
+        assert_eq!(
+            placed.rect.map(|r| (r.x, r.y, r.width)),
+            Some((30, 110, 40))
+        );
+        // Without a certain page area, or outside it, nothing is guessed.
+        assert!(from_viewport(&web, None, WINDOW).rect.is_none());
+        web.point = Some(DesktopActivityPoint { x: 500, y: 20 });
+        assert!(from_viewport(&web, Some(area), WINDOW).point.is_none());
     }
 
     fn shown(entries: &[Entry], now: u64) -> Vec<(u64, bool, bool)> {

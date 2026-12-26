@@ -8,13 +8,17 @@
 use super::super::marks::{self, Placement, TargetWindow};
 use super::{color, outline_strips, paint, rect, scaled, Agent, Hud, PrivateDetails};
 use crate::activity::native::{exact_window_frame, same_window};
-use cua_driver_contract::{DesktopActivityMarkKind as Kind, DesktopActivityMarkResult as Outcome};
+use cua_driver_contract::{
+    DesktopActivityMark as Mark, DesktopActivityMarkKind as Kind,
+    DesktopActivityMarkResult as Outcome,
+};
 use cursor_overlay::activity::{paint_hud_tag, ActivityRect, HudTextWeight};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tiny_skia::{FillRule, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const RED: [u8; 4] = [214, 58, 52, 255];
@@ -574,6 +578,55 @@ pub(super) fn target_window(window: Option<&super::Window>) -> TargetWindow {
         TargetWindow::Gone
     }
 }
+/// The window of a mark, and the mark placed on the desktop if it measures from a web page.
+pub(super) fn located(mark: &Mark) -> (Cow<'_, Mark>, TargetWindow) {
+    let window = target_window(mark.window.as_ref());
+    let mark = match (&window, &mark.window) {
+        (TargetWindow::Shown { frame, .. }, Some(target)) if mark.viewport => Cow::Owned(
+            marks::from_viewport(mark, web_area(target.window_id), *frame),
+        ),
+        _ => Cow::Borrowed(mark),
+    };
+    (mark, window)
+}
+
+/// The page area of a Chromium window: the one visible render widget, which spans
+/// the web contents. Several of them, such as a docked side panel, leave it unknown.
+fn web_area(window_id: u64) -> Option<ActivityRect> {
+    unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
+        let mut name = [0; 64];
+        let size = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+        if unsafe { w!("Chrome_RenderWidgetHostHWND").as_wide() } == &name[..size]
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
+            unsafe { &mut *(found.0 as *mut Vec<HWND>) }.push(hwnd);
+        }
+        true.into()
+    }
+    let mut found: Vec<HWND> = Vec::new();
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(HWND(window_id as *mut _)),
+            Some(collect),
+            LPARAM(&mut found as *mut Vec<HWND> as isize),
+        )
+    };
+    let [page] = found[..] else {
+        return None;
+    };
+    let mut client = RECT::default();
+    unsafe { GetClientRect(page, &mut client) }.ok()?;
+    let mut origin = POINT::default();
+    unsafe { ClientToScreen(page, &mut origin) }.ok().ok()?;
+    let width = u32::try_from(client.right - client.left).ok()?;
+    let height = u32::try_from(client.bottom - client.top).ok()?;
+    (width > 0 && height > 0).then_some(ActivityRect {
+        x: origin.x,
+        y: origin.y,
+        width,
+        height,
+    })
+}
 
 const HUD_CLASSES: [PCWSTR; 2] = [
     w!("Cua.ProtectedDesktopActivity"),
@@ -674,8 +727,9 @@ pub(super) fn subject(
         .into_iter()
         .filter_map(|shown| {
             let entry = shown.entry;
-            let mark = &entry.mark;
-            let placement = marks::place(mark, target_window(mark.window.as_ref()))?;
+            let (located, window) = located(&entry.mark);
+            let mark = located.as_ref();
+            let placement = marks::place(mark, window)?;
             let covered = match (&placement, &mark.window) {
                 (
                     Placement::Visible {
