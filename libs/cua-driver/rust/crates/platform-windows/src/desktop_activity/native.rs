@@ -17,7 +17,7 @@ use cursor_overlay::activity::{paint_hud_tag, paint_hud_text, ActivityRect, HudT
 use cursor_overlay::{paint_default_resting_pointer, session_fill_rgba, ZOrderEnforcer};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tiny_skia::{Color, FillRule, Mask, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Mask, Paint, PathBuilder, Pixmap, Rect, Transform};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{

@@ -59,6 +59,8 @@ pub(super) struct Subject {
     pub(super) row: String,
     pub(super) name: String,
     pub(super) accent: [u8; 4],
+    /// "Agent window outlines" is on, so reads may frame a window or a display.
+    pub(super) outline: bool,
     pub(super) marks: Vec<Resolved>,
 }
 
@@ -277,7 +279,8 @@ pub(super) fn scene(
             };
             let s = |n| scaled(n, screen.scale);
             let frames = mark.kind != Kind::Act || (element.is_none() && point.is_none());
-            if let Some(frame) = window.filter(|_| frames && !mark.faded) {
+            let framed_window = window.filter(|_| frames && subject.outline && !mark.faded);
+            if let Some(frame) = framed_window {
                 // A read of a display frames the screen that holds most of it.
                 let frame = if mark.window_id.is_none() {
                     screen_for(frame, screens).map_or(frame, |screen| screen.bounds)
@@ -774,6 +777,7 @@ pub(super) fn subject(
         row: row.id.clone(),
         name,
         accent,
+        outline: row.outline,
         marks,
     }
 }
@@ -894,6 +898,7 @@ mod tests {
             row: row.into(),
             name: row.into(),
             accent: [37, 99, 235, 255],
+            outline: true,
             marks,
         }
     }
@@ -1082,8 +1087,10 @@ mod tests {
                 );
             }
             if let Some(folder) = std::env::var_os("CUA_MARK_IMAGES") {
-                canvas
-                    .save_png(std::path::Path::new(&folder).join(format!("marks-{scale}.png")))
+                let (width, height) = (canvas.width(), canvas.height());
+                image::RgbaImage::from_raw(width, height, canvas.data().to_vec())
+                    .unwrap()
+                    .save(std::path::Path::new(&folder).join(format!("marks-{scale}.png")))
                     .unwrap();
             }
         }

@@ -29,7 +29,7 @@ const SAME_FRAME: i64 = 2;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub(super) id: u64,
     pub(super) mark: Mark,
     pub(super) start: u64,
