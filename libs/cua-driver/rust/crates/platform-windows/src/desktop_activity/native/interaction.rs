@@ -10,7 +10,9 @@ use std::fs::File;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
+use windows::Win32::UI::Input::{
+    GetCurrentInputMessageSource, IMO_HARDWARE, IMO_INJECTED, INPUT_MESSAGE_SOURCE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(super) const CLASS: PCWSTR = w!("Cua.ProtectedActivityControl");
@@ -85,7 +87,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let mut source = INPUT_MESSAGE_SOURCE::default();
             if !passive(hwnd)
                 && unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok()
-                && source.originId == IMO_HARDWARE
+                // A test build also takes injected clicks, so a live run can open the list.
+                && (source.originId == IMO_HARDWARE
+                    || cfg!(feature = "recordable-marks") && source.originId == IMO_INJECTED)
             {
                 let local = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
                 let p = unsafe { GetMessagePos() };
