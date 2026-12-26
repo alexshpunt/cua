@@ -16,6 +16,7 @@ use std::sync::Weak;
 mod hit_gate;
 #[cfg(windows)]
 mod ipc;
+mod marks;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -119,6 +120,10 @@ pub(super) struct PersistentCursor {
     // Set on projection only: whether a desktop action is pending in the publisher.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) in_flight: bool,
+    /// This lifecycle describes its actions with marks, which replace the
+    /// cursor's action tag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) marks: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -162,6 +167,8 @@ pub(super) struct PrivateDetails {
     pub(super) caption: Option<DesktopActivityWindowCaption>,
     pub(super) last_action: Option<DesktopActivityLastAction>,
     pub(super) typed: Option<TypedCue>,
+    #[serde(default)]
+    pub(super) marks: Vec<marks::Entry>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -249,7 +256,8 @@ impl Session {
         if let Some(cursor) = &mut self.row.cursor {
             cursor.private_revision = (self.private.last_action.is_some()
                 || self.private.caption.is_some()
-                || self.private.typed.is_some())
+                || self.private.typed.is_some()
+                || !self.private.marks.is_empty())
             .then_some(self.private_revision);
         }
     }
@@ -306,10 +314,22 @@ impl Session {
         true
     }
 
+    /// Marks belong to the running persistent lifecycle that named them.
+    fn marking(&self, generation: u64) -> bool {
+        self.row.active
+            && self
+                .row
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.generation == generation)
+    }
+
     fn desktop_in_flight(&self) -> bool {
         self.pending
             .values()
             .any(|entry| entry.action.location == Location::Desktop)
+            // A long wait or a browser call has no desktop action of its own.
+            || self.private.marks.iter().any(marks::Entry::in_flight)
     }
 
     /// The cursor's idle lifetime ended and no desktop action keeps it alive.
@@ -431,6 +451,7 @@ impl Session {
                         preview_revision: None,
                         window_point: None,
                         in_flight: false,
+                        marks: false,
                     });
                 } else if self.latest_generation != 0 {
                     return Ok(false);
@@ -524,6 +545,43 @@ impl Session {
             }
             Update::End { outcome } => {
                 return Ok(self.finish(outcome.into(), now));
+            }
+            Update::MarkStart {
+                generation,
+                id,
+                mark,
+            } => {
+                if !self.marking(generation) {
+                    return Ok(false);
+                }
+                if mark.window.as_ref().is_some_and(|window| {
+                    cursor_overlay::activity::identity_property(&window.identity, window.pid)
+                        .is_none()
+                }) {
+                    return Err("invalid_activity_window");
+                }
+                self.touch(now);
+                if !marks::start(&mut self.private.marks, id, mark, now) {
+                    return Ok(false);
+                }
+                if let Some(cursor) = &mut self.row.cursor {
+                    cursor.marks = true;
+                }
+                self.revise_private();
+            }
+            Update::MarkEnd {
+                generation,
+                id,
+                result,
+                final_label,
+            } => {
+                if !self.marking(generation)
+                    || !marks::end(&mut self.private.marks, id, result, final_label, now)
+                {
+                    return Ok(false);
+                }
+                self.touch(now);
+                self.revise_private();
             }
             Update::ActionStart {
                 id,

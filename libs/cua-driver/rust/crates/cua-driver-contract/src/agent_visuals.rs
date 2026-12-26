@@ -196,7 +196,7 @@ fn desktop_activity_schema() -> Value {
         "required":["operation"],
         "additionalProperties":false,
         "properties":{
-            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end","status_update","clear_status","preview_update"],"description":"Activity lifecycle or presentation update."},
+            "operation":{"type":"string","enum":["configure","begin","end","action_start","action_end","status_update","clear_status","preview_update","mark_start","mark_end"],"description":"Activity lifecycle or presentation update."},
             "label":{"type":"string","minLength":1,"maxLength":48,"description":"Public name of the agent, shown on the desktop."},
             "generation":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Persistent lifecycle generation, strictly increasing between begins."},
             "sequence":{"type":"integer","minimum":1,"maximum":MAX_ACTIVITY_GENERATION,"description":"Strictly increasing status number within a generation."},
@@ -242,7 +242,26 @@ fn desktop_activity_schema() -> Value {
                     "kind":{"type":"string","enum":kinds},
                     "receipt":{"type":"string","enum":["delivered","refused","unknown","verified","observed","listed"]}
                 }
-            }
+            },
+            "mark":{
+                "type":"object",
+                "description":"One visible step for mark_start: where the agent acts or looks, in physical screen pixels. Memory-only.",
+                "required":["kind","label"],
+                "additionalProperties":false,
+                "properties":{
+                    "kind":{"type":"string","enum":["act","look","wait"]},
+                    "label":{"type":"string","minLength":1,"maxLength":crate::MAX_ACTIVITY_MARK_LABEL},
+                    "window":window.clone(),
+                    "window_name":{"type":"string","minLength":1,"maxLength":64},
+                    "window_rect":{"type":"object"},
+                    "rect":{"type":"object"},
+                    "point":{"type":"object"},
+                    "display":{"type":"object"},
+                    "ripple":{"type":"boolean"}
+                }
+            },
+            "result":{"type":"string","enum":["done","seen","verified","not_met","refused","unknown","stopped"],"description":"Result for mark_end."},
+            "final_label":{"type":"string","minLength":1,"maxLength":crate::MAX_ACTIVITY_MARK_LABEL,"description":"Label that replaces the mark's label at mark_end."}
         }
     })
 }

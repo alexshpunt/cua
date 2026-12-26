@@ -16,6 +16,7 @@ const DRAG_DELTAS: [(i32, i32); 5] = [(0, 0), (-17, -10), (-45, -35), (-65, -15)
 
 fn fixture() -> Row {
     Row {
+        steps: Default::default(),
         name: "Atlas".into(),
         pid: Some(4120),
         intent: "Review the quarterly notes".into(),

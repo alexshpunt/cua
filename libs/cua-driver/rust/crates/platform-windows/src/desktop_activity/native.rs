@@ -49,6 +49,7 @@ const HUD_STACK: [HudLayer; 4] = [
 ];
 mod interaction;
 mod list;
+mod marks;
 mod motion;
 #[cfg(test)]
 mod motion_proof;
@@ -260,6 +261,7 @@ pub(super) struct Renderer {
     panel: Option<Hud<List>>,
     cues: HashMap<String, Cues>,
     cursors: HashMap<String, PersistentMark>,
+    marks: marks::Layer,
     // Native surfaces above must drop before their exclusive gate.
     gate: Option<interaction::Gate>,
     folder: PathBuf,
@@ -291,6 +293,7 @@ impl Renderer {
             panel: None,
             cues: HashMap::new(),
             cursors: HashMap::new(),
+            marks: Default::default(),
             gate,
             folder: folder.to_path_buf(),
             placement: ListPlace::load(folder),
@@ -428,10 +431,25 @@ impl Renderer {
             self.placement.cancel();
             self.panel = None;
         }
+        let subjects = rows
+            .iter()
+            .filter(|row| marking(row))
+            .filter_map(|row| {
+                let details = private.and_then(|cache| cache.sample(row))?;
+                let name = row_content(row, now, Some(details)).name;
+                Some(marks::subject(row, name, agent_accent(row), details, now))
+            })
+            .collect::<Vec<_>>();
+        let panel = self.panel.as_ref().map(|panel| panel.view.bounds);
+        self.marks.render(&subjects, panel, self.reduce_motion);
+        self.animating |= self.marks.animating;
         let mut used = HashSet::new();
         let mut outline_counts: HashMap<u64, i32> = HashMap::new();
         let mut anchored = Vec::new();
-        for agent in rows.iter().filter(|a| a.active && (a.outline || a.point)) {
+        for agent in rows
+            .iter()
+            .filter(|a| a.active && (a.outline || a.point) && !marking(a))
+        {
             let Some(action) = agent
                 .action
                 .as_ref()
@@ -473,9 +491,19 @@ impl Renderer {
         let mut card_bounds = Vec::new();
         for row in rows.iter().filter(|row| row.active && row.point) {
             let Some(cursor) = &row.cursor else { continue };
-            let Some(point) = cursor.resting_point() else {
+            let details = private.and_then(|cache| cache.sample(row));
+            // A marking lifecycle points only at the target of a recent action.
+            let point = if cursor.marks {
+                details.and_then(|details| mark_point(&details.marks, now))
+            } else {
+                cursor.resting_point()
+            };
+            let Some(point) = point else {
                 continue;
             };
+            let labeled = subjects
+                .iter()
+                .any(|subject| subject.row == row.id && !subject.marks.is_empty());
             let mark = self.cursors.entry(row.id.clone()).or_default();
             if let Some(frame) = mark.prepare(
                 row,
@@ -483,10 +511,11 @@ impl Renderer {
                 point,
                 now,
                 self.reduce_motion,
-                private.and_then(|cache| cache.sample(row)),
+                details,
                 previews.and_then(|cache| cache.sample(row)),
                 controls,
                 interact.then_some(pointer).flatten(),
+                labeled,
             ) {
                 self.animating |= mark.animating;
                 let id = row.id.as_str();
@@ -509,6 +538,7 @@ impl Renderer {
 
         // New protected HWNDs stay hidden until the compositor commits exclusion.
         let pending = self.panel.as_ref().is_some_and(Hud::pending)
+            || self.marks.pending()
             || self.cues.values().any(Cues::pending)
             || self.cursors.values().any(|mark| {
                 mark.glyph.as_ref().is_some_and(Hud::pending)
@@ -518,10 +548,12 @@ impl Renderer {
         if pending && !flush_capture_exclusion() {
             self.cues.clear();
             self.cursors.clear();
+            self.marks.clear();
             self.panel = None;
             self.suppress();
             return;
         }
+        self.marks.show();
         for (id, action, frame) in anchored {
             // A target may change during upload or the DWM barrier.
             if window_frame(action) != frame {
@@ -585,6 +617,21 @@ impl Renderer {
             self.suppress();
         }
         self.input_enabled = interact && active_surfaces && enabled;
+    }
+}
+
+/// The row describes its actions with marks, which replace the older cues.
+fn marking(agent: &Agent) -> bool {
+    agent.active && agent.cursor.as_ref().is_some_and(|cursor| cursor.marks)
+}
+
+fn mark_point(entries: &[super::marks::Entry], now: u64) -> Option<RestingPoint> {
+    let mark = &super::marks::cursor(entries, now)?.mark;
+    match super::marks::place(mark, marks::target_window(mark.window.as_ref()))? {
+        super::marks::Placement::Minimized => None,
+        super::marks::Placement::Visible { element, point, .. } => point
+            .or_else(|| element.map(|r| (r.x + r.width as i32 / 2, r.y + r.height as i32 / 2)))
+            .map(RestingPoint::Exact),
     }
 }
 
@@ -676,7 +723,29 @@ fn row_content(agent: &Agent, now: u64, private: Option<&PrivateDetails>) -> Row
         .and_then(|data| data.typed.as_ref())
         .filter(|typed| now < typed.until)
         .map_or_else(String::new, |typed| typed.text.clone());
+    let marks = private
+        .filter(|_| marking(agent))
+        .map(|data| data.marks.as_slice());
+    let steps = paint::Steps {
+        row: agent.id.clone(),
+        status: marks.map(|marks| {
+            marks
+                .iter()
+                .rev()
+                .find(|mark| mark.in_flight())
+                .map_or_else(|| "Thinking".to_owned(), |mark| mark.step())
+        }),
+        list: private.map_or_else(Vec::new, |data| {
+            let skip = data.marks.len().saturating_sub(5);
+            data.marks[skip..]
+                .iter()
+                .map(|mark| (mark.step(), mark.state()))
+                .collect()
+        }),
+        open: false,
+    };
     Row {
+        steps,
         name: display.map_or_else(|| agent.label.clone(), |display| display.name.clone()),
         pid: display.map(|display| display.pi_pid),
         intent: agent.intent.clone(),
@@ -954,6 +1023,8 @@ struct PersistentMark {
 struct MarkFrame {
     tag: TagLayout,
     card: Option<(ActivityRect, View, Card)>,
+    /// A mark already names the agent and the action.
+    hide_tag: bool,
 }
 
 impl PersistentMark {
@@ -985,6 +1056,7 @@ impl PersistentMark {
         preview: Option<&RenderPreview>,
         controls: bool,
         pointer: Option<(i32, i32)>,
+        labeled: bool,
     ) -> Option<MarkFrame> {
         let destination_monitor = monitor(point.position(), MONITOR_DEFAULTTONEAREST)?;
         let (destination, destination_area) = place_cursor(point, destination_monitor);
@@ -1017,14 +1089,14 @@ impl PersistentMark {
             self.from = self.to;
             (destination, destination_area)
         };
-        let expanded = self.expanded || !controls;
+        let expanded = self.expanded || (!controls && !cursor.marks);
         let sample = self.reveal.sample(expanded, now, reduced || !controls);
         self.animating = position != self.to || self.reveal.animating(now);
         if self.pressed && !interaction::button_down() {
             self.pressed = false;
         }
         let card_row = row_content(row, now, private);
-        let detail = if !expanded {
+        let detail = if !expanded && !cursor.marks {
             card_row.detail.clone()
         } else {
             String::new()
@@ -1065,11 +1137,16 @@ impl PersistentMark {
                 )
                 .and_then(|(full, card)| card.view(full, sample).map(|view| (full, view, card)))
             });
-        Some(MarkFrame { tag, card })
+        let hide_tag = labeled && !expanded;
+        Some(MarkFrame {
+            tag,
+            card,
+            hide_tag,
+        })
     }
 
     fn present(&mut self, frame: MarkFrame, card_bounds: &[ActivityRect]) {
-        let positioned = frame.tag.place(card_bounds);
+        let positioned = frame.tag.place(card_bounds).filter(|_| !frame.hide_tag);
         let tag_hidden = positioned.is_none();
         if let Some((bounds, tag)) = positioned {
             Hud::update_class(
@@ -1469,6 +1546,7 @@ mod visual_proof {
     fn protected_hud_paint_proof() {
         let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build-evidence");
         let sample = |name: &str, pid, state, age, action: &str, title: &str, app: &str| Row {
+            steps: Default::default(),
             name: name.into(),
             pid: Some(pid),
             state,

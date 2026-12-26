@@ -28,7 +28,8 @@ use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows::Win32::System::Pipes::{GetNamedPipeClientSessionId, GetNamedPipeServerProcessId};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-const METADATA_FRAME: usize = 2_048;
+// A full set of marks with 200-character labels stays well under this.
+const METADATA_FRAME: usize = 16_384;
 const PREVIEW_FRAME: usize = cua_driver_contract::MAX_ACTIVITY_PREVIEW_DATA + METADATA_FRAME;
 
 #[derive(Clone, Copy)]
@@ -60,7 +61,7 @@ pub(super) struct Reference {
 impl Reference {
     fn current(row: &Agent, now: u64, lane: Lane) -> Option<Self> {
         let cursor = row.cursor.as_ref()?;
-        if !row.active || !(row.point || row.panel) || cursor.expired(now) {
+        if !row.active || !(row.point || row.panel || row.outline) || cursor.expired(now) {
             return None;
         }
         Some(Self {
@@ -253,6 +254,19 @@ pub(super) fn checked_details(sample: PrivateDetails) -> Option<PrivateDetails> 
     {
         return None;
     }
+    if sample.marks.len() > super::marks::KEEP
+        || sample.marks.iter().any(|entry| {
+            entry.mark.validate().is_err()
+                || entry.final_label.as_deref().is_some_and(|label| {
+                    !cua_driver_contract::activity_label_is_valid(
+                        label,
+                        cua_driver_contract::MAX_ACTIVITY_MARK_LABEL,
+                    )
+                })
+        })
+    {
+        return None;
+    }
     Some(sample)
 }
 
@@ -277,6 +291,7 @@ struct Entry<S> {
     expected: Reference,
     attempted: Option<u64>,
     sample: Option<S>,
+    stale: bool,
 }
 
 pub(super) struct Cache<S> {
@@ -341,8 +356,16 @@ impl<S: Send + 'static> Cache<S> {
             .iter()
             .filter_map(|row| Reference::current(row, now, self.lane))
             .collect::<Vec<_>>();
-        self.entries
-            .retain(|_, entry| desired.contains(&entry.expected));
+        // A newer revision of the same lifecycle keeps the last details until they
+        // arrive, so marks do not blink on every step. A withdrawn revision drops them.
+        let keep = matches!(self.lane, Lane::Metadata);
+        self.entries.retain(|row, entry| {
+            desired.iter().any(|reference| {
+                reference.row == *row
+                    && reference.generation == entry.expected.generation
+                    && (keep || reference.revision == entry.expected.revision)
+            })
+        });
         while let Ok((expected, sample)) = self.result.try_recv() {
             if let Some(entry) = self
                 .entries
@@ -350,15 +373,22 @@ impl<S: Send + 'static> Cache<S> {
                 .filter(|entry| entry.expected == expected)
             {
                 entry.sample = Some(sample);
+                entry.stale = false;
             }
         }
         for expected in desired {
             let entry = self.entries.entry(expected.row.clone()).or_insert(Entry {
-                expected,
+                expected: expected.clone(),
                 attempted: None,
                 sample: None,
+                stale: false,
             });
-            if entry.sample.is_none()
+            if entry.expected != expected {
+                entry.expected = expected;
+                entry.attempted = None;
+                entry.stale = true;
+            }
+            if (entry.sample.is_none() || entry.stale)
                 && entry
                     .attempted
                     .is_none_or(|last| now.saturating_sub(last) >= RETRY_MS)

@@ -5,6 +5,7 @@ use super::interaction::{self, Press};
 use super::motion::{Reveal, View};
 use super::paint::{self, Feedback, List, Row, State};
 use super::{monitor, scaled, Monitor, Placement};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
@@ -20,6 +21,11 @@ pub(super) struct ListPlace {
     toggle_press: bool,
     toggle_changed: bool,
     reveal: Reveal,
+    /// Rows the user opened, the row under a button press and the last steps of
+    /// each row, which an ended row keeps. All of it stays in memory.
+    open: HashSet<String>,
+    row_press: Option<String>,
+    steps: HashMap<String, Vec<(String, &'static str)>>,
 }
 
 pub(super) struct Frame {
@@ -45,11 +51,14 @@ impl ListPlace {
             toggle_press: false,
             toggle_changed: false,
             reveal,
+            open: HashSet::new(),
+            row_press: None,
+            steps: HashMap::new(),
         }
     }
 
     pub(super) fn gesture_active(&self) -> bool {
-        self.drag.is_some() || self.toggle_press
+        self.drag.is_some() || self.toggle_press || self.row_press.is_some()
     }
 
     pub(super) fn animating(&self, now: u64) -> bool {
@@ -59,6 +68,7 @@ impl ListPlace {
     pub(super) fn cancel(&mut self) {
         self.drag = None;
         self.toggle_press = false;
+        self.row_press = None;
     }
 
     pub(super) fn press(&mut self, hit: Press, view: View, content: &List) {
@@ -67,6 +77,17 @@ impl ListPlace {
         let toggle = content
             .toggle(width)
             .is_some_and(|toggle| paint::contains(toggle, local));
+        let row = content
+            .row_at(width, view.header_y > 0, local)
+            .map(|index| content.rows[index].steps.row.clone());
+        let pressed_row = self.row_press.take();
+        if hit.down {
+            self.row_press = row.clone();
+        } else if let Some(row) = pressed_row.filter(|pressed| row.as_ref() == Some(pressed)) {
+            if !self.open.remove(&row) {
+                self.open.insert(row);
+            }
+        }
         if hit.down {
             self.toggle_press = toggle;
             if !toggle && paint::contains(content.header(width), local) {
@@ -122,11 +143,29 @@ impl ListPlace {
     pub(super) fn layout_on(
         &mut self,
         display: &Monitor,
-        rows: Vec<Row>,
+        mut rows: Vec<Row>,
         frame: Frame,
     ) -> Option<(View, List, bool)> {
         if !frame.button_down {
             self.toggle_press = false;
+            self.row_press = None;
+        }
+        let present = rows
+            .iter()
+            .map(|row| row.steps.row.clone())
+            .collect::<HashSet<_>>();
+        self.open.retain(|row| present.contains(row));
+        self.steps.retain(|row, _| present.contains(row));
+        for row in &mut rows {
+            if !row.steps.list.is_empty() {
+                self.steps
+                    .insert(row.steps.row.clone(), row.steps.list.clone());
+            } else if row.state == State::Ended {
+                if let Some(list) = self.steps.get(&row.steps.row) {
+                    row.steps.list = list.clone();
+                }
+            }
+            row.steps.open = self.open.contains(&row.steps.row);
         }
         let moving = self
             .drag
@@ -188,6 +227,13 @@ impl ListPlace {
             let max_rows = List::max_rows(display.scale, (room + header_height) as u32);
             content.hidden = content.rows.len().saturating_sub(max_rows);
             content.rows.truncate(max_rows);
+            // Keep the rows themselves before anyone's open steps.
+            for index in (0..content.rows.len()).rev() {
+                if content.height() - header_height <= room {
+                    break;
+                }
+                content.rows[index].steps.open = false;
+            }
             if content.height() - header_height > room {
                 content.body = false;
             }
@@ -215,7 +261,9 @@ impl ListPlace {
             } else if paint::contains(content.header(width), local) {
                 Feedback::Header
             } else {
-                Feedback::Rest
+                content
+                    .row_at(width, above, local)
+                    .map_or(Feedback::Rest, Feedback::Row)
             }
         } else {
             Feedback::Rest

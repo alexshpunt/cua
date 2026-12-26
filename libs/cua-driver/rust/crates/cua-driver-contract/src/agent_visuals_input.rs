@@ -64,6 +64,127 @@ pub enum DesktopActivityInput {
         id: u64,
         outcome: DesktopActivityOutcome,
     },
+    /// Show where the agent acts or looks, before the call is dispatched.
+    MarkStart {
+        generation: u64,
+        id: u64,
+        mark: DesktopActivityMark,
+    },
+    /// Close a mark with its result. A refused or unknown call keeps the mark on screen.
+    MarkEnd {
+        generation: u64,
+        id: u64,
+        result: DesktopActivityMarkResult,
+        /// Replaces the label, for a refusal reason or a wait result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_label: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopActivityMarkKind {
+    Act,
+    Look,
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopActivityMarkResult {
+    Done,
+    Seen,
+    Verified,
+    NotMet,
+    Refused,
+    Unknown,
+    Stopped,
+}
+
+/// Physical screen pixels. Presentation only, never input authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopActivityRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A physical screen pixel. Presentation only, never input authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopActivityPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// One visible step of an agent. Kept in memory only, never in a snapshot or a log.
+#[derive(Clone, Serialize, Deserialize, JsonSchema, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopActivityMark {
+    pub kind: DesktopActivityMarkKind,
+    /// What the agent does, such as `Click "Save"`. No typed secrets.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<DesktopActivityWindow>,
+    /// Short public name of the window, such as its application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_name: Option<String>,
+    /// Window bounds of the observation that the element rectangle comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_rect: Option<DesktopActivityRect>,
+    /// Element the step concerns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<DesktopActivityRect>,
+    /// Point of a step by coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<DesktopActivityPoint>,
+    /// Bounds of the display that the agent reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<DesktopActivityRect>,
+    /// Show a short ring at the target.
+    #[serde(default)]
+    pub ripple: bool,
+}
+
+pub const MAX_ACTIVITY_MARK_LABEL: usize = 200;
+const MAX_MARK_COORDINATE: u32 = 1_000_000;
+
+impl DesktopActivityMark {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !activity_label_is_valid(&self.label, MAX_ACTIVITY_MARK_LABEL)
+            || self
+                .window_name
+                .as_deref()
+                .is_some_and(|name| !activity_label_is_valid(name, 64))
+        {
+            return Err("invalid_activity_label");
+        }
+        if self.window.as_ref().is_some_and(|window| {
+            !(1..=MAX_GENERATION).contains(&window.window_id)
+                || window.pid == 0
+                || window.identity.len() > 128
+        }) {
+            return Err("invalid_activity_window");
+        }
+        let near = |x: i32, y: i32| {
+            x.unsigned_abs() <= MAX_MARK_COORDINATE && y.unsigned_abs() <= MAX_MARK_COORDINATE
+        };
+        if [self.window_rect, self.rect, self.display]
+            .into_iter()
+            .flatten()
+            .any(|r| {
+                !near(r.x, r.y)
+                    || !(1..=MAX_MARK_COORDINATE).contains(&r.width)
+                    || !(1..=MAX_MARK_COORDINATE).contains(&r.height)
+            })
+            || self.point.is_some_and(|point| !near(point.x, point.y))
+        {
+            return Err("invalid_activity_geometry");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema, uniffi::Enum)]
@@ -281,6 +402,19 @@ impl DesktopActivityInput {
                 preview: Some(preview),
                 ..
             } => preview.validate(),
+            Self::MarkStart { generation, id, .. } | Self::MarkEnd { generation, id, .. }
+                if !(1..=MAX_GENERATION).contains(generation)
+                    || !(1..=MAX_GENERATION).contains(id) =>
+            {
+                Err("invalid_activity_action")
+            }
+            Self::MarkStart { mark, .. } => mark.validate(),
+            Self::MarkEnd {
+                final_label: Some(label),
+                ..
+            } if !activity_label_is_valid(label, MAX_ACTIVITY_MARK_LABEL) => {
+                Err("invalid_activity_label")
+            }
             Self::StatusUpdate {
                 window_caption,
                 last_action,

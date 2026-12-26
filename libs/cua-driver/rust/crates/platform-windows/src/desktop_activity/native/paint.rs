@@ -30,6 +30,7 @@ const CONTROL_PRESSED: [u8; 4] = [161, 185, 225, 136];
 const SHARED: [u8; 4] = [255, 207, 135, 255];
 const SHARED_ENDED: [u8; 4] = [222, 188, 143, 255];
 const SHARED_LABEL: &str = "Shared input";
+const STEP_FAILED: [u8; 4] = [255, 138, 128, 255];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -46,8 +47,20 @@ impl State {
     }
 }
 
+/// The latest actions of a row's agent, which a click on the row opens.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Steps {
+    pub row: String,
+    /// What the agent does now, shown instead of the action type.
+    pub status: Option<String>,
+    /// Oldest first, each with its result.
+    pub list: Vec<(String, &'static str)>,
+    pub open: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Row {
+    pub steps: Steps,
     pub name: String,
     pub pid: Option<u32>,
     pub intent: String,
@@ -98,6 +111,8 @@ pub(super) enum Feedback {
     Header,
     Toggle,
     TogglePressed,
+    /// The pointer is over a row with steps.
+    Row(usize),
     Drag,
 }
 
@@ -499,6 +514,7 @@ impl List {
     const HEADER: i32 = 53;
     const ROW_HEIGHT: i32 = 52;
     const ROW_INSET: i32 = 8;
+    const STEP_HEIGHT: i32 = 18;
 
     pub(super) fn width(scale: u32, work_width: u32) -> i32 {
         scaled(364, scale).min(work_width as i32)
@@ -513,11 +529,50 @@ impl List {
         let s = |n| scaled(n, self.scale);
         s(Self::HEADER)
             + if self.body {
-                self.rows.len() as i32 * s(Self::ROW_HEIGHT)
+                self.rows
+                    .iter()
+                    .map(|row| self.row_height(row))
+                    .sum::<i32>()
                     + s(if self.hidden > 0 { 25 } else { 5 })
             } else {
                 0
             }
+    }
+
+    fn steps_height(&self, row: &Row) -> i32 {
+        if row.steps.open && !row.steps.list.is_empty() {
+            scaled(
+                Self::STEP_HEIGHT * row.steps.list.len() as i32 + 6,
+                self.scale,
+            )
+        } else {
+            0
+        }
+    }
+
+    fn row_height(&self, row: &Row) -> i32 {
+        scaled(Self::ROW_HEIGHT, self.scale) + self.steps_height(row)
+    }
+
+    /// The row with steps at a point relative to the header's top left corner.
+    pub(super) fn row_at(&self, width: i32, above: bool, (x, y): (i32, i32)) -> Option<usize> {
+        if !self.controls || self.collapsed || !self.body || x < 0 || x >= width {
+            return None;
+        }
+        let header = scaled(Self::HEADER, self.scale);
+        let mut top = if above {
+            header - self.height()
+        } else {
+            header
+        };
+        for (index, row) in self.rows.iter().enumerate() {
+            let height = self.row_height(row);
+            if y >= top && y < top + height {
+                return (!row.steps.list.is_empty()).then_some(index);
+            }
+            top += height;
+        }
+        None
     }
 
     /// Reconstruct the maximum height that the prior placement format normalized.
@@ -602,7 +657,7 @@ impl List {
         let room = w - lead - s(if self.controls { 42 } else { 21 });
         semibold(
             pixmap,
-            "Computer activity",
+            "Agents on this desktop",
             lead,
             y + s(8),
             room,
@@ -637,15 +692,20 @@ impl List {
         let lead = s(23);
         let room = w - lead - s(23);
         let size = s(11);
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             let (title, detail, warning) = if row.state == State::Working {
                 (TEXT, SECONDARY, SHARED)
             } else {
                 (ENDED_TEXT, ENDED_SECONDARY, SHARED_ENDED)
             };
             let inset = s(Self::ROW_INSET);
-            if let Some(r) = rect(inset, y, w - 2 * inset, s(47)) {
-                rounded(pixmap, r, s(7), ROW);
+            if let Some(r) = rect(inset, y, w - 2 * inset, s(47) + self.steps_height(row)) {
+                let fill = if self.feedback == Feedback::Row(index) {
+                    CONTROL
+                } else {
+                    ROW
+                };
+                rounded(pixmap, r, s(7), fill);
             }
             fill(pixmap, s(11), y + s(8), s(4), s(30), row.accent());
             let title_size = s(13);
@@ -667,10 +727,26 @@ impl List {
                 title_size,
                 title,
             );
-            let status = if row.state == State::Ended || row.action.is_empty() {
-                row.state.label().to_owned()
+            let status = match &row.steps.status {
+                Some(now) => now.clone(),
+                None if row.state == State::Ended || row.action.is_empty() => {
+                    row.state.label().to_owned()
+                }
+                None => format!("{} · {}", row.state.label(), row.action),
+            };
+            // The disclosure chevron takes the right end of the status lines.
+            let room = if self.controls && !row.steps.list.is_empty() {
+                chevron_turn(
+                    pixmap,
+                    w - s(29),
+                    y + s(31),
+                    s(3),
+                    f64::from(u8::from(row.steps.open)),
+                    detail,
+                );
+                room - s(18)
             } else {
-                format!("{} · {}", row.state.label(), row.action)
+                room
             };
             let status_width = text_width(&status, size);
             let chip = chip_width(self.scale);
@@ -696,7 +772,27 @@ impl List {
                     );
                 }
             }
-            y += s(Self::ROW_HEIGHT);
+            if self.steps_height(row) > 0 {
+                let mut step_y = y + s(45);
+                for (step, result) in &row.steps.list {
+                    let color = match *result {
+                        "Refused" | "Not met" => STEP_FAILED,
+                        _ => detail,
+                    };
+                    let state_x = right_line(pixmap, result, w - s(23), step_y, s(70), size, color);
+                    line(
+                        pixmap,
+                        step,
+                        lead,
+                        step_y,
+                        state_x - lead - s(8),
+                        size,
+                        title,
+                    );
+                    step_y += s(Self::STEP_HEIGHT);
+                }
+            }
+            y += self.row_height(row);
         }
         if self.hidden > 0 {
             line(
