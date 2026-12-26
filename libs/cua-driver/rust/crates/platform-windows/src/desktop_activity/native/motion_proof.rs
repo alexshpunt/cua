@@ -611,6 +611,48 @@ fn protected_hud_motion_proof() {
 }
 
 #[test]
+fn a_row_click_counts_when_the_button_reads_up_before_its_up_event() {
+    let work = rect(0, 0, 1920, 1040).unwrap();
+    let monitor = Monitor {
+        scale: 100,
+        work,
+        screen: work,
+        name: "Synthetic".into(),
+    };
+    let mut place = ListPlace::new(Placement::default());
+    let run = |place: &mut ListPlace, now| {
+        let row = Row {
+            steps: super::paint::Steps {
+                row: "atlas".into(),
+                list: vec![("Click \"Save\"".into(), "Done")],
+                ..Default::default()
+            },
+            ..fixture()
+        };
+        let frame = Frame {
+            now,
+            controls: true,
+            reduced: true,
+            pointer: None,
+            button_down: false,
+            hover: None,
+        };
+        place.layout_on(&monitor, vec![row], frame).unwrap()
+    };
+    let (view, content, _) = run(&mut place, 0);
+    let width = view.bounds.width as i32;
+    let y = (-2000..2000)
+        .find(|y| content.row_at(width, view.header_y > 0, (10, *y)).is_some())
+        .unwrap();
+    let at = (10, y + view.header_offset());
+    press(&mut place, view, &content, at, true);
+    let (view, content, _) = run(&mut place, 100);
+    press(&mut place, view, &content, at, false);
+    let (_, content, _) = run(&mut place, 200);
+    assert!(content.rows[0].steps.open);
+}
+
+#[test]
 fn card_reversal_and_reduced_motion() {
     let mut reveal = Reveal::default();
     assert!(reveal.sample(true, 400, false) == RevealFrame::default());

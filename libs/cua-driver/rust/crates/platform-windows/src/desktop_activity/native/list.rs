@@ -25,6 +25,8 @@ pub(super) struct ListPlace {
     /// each row, which an ended row keeps. All of it stays in memory.
     open: HashSet<String>,
     row_press: Option<String>,
+    /// A frame saw the button up since the last press.
+    released: bool,
     steps: HashMap<String, Vec<(String, &'static str)>>,
 }
 
@@ -53,6 +55,7 @@ impl ListPlace {
             reveal,
             open: HashSet::new(),
             row_press: None,
+            released: false,
             steps: HashMap::new(),
         }
     }
@@ -82,6 +85,7 @@ impl ListPlace {
             .map(|index| content.rows[index].steps.row.clone());
         let pressed_row = self.row_press.take();
         if hit.down {
+            self.released = false;
             self.row_press = row.clone();
         } else if let Some(row) = pressed_row.filter(|pressed| row.as_ref() == Some(pressed)) {
             if !self.open.remove(&row) {
@@ -146,7 +150,10 @@ impl ListPlace {
         mut rows: Vec<Row>,
         frame: Frame,
     ) -> Option<(View, List, bool)> {
-        if !frame.button_down {
+        // The up event of a short click can arrive a frame after the button reads up.
+        if frame.button_down {
+            self.released = false;
+        } else if std::mem::replace(&mut self.released, true) {
             self.toggle_press = false;
             self.row_press = None;
         }
