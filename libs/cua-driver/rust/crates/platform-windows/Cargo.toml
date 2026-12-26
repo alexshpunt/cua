@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Test-only: the agent marks stay visible to screen capture, so a live check can
+# record them. The build script rejects release-profile builds.
+recordable-marks = []
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }

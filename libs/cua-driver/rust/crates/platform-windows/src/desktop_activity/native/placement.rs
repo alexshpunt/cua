@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MONITOR_
 const MAX_SETTING_BYTES: u64 = 512;
 const STEPS: i32 = 10_000;
 const LEGACY_FILE: &str = "list-placement.v2";
+const PREVIOUS_STATE: &str = "desktop-activity-v2";
 const FILE: &str = "list-placement.v3";
 const STAGING: &str = "list-placement.v3.tmp";
 
@@ -56,9 +57,15 @@ impl Placement {
             (i32::from(placement.x.max(placement.y)) <= STEPS && placement.monitor.len() <= 64)
                 .then_some(placement)
         }
+        // Drivers with the previous state folder saved the user's place there.
+        let previous = folder
+            .parent()
+            .zip(folder.file_name())
+            .map(|(state, session)| state.with_file_name(PREVIOUS_STATE).join(session));
         read(&folder.join(FILE))
+            .or_else(|| read(&previous.as_ref()?.join(FILE)))
             .or_else(|| {
-                let mut legacy = read(&folder.join(LEGACY_FILE))?;
+                let mut legacy = read(&previous.as_ref()?.join(LEGACY_FILE))?;
                 legacy.legacy_expanded = !legacy.collapsed;
                 Some(legacy)
             })
@@ -182,22 +189,51 @@ mod tests {
             name: "D1".into(),
         };
         let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join(PREVIOUS_STATE).join("1");
+        let folder = dir.path().join("desktop-activity-v3").join("1");
+        std::fs::create_dir_all(&previous).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(
-            dir.path().join(LEGACY_FILE),
+            previous.join(LEGACY_FILE),
             r#"{"monitor":"D1","x":10000,"y":10000,"collapsed":false}"#,
         )
         .unwrap();
-        let mut placement = Placement::load(dir.path());
+        let mut placement = Placement::load(&folder);
         let origin = placement.legacy_origin(&display, 364, 215);
         assert_eq!(origin, Some((626, 575)));
         let header = placement.bounds(&display, 364, 53, origin).unwrap();
         placement.remember(&display, header);
         placement.collapsed = true;
-        placement.save(dir.path());
-        let reloaded = Placement::load(dir.path());
+        placement.save(&folder);
+        let reloaded = Placement::load(&folder);
         assert_eq!(reloaded.legacy_origin(&display, 364, 215), None);
         assert_eq!(reloaded.bounds(&display, 364, 53, None), Some(header));
         assert!(reloaded.collapsed);
+    }
+
+    #[test]
+    fn the_list_keeps_the_place_saved_by_the_previous_state_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join(PREVIOUS_STATE).join("1");
+        let folder = dir.path().join("desktop-activity-v3").join("1");
+        std::fs::create_dir_all(&previous).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let saved = Placement {
+            x: 10,
+            y: 20,
+            collapsed: true,
+            ..Default::default()
+        };
+        saved.save(&previous);
+        let loaded = Placement::load(&folder);
+        assert_eq!((loaded.x, loaded.y, loaded.collapsed), (10, 20, true));
+        // Its own saved place wins afterwards.
+        Placement {
+            x: 30,
+            ..Default::default()
+        }
+        .save(&folder);
+        assert_eq!(Placement::load(&folder).x, 30);
     }
 
     #[test]

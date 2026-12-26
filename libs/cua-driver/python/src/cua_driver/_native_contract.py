@@ -4124,6 +4124,54 @@ class _UniffiFfiConverterTypeDesktopActivityLastAction(_UniffiConverterRustBuffe
         _UniffiFfiConverterTypeDesktopActivityKind.write(value.kind, buf)
         _UniffiFfiConverterTypeDesktopActivityReceipt.write(value.receipt, buf)
 
+
+
+
+
+
+class DesktopActivityMarkKind(enum.Enum):
+
+    ACT = 0
+
+    LOOK = 1
+
+    WAIT = 2
+
+
+
+class _UniffiFfiConverterTypeDesktopActivityMarkKind(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DesktopActivityMarkKind.ACT
+        if variant == 2:
+            return DesktopActivityMarkKind.LOOK
+        if variant == 3:
+            return DesktopActivityMarkKind.WAIT
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == DesktopActivityMarkKind.ACT:
+            return
+        if value == DesktopActivityMarkKind.LOOK:
+            return
+        if value == DesktopActivityMarkKind.WAIT:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == DesktopActivityMarkKind.ACT:
+            buf.write_i32(1)
+        if value == DesktopActivityMarkKind.LOOK:
+            buf.write_i32(2)
+        if value == DesktopActivityMarkKind.WAIT:
+            buf.write_i32(3)
+
+
+
 @dataclass
 class DesktopActivityWindow:
     def __init__(self, *, window_id:int, pid:int, identity:str):
@@ -4165,6 +4213,258 @@ class _UniffiFfiConverterTypeDesktopActivityWindow(_UniffiConverterRustBuffer):
         _UniffiFfiConverterUInt64.write(value.window_id, buf)
         _UniffiFfiConverterUInt32.write(value.pid, buf)
         _UniffiFfiConverterString.write(value.identity, buf)
+
+class _UniffiFfiConverterOptionalTypeDesktopActivityWindow(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeDesktopActivityWindow.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeDesktopActivityWindow.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeDesktopActivityWindow.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class DesktopActivityRect:
+    """
+    Physical screen pixels. Presentation only, never input authority.
+"""
+    def __init__(self, *, x:int, y:int, width:int, height:int):
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+
+
+
+
+    def __str__(self):
+        return "DesktopActivityRect(x={}, y={}, width={}, height={})".format(self.x, self.y, self.width, self.height)
+    def __eq__(self, other):
+        if self.x != other.x:
+            return False
+        if self.y != other.y:
+            return False
+        if self.width != other.width:
+            return False
+        if self.height != other.height:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDesktopActivityRect(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DesktopActivityRect(
+            x=_UniffiFfiConverterInt32.read(buf),
+            y=_UniffiFfiConverterInt32.read(buf),
+            width=_UniffiFfiConverterUInt32.read(buf),
+            height=_UniffiFfiConverterUInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterInt32.check_lower(value.x)
+        _UniffiFfiConverterInt32.check_lower(value.y)
+        _UniffiFfiConverterUInt32.check_lower(value.width)
+        _UniffiFfiConverterUInt32.check_lower(value.height)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterInt32.write(value.x, buf)
+        _UniffiFfiConverterInt32.write(value.y, buf)
+        _UniffiFfiConverterUInt32.write(value.width, buf)
+        _UniffiFfiConverterUInt32.write(value.height, buf)
+
+class _UniffiFfiConverterOptionalTypeDesktopActivityRect(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeDesktopActivityRect.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeDesktopActivityRect.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeDesktopActivityRect.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class DesktopActivityPoint:
+    """
+    A physical screen pixel. Presentation only, never input authority.
+"""
+    def __init__(self, *, x:int, y:int):
+        self.x = x
+        self.y = y
+
+
+
+
+    def __str__(self):
+        return "DesktopActivityPoint(x={}, y={})".format(self.x, self.y)
+    def __eq__(self, other):
+        if self.x != other.x:
+            return False
+        if self.y != other.y:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDesktopActivityPoint(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DesktopActivityPoint(
+            x=_UniffiFfiConverterInt32.read(buf),
+            y=_UniffiFfiConverterInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterInt32.check_lower(value.x)
+        _UniffiFfiConverterInt32.check_lower(value.y)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterInt32.write(value.x, buf)
+        _UniffiFfiConverterInt32.write(value.y, buf)
+
+class _UniffiFfiConverterOptionalTypeDesktopActivityPoint(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeDesktopActivityPoint.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeDesktopActivityPoint.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeDesktopActivityPoint.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class DesktopActivityMark:
+    """
+    One visible step of an agent. Kept in memory only, never in a snapshot or a log.
+"""
+    def __init__(self, *, kind:DesktopActivityMarkKind, label:str, window:typing.Optional[DesktopActivityWindow], window_name:typing.Optional[str], window_rect:typing.Optional[DesktopActivityRect], rect:typing.Optional[DesktopActivityRect], point:typing.Optional[DesktopActivityPoint], display:typing.Optional[DesktopActivityRect], ripple:bool, viewport:bool):
+        self.kind = kind
+        self.label = label
+        self.window = window
+        self.window_name = window_name
+        self.window_rect = window_rect
+        self.rect = rect
+        self.point = point
+        self.display = display
+        self.ripple = ripple
+        self.viewport = viewport
+
+
+
+
+    def __str__(self):
+        return "DesktopActivityMark(kind={}, label={}, window={}, window_name={}, window_rect={}, rect={}, point={}, display={}, ripple={}, viewport={})".format(self.kind, self.label, self.window, self.window_name, self.window_rect, self.rect, self.point, self.display, self.ripple, self.viewport)
+    def __eq__(self, other):
+        if self.kind != other.kind:
+            return False
+        if self.label != other.label:
+            return False
+        if self.window != other.window:
+            return False
+        if self.window_name != other.window_name:
+            return False
+        if self.window_rect != other.window_rect:
+            return False
+        if self.rect != other.rect:
+            return False
+        if self.point != other.point:
+            return False
+        if self.display != other.display:
+            return False
+        if self.ripple != other.ripple:
+            return False
+        if self.viewport != other.viewport:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDesktopActivityMark(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DesktopActivityMark(
+            kind=_UniffiFfiConverterTypeDesktopActivityMarkKind.read(buf),
+            label=_UniffiFfiConverterString.read(buf),
+            window=_UniffiFfiConverterOptionalTypeDesktopActivityWindow.read(buf),
+            window_name=_UniffiFfiConverterOptionalString.read(buf),
+            window_rect=_UniffiFfiConverterOptionalTypeDesktopActivityRect.read(buf),
+            rect=_UniffiFfiConverterOptionalTypeDesktopActivityRect.read(buf),
+            point=_UniffiFfiConverterOptionalTypeDesktopActivityPoint.read(buf),
+            display=_UniffiFfiConverterOptionalTypeDesktopActivityRect.read(buf),
+            ripple=_UniffiFfiConverterBoolean.read(buf),
+            viewport=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeDesktopActivityMarkKind.check_lower(value.kind)
+        _UniffiFfiConverterString.check_lower(value.label)
+        _UniffiFfiConverterOptionalTypeDesktopActivityWindow.check_lower(value.window)
+        _UniffiFfiConverterOptionalString.check_lower(value.window_name)
+        _UniffiFfiConverterOptionalTypeDesktopActivityRect.check_lower(value.window_rect)
+        _UniffiFfiConverterOptionalTypeDesktopActivityRect.check_lower(value.rect)
+        _UniffiFfiConverterOptionalTypeDesktopActivityPoint.check_lower(value.point)
+        _UniffiFfiConverterOptionalTypeDesktopActivityRect.check_lower(value.display)
+        _UniffiFfiConverterBoolean.check_lower(value.ripple)
+        _UniffiFfiConverterBoolean.check_lower(value.viewport)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeDesktopActivityMarkKind.write(value.kind, buf)
+        _UniffiFfiConverterString.write(value.label, buf)
+        _UniffiFfiConverterOptionalTypeDesktopActivityWindow.write(value.window, buf)
+        _UniffiFfiConverterOptionalString.write(value.window_name, buf)
+        _UniffiFfiConverterOptionalTypeDesktopActivityRect.write(value.window_rect, buf)
+        _UniffiFfiConverterOptionalTypeDesktopActivityRect.write(value.rect, buf)
+        _UniffiFfiConverterOptionalTypeDesktopActivityPoint.write(value.point, buf)
+        _UniffiFfiConverterOptionalTypeDesktopActivityRect.write(value.display, buf)
+        _UniffiFfiConverterBoolean.write(value.ripple, buf)
+        _UniffiFfiConverterBoolean.write(value.viewport, buf)
 
 @dataclass
 class DesktopActivityPreview:
@@ -11510,31 +11810,6 @@ class _UniffiFfiConverterTypeDesktopActivityDelivery(_UniffiConverterRustBuffer)
 
 
 
-class _UniffiFfiConverterOptionalTypeDesktopActivityWindow(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeDesktopActivityWindow.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeDesktopActivityWindow.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeDesktopActivityWindow.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
 class _UniffiFfiConverterOptionalTypeDesktopActivityWindowCaption(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -11738,6 +12013,86 @@ class _UniffiFfiConverterOptionalTypeDesktopActivityDelivery(_UniffiConverterRus
             return _UniffiFfiConverterTypeDesktopActivityDelivery.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
+
+
+
+
+
+
+class DesktopActivityMarkResult(enum.Enum):
+
+    DONE = 0
+
+    SEEN = 1
+
+    VERIFIED = 2
+
+    NOT_MET = 3
+
+    REFUSED = 4
+
+    UNKNOWN = 5
+
+    STOPPED = 6
+
+
+
+class _UniffiFfiConverterTypeDesktopActivityMarkResult(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DesktopActivityMarkResult.DONE
+        if variant == 2:
+            return DesktopActivityMarkResult.SEEN
+        if variant == 3:
+            return DesktopActivityMarkResult.VERIFIED
+        if variant == 4:
+            return DesktopActivityMarkResult.NOT_MET
+        if variant == 5:
+            return DesktopActivityMarkResult.REFUSED
+        if variant == 6:
+            return DesktopActivityMarkResult.UNKNOWN
+        if variant == 7:
+            return DesktopActivityMarkResult.STOPPED
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == DesktopActivityMarkResult.DONE:
+            return
+        if value == DesktopActivityMarkResult.SEEN:
+            return
+        if value == DesktopActivityMarkResult.VERIFIED:
+            return
+        if value == DesktopActivityMarkResult.NOT_MET:
+            return
+        if value == DesktopActivityMarkResult.REFUSED:
+            return
+        if value == DesktopActivityMarkResult.UNKNOWN:
+            return
+        if value == DesktopActivityMarkResult.STOPPED:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == DesktopActivityMarkResult.DONE:
+            buf.write_i32(1)
+        if value == DesktopActivityMarkResult.SEEN:
+            buf.write_i32(2)
+        if value == DesktopActivityMarkResult.VERIFIED:
+            buf.write_i32(3)
+        if value == DesktopActivityMarkResult.NOT_MET:
+            buf.write_i32(4)
+        if value == DesktopActivityMarkResult.REFUSED:
+            buf.write_i32(5)
+        if value == DesktopActivityMarkResult.UNKNOWN:
+            buf.write_i32(6)
+        if value == DesktopActivityMarkResult.STOPPED:
+            buf.write_i32(7)
+
+
 
 
 
@@ -12039,6 +12394,88 @@ class DesktopActivityInput:
                 return False
             return True
 
+    @dataclass
+    class MARK_START:
+        """
+        Show where the agent acts or looks, before the call is dispatched.
+"""
+
+        def __init__(self, generation:int, id:int, mark:DesktopActivityMark):
+            self.generation = generation
+
+
+            self.id = id
+
+
+            self.mark = mark
+
+
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "DesktopActivityInput.MARK_START(generation={}, id={}, mark={})".format(self.generation, self.id, self.mark)
+        def __eq__(self, other):
+            if not isinstance(other, DesktopActivityInput):
+                return NotImplemented
+            if not other.is_MARK_START():
+                return False
+            if self.generation != other.generation:
+                return False
+            if self.id != other.id:
+                return False
+            if self.mark != other.mark:
+                return False
+            return True
+
+    @dataclass
+    class MARK_END:
+        """
+        Close a mark with its result. A refused or unknown call keeps the mark on screen.
+"""
+
+        def __init__(self, generation:int, id:int, result:DesktopActivityMarkResult, final_label:typing.Optional[str]):
+            self.generation = generation
+
+
+            self.id = id
+
+
+            self.result = result
+
+
+            self.final_label = final_label
+
+            """
+        Replaces the label, for a refusal reason or a wait result.
+"""
+
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "DesktopActivityInput.MARK_END(generation={}, id={}, result={}, final_label={})".format(self.generation, self.id, self.result, self.final_label)
+        def __eq__(self, other):
+            if not isinstance(other, DesktopActivityInput):
+                return NotImplemented
+            if not other.is_MARK_END():
+                return False
+            if self.generation != other.generation:
+                return False
+            if self.id != other.id:
+                return False
+            if self.result != other.result:
+                return False
+            if self.final_label != other.final_label:
+                return False
+            return True
+
 
 
     # For each variant, we have `is_NAME` and `is_name` methods for easily checking
@@ -12075,6 +12512,14 @@ class DesktopActivityInput:
         return isinstance(self, DesktopActivityInput.ACTION_END)
     def is_action_end(self) -> bool:
         return isinstance(self, DesktopActivityInput.ACTION_END)
+    def is_MARK_START(self) -> bool:
+        return isinstance(self, DesktopActivityInput.MARK_START)
+    def is_mark_start(self) -> bool:
+        return isinstance(self, DesktopActivityInput.MARK_START)
+    def is_MARK_END(self) -> bool:
+        return isinstance(self, DesktopActivityInput.MARK_END)
+    def is_mark_end(self) -> bool:
+        return isinstance(self, DesktopActivityInput.MARK_END)
 
 
 # Now, a little trick - we make each nested variant class be a subclass of the main
@@ -12088,6 +12533,8 @@ DesktopActivityInput.PREVIEW_UPDATE = type("DesktopActivityInput.PREVIEW_UPDATE"
 DesktopActivityInput.END = type("DesktopActivityInput.END", (DesktopActivityInput.END, DesktopActivityInput,), {})  # type: ignore
 DesktopActivityInput.ACTION_START = type("DesktopActivityInput.ACTION_START", (DesktopActivityInput.ACTION_START, DesktopActivityInput,), {})  # type: ignore
 DesktopActivityInput.ACTION_END = type("DesktopActivityInput.ACTION_END", (DesktopActivityInput.ACTION_END, DesktopActivityInput,), {})  # type: ignore
+DesktopActivityInput.MARK_START = type("DesktopActivityInput.MARK_START", (DesktopActivityInput.MARK_START, DesktopActivityInput,), {})  # type: ignore
+DesktopActivityInput.MARK_END = type("DesktopActivityInput.MARK_END", (DesktopActivityInput.MARK_END, DesktopActivityInput,), {})  # type: ignore
 
 
 
@@ -12147,6 +12594,19 @@ class _UniffiFfiConverterTypeDesktopActivityInput(_UniffiConverterRustBuffer):
                 _UniffiFfiConverterUInt64.read(buf),
                 _UniffiFfiConverterTypeDesktopActivityOutcome.read(buf),
             )
+        if variant == 9:
+            return DesktopActivityInput.MARK_START(
+                _UniffiFfiConverterUInt64.read(buf),
+                _UniffiFfiConverterUInt64.read(buf),
+                _UniffiFfiConverterTypeDesktopActivityMark.read(buf),
+            )
+        if variant == 10:
+            return DesktopActivityInput.MARK_END(
+                _UniffiFfiConverterUInt64.read(buf),
+                _UniffiFfiConverterUInt64.read(buf),
+                _UniffiFfiConverterTypeDesktopActivityMarkResult.read(buf),
+                _UniffiFfiConverterOptionalString.read(buf),
+            )
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -12193,6 +12653,17 @@ class _UniffiFfiConverterTypeDesktopActivityInput(_UniffiConverterRustBuffer):
         if value.is_ACTION_END():
             _UniffiFfiConverterUInt64.check_lower(value.id)
             _UniffiFfiConverterTypeDesktopActivityOutcome.check_lower(value.outcome)
+            return
+        if value.is_MARK_START():
+            _UniffiFfiConverterUInt64.check_lower(value.generation)
+            _UniffiFfiConverterUInt64.check_lower(value.id)
+            _UniffiFfiConverterTypeDesktopActivityMark.check_lower(value.mark)
+            return
+        if value.is_MARK_END():
+            _UniffiFfiConverterUInt64.check_lower(value.generation)
+            _UniffiFfiConverterUInt64.check_lower(value.id)
+            _UniffiFfiConverterTypeDesktopActivityMarkResult.check_lower(value.result)
+            _UniffiFfiConverterOptionalString.check_lower(value.final_label)
             return
         raise ValueError(value)
 
@@ -12241,6 +12712,17 @@ class _UniffiFfiConverterTypeDesktopActivityInput(_UniffiConverterRustBuffer):
             buf.write_i32(8)
             _UniffiFfiConverterUInt64.write(value.id, buf)
             _UniffiFfiConverterTypeDesktopActivityOutcome.write(value.outcome, buf)
+        if value.is_MARK_START():
+            buf.write_i32(9)
+            _UniffiFfiConverterUInt64.write(value.generation, buf)
+            _UniffiFfiConverterUInt64.write(value.id, buf)
+            _UniffiFfiConverterTypeDesktopActivityMark.write(value.mark, buf)
+        if value.is_MARK_END():
+            buf.write_i32(10)
+            _UniffiFfiConverterUInt64.write(value.generation, buf)
+            _UniffiFfiConverterUInt64.write(value.id, buf)
+            _UniffiFfiConverterTypeDesktopActivityMarkResult.write(value.result, buf)
+            _UniffiFfiConverterOptionalString.write(value.final_label, buf)
 
 
 
@@ -12326,6 +12808,7 @@ __all__ = [
     "CursorAction",
     "DesktopActivityKind",
     "DesktopActivityReceipt",
+    "DesktopActivityMarkKind",
     "DesktopQueryErrorCode",
     "DesktopScope",
     "SessionLifecycleState",
@@ -12353,6 +12836,7 @@ __all__ = [
     "DesktopActivityDelivery",
     "DesktopActivityOutcome",
     "DesktopActivityLocation",
+    "DesktopActivityMarkResult",
     "DesktopActivityInput",
     "Platform",
     "ActionDelivery",
@@ -12383,6 +12867,9 @@ __all__ = [
     "CursorVisualOutput",
     "DesktopActivityLastAction",
     "DesktopActivityWindow",
+    "DesktopActivityRect",
+    "DesktopActivityPoint",
+    "DesktopActivityMark",
     "DesktopActivityPreview",
     "DesktopActivityWindowCaption",
     "DesktopQueryError",

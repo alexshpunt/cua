@@ -16,6 +16,7 @@ const DRAG_DELTAS: [(i32, i32); 5] = [(0, 0), (-17, -10), (-45, -35), (-65, -15)
 
 fn fixture() -> Row {
     Row {
+        steps: Default::default(),
         name: "Atlas".into(),
         pid: Some(4120),
         intent: "Review the quarterly notes".into(),
@@ -607,6 +608,58 @@ fn protected_hud_motion_proof() {
             paint_list_motion(&scheme, scale, &evidence);
         }
     }
+}
+
+#[test]
+fn a_row_click_counts_when_the_button_reads_up_before_its_up_event() {
+    let work = rect(0, 0, 1920, 1040).unwrap();
+    let monitor = Monitor {
+        scale: 100,
+        work,
+        screen: work,
+        name: "Synthetic".into(),
+    };
+    let mut place = ListPlace::new(Placement::default());
+    let run = |place: &mut ListPlace, now| {
+        let row = Row {
+            steps: super::paint::Steps {
+                row: "atlas".into(),
+                list: vec![("Click \"Save\"".into(), "Done")],
+                ..Default::default()
+            },
+            ..fixture()
+        };
+        let frame = Frame {
+            now,
+            controls: true,
+            reduced: true,
+            pointer: None,
+            button_down: false,
+            hover: None,
+        };
+        place.layout_on(&monitor, vec![row], frame).unwrap()
+    };
+    let (view, content, _) = run(&mut place, 0);
+    let width = view.bounds.width as i32;
+    let y = (-2000..2000)
+        .find(|y| content.row_at(width, view.header_y > 0, (10, *y)).is_some())
+        .unwrap();
+    let at = (10, y + view.header_offset());
+    press(&mut place, view, &content, at, true);
+    let (view, content, _) = run(&mut place, 100);
+    press(&mut place, view, &content, at, false);
+    let (_, content, _) = run(&mut place, 200);
+    assert!(content.rows[0].steps.open);
+}
+
+#[test]
+fn reduced_motion_jumps_the_cursor() {
+    let mut cursor = super::PersistentMark::default();
+    cursor.aim(1, (0, 0), 1_000, false);
+    cursor.aim(1, (400, 300), 1_000, false);
+    assert_ne!(cursor.position(1_001), (400, 300));
+    cursor.aim(1, (800, 100), 2_000, true);
+    assert_eq!(cursor.position(2_000), (800, 100));
 }
 
 #[test]

@@ -139,11 +139,13 @@ pub(super) fn interactive_session() -> Option<u32> {
     Some(session)
 }
 
+/// Drivers that cannot draw each other's rows use separate state, so that each draws its
+/// own: a v2 renderer does not draw marks. v2 takes turns with v3 through the input gate.
 fn folders(local_app_data: &Path, session: u32) -> (PathBuf, PathBuf) {
     let cua = local_app_data.join("Cua");
     let session = session.to_string();
     (
-        cua.join("desktop-activity-v2").join(&session),
+        cua.join("desktop-activity-v3").join(&session),
         cua.join("desktop-activity-v1").join(session),
     )
 }
@@ -706,7 +708,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_lease_keeps_v2_passive_without_blocking_its_renderer_or_sharing_rows() {
+    fn legacy_lease_keeps_v3_passive_without_blocking_its_renderer_or_sharing_rows() {
         let temp = tempfile::tempdir().unwrap();
         let (folder, legacy_folder) = folders(temp.path(), 42);
         assert!(legacy_clear(&legacy_folder, 0));

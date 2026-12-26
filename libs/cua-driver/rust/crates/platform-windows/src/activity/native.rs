@@ -174,6 +174,16 @@ pub(crate) fn register_hud_class(
     }
 }
 
+#[cfg(not(feature = "recordable-marks"))]
+unsafe fn exclude_from_capture(hwnd: HWND) -> bool {
+    // Older Windows can accept WDA_EXCLUDEFROMCAPTURE as WDA_MONITOR, which
+    // leaves an opaque placeholder in a capture. Require the exact mode.
+    let mut affinity = 0;
+    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
+        && GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok()
+        && affinity == WDA_EXCLUDEFROMCAPTURE.0
+}
+
 /// Create hidden, click-through HWND with capture exclusion set. The owner must flush before showing it.
 pub(crate) fn create_protected_hud(class: PCWSTR, bounds: ActivityRect) -> Option<HWND> {
     unsafe {
@@ -193,13 +203,8 @@ pub(crate) fn create_protected_hud(class: PCWSTR, bounds: ActivityRect) -> Optio
             None,
         )
         .ok()?;
-        // Older Windows can accept WDA_EXCLUDEFROMCAPTURE as WDA_MONITOR, which
-        // leaves an opaque placeholder in a capture. Require the exact mode.
-        let mut affinity = 0;
-        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err()
-            || GetWindowDisplayAffinity(hwnd, &mut affinity).is_err()
-            || affinity != WDA_EXCLUDEFROMCAPTURE.0
-        {
+        #[cfg(not(feature = "recordable-marks"))]
+        if !exclude_from_capture(hwnd) {
             let _ = DestroyWindow(hwnd);
             return None;
         }
