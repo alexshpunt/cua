@@ -302,7 +302,9 @@ pub fn map_action(action: &str) -> anyhow::Result<&'static str> {
 
 /// Set AXFocused=true on an element (for pre-focusing before key press).
 pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
+    crate::events::invalidate_focused_ui_element_epoch();
     let err = unsafe { set_bool_attr_true(element_ptr as AXUIElementRef, "AXFocused") };
+    crate::events::invalidate_focused_ui_element_epoch();
     if err == kAXErrorSuccess {
         Ok(())
     } else {
@@ -341,7 +343,10 @@ pub fn element_has_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("the addressed element did not acquire keyboard focus; no key was dispatched")]
+#[error(
+    "the addressed element did not acquire keyboard focus; no key was dispatched. Click the field \
+     by element_token first, then retry"
+)]
 pub struct KeyFocusUnconfirmed;
 
 /// Focus `target` and confirm it holds keyboard focus before `dispatch` runs.

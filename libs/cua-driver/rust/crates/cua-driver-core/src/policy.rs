@@ -766,7 +766,7 @@ mod tests {
         let policy = yaml_policy(
             r#"
 allow:
-  tools: [get_window_state, verify_state]
+  tools: [get_window_state, list_windows]
 deny:
   tools: [clipboard_read]
 "#,
@@ -895,7 +895,7 @@ allow:
         delivery_mode: { optional: true, allowed: [background] }
 "#,
         );
-        // run_script's app.click sends no delivery_mode.
+        // A call may leave out delivery_mode.
         assert_eq!(
             policy.evaluate(
                 "click",

@@ -345,13 +345,17 @@ struct DesktopFacts {
 
 impl DesktopFacts {
     fn read(req: Request<'_>) -> Self {
-        let keyboard_known = EIS_REPORTS_KEYBOARD.load(Ordering::Acquire);
+        let (active_layout, lock_keys) = if EIS_REPORTS_KEYBOARD.load(Ordering::Acquire) {
+            (None, None)
+        } else if let Some((layout, locks)) = super::shell_helper::keyboard() {
+            (layout, Some(locks))
+        } else {
+            (super::kwin_helper::active_layout(), lock_keys())
+        };
         Self {
             x11_app_may_have_focus: x11_app_may_have_focus(),
-            active_layout: (!keyboard_known)
-                .then(super::kwin_helper::active_layout)
-                .flatten(),
-            lock_keys: (!keyboard_known).then(lock_keys).flatten(),
+            active_layout,
+            lock_keys,
             window_bound: req.gate.is_some(),
         }
     }
@@ -596,9 +600,7 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
 
         // The handle_command path may have queued frame() requests; flush
         // them once per loop iteration so the EIS server sees them.
-        if let Some(ctx) = state.context.as_ref() {
-            let _ = ctx.flush();
-        }
+        state.flush();
     }
 
     Ok(())
@@ -984,10 +986,8 @@ impl EisState {
         match cmd {
             Input::WaitReady(_) => return Ok(()),
             Input::Click { x, y, button } => {
-                let device = self.pointer_device_for(*x, *y)?;
+                let (device, ptr_abs) = self.absolute_pointer(*x, *y)?;
                 let serial = self.last_serial;
-                let ptr_abs =
-                    require_device_interface::<reis::ei::PointerAbsolute>(&self.devices, &device)?;
                 let btn = require_device_interface::<reis::ei::Button>(&self.devices, &device)?;
 
                 ptr_abs.motion_absolute(*x as f32, *y as f32);
@@ -1004,10 +1004,8 @@ impl EisState {
                 button,
                 ..
             } => {
-                let device = self.pointer_device_for(*from_x, *from_y)?;
+                let (device, ptr_abs) = self.absolute_pointer(*from_x, *from_y)?;
                 let serial = self.last_serial;
-                let ptr_abs =
-                    require_device_interface::<reis::ei::PointerAbsolute>(&self.devices, &device)?;
                 let btn = require_device_interface::<reis::ei::Button>(&self.devices, &device)?;
                 // A single EIS emulation session can't span devices: the end
                 // must lie in a region of the device the start resolved to.
@@ -1025,9 +1023,7 @@ impl EisState {
                     device.frame(serial, self.event_time_us());
                     btn.button(*button as u32, reis::ei::button::ButtonState::Press);
                     device.frame(serial, self.event_time_us());
-                    if let Some(context) = self.context.as_ref() {
-                        let _ = context.flush();
-                    }
+                    self.flush();
                 })?;
                 // Bound the interpolation: run_command executes synchronously in
                 // the worker loop, so a huge step count would block EIS event
@@ -1041,9 +1037,7 @@ impl EisState {
                     req.admit(|| {
                         ptr_abs.motion_absolute(ix, iy);
                         device.frame(serial, self.event_time_us());
-                        if let Some(context) = self.context.as_ref() {
-                            let _ = context.flush();
-                        }
+                        self.flush();
                     })?;
                     if !delay.is_zero() {
                         req.pause(delay);
@@ -1053,16 +1047,12 @@ impl EisState {
                 // Once pressed, always release, including after cancellation.
                 btn.button(*button as u32, reis::ei::button::ButtonState::Released);
                 device.frame(serial, self.event_time_us());
-                if let Some(ctx) = &self.context {
-                    let _ = ctx.flush();
-                }
+                self.flush();
                 return moving;
             }
             Input::MoveAbsolute { x, y } => {
-                let device = self.pointer_device_for(*x, *y)?;
+                let (device, ptr_abs) = self.absolute_pointer(*x, *y)?;
                 let serial = self.last_serial;
-                let ptr_abs =
-                    require_device_interface::<reis::ei::PointerAbsolute>(&self.devices, &device)?;
 
                 ptr_abs.motion_absolute(*x as f32, *y as f32);
                 device.frame(serial, self.event_time_us());
@@ -1098,9 +1088,7 @@ impl EisState {
                 });
             }
         }
-        if let Some(ctx) = self.context.as_ref() {
-            let _ = ctx.flush();
-        }
+        self.flush();
         Ok(())
     }
 
@@ -1366,6 +1354,24 @@ impl EisState {
         Ok(())
     }
 
+    /// The device that takes absolute motion at `(x, y)`, and its interface.
+    fn absolute_pointer(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> anyhow::Result<(reis::ei::Device, reis::ei::PointerAbsolute)> {
+        let device = self.pointer_device_for(x, y)?;
+        let pointer = require_device_interface(&self.devices, &device)?;
+        Ok((device, pointer))
+    }
+
+    /// Send what is queued for the EIS server.
+    fn flush(&self) {
+        if let Some(context) = &self.context {
+            let _ = context.flush();
+        }
+    }
+
     /// Pick the absolute-pointer device whose announced Region contains
     /// `(x, y)`. The region only selects the device: coordinates are
     /// desktop-layout positions and are sent to EIS unchanged. When regions
@@ -1569,8 +1575,10 @@ fn keyboard_now(
         None if map.num_layouts() <= 1 => 0,
         None => {
             return Err(refused(format!(
-                "the keymap has {} layouts and the compositor doesn't say which is active",
-                map.num_layouts()
+                "the keymap has {} layouts and the compositor doesn't say which is active; on \
+                 GNOME, the Cua Driver helper reports it since API {}",
+                map.num_layouts(),
+                super::shell_helper::KEYBOARD_API_VERSION
             )))
         }
     };
@@ -2805,7 +2813,8 @@ mod typing_route_tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "foreground_unavailable: the keymap has 2 layouts and the compositor doesn't say \
-             which is active; nothing was typed"
+             which is active; on GNOME, the Cua Driver helper reports it since API 14; nothing \
+             was typed"
         );
         assert_eq!(events, []);
     }

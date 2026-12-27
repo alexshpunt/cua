@@ -13,6 +13,7 @@ const REMOVED_TOOLS: &[&str] = &[
     "get_screen_size",
     "get_cursor_position",
     "move_cursor",
+    "get_guide",
     "zoom",
     "mouse_button_down",
     "mouse_button_up",
@@ -21,6 +22,8 @@ const REMOVED_TOOLS: &[&str] = &[
     "set_agent_cursor_enabled",
     "set_agent_cursor_theme",
     "set_agent_cursor_motion",
+    "run_script",
+    "verify_state",
 ];
 
 #[cfg(target_os = "macos")]

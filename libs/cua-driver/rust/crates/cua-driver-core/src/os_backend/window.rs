@@ -4,8 +4,8 @@
 use super::OsBackend;
 use crate::{
     action_record::{
-        effect_from_value_readback, ActionEvidence, ActionExecutionRecord, ActionTransport,
-        ActualDelivery, EvidenceKind, RequestedDelivery,
+        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
+        EvidenceKind, RequestedDelivery,
     },
     call::Call,
     delivery::DeliveryMode,
@@ -85,8 +85,13 @@ pub struct FrameReadback {
 
 impl FrameReadback {
     pub fn record(self) -> ActionExecutionRecord {
-        let effect =
-            effect_from_value_readback(self.confirmed, self.changed, self.evidence.is_some());
+        // Without a readback nothing is known; one that shows no change is
+        // stronger evidence of a no-op than of an unknown outcome.
+        let effect = match (self.evidence.is_some(), self.confirmed, self.changed) {
+            (true, true, _) => ActionEffect::Confirmed,
+            (true, false, false) => ActionEffect::SuspectedNoop,
+            _ => ActionEffect::Unverifiable,
+        };
         let mut record = ActionExecutionRecord::builder(
             effect,
             self.transport,
@@ -152,7 +157,7 @@ impl ActivateWindow {
             }
             Some(pid) => {
                 return Err(ToolResult::error(format!(
-                    "bring_to_front: `pid` {pid} is out of range for a process identifier."
+                    "bring_to_front: `pid` {pid} is out of range for a process identifier. Use a pid from list_windows."
                 ))
                 .with_structured(json!({"code":"bring_to_front_pid_out_of_range","pid":pid})))
             }
@@ -164,7 +169,7 @@ impl ActivateWindow {
             if window_id
                 .is_none_or(|id| id == 0 || (platform == Platform::Macos && id > u32::MAX as u64))
             {
-                return Err(ToolResult::error("bring_to_front: window_id is out of range").with_structured(json!({
+                return Err(ToolResult::error("bring_to_front: window_id is out of range. Use a window_id from list_windows.").with_structured(json!({
                     "code":"bring_to_front_window_id_out_of_range","pid":pid,"window_id":value,"activated":false,"request_accepted":false
                 })));
             }
@@ -288,6 +293,26 @@ impl WindowList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_readback_never_claims_unobserved_success() {
+        let effect = |confirmed, changed, evidence| {
+            let readback = FrameReadback {
+                transport: ActionTransport::WindowsSetWindowPos,
+                confirmed,
+                changed,
+                evidence,
+                detail: String::new(),
+            };
+            readback.record().effect
+        };
+        let read = Some("frame");
+        assert_eq!(effect(true, false, read), ActionEffect::Confirmed);
+        assert_eq!(effect(false, true, read), ActionEffect::Unverifiable);
+        assert_eq!(effect(false, false, read), ActionEffect::SuspectedNoop);
+        assert_eq!(effect(false, false, None), ActionEffect::Unverifiable);
+        assert_eq!(effect(true, false, None), ActionEffect::Unverifiable);
+    }
 
     #[test]
     fn menu_trims_labels_and_rejects_empty_or_unbounded_paths() {

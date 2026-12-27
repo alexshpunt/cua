@@ -775,6 +775,18 @@ impl Relay {
 
     /// The HTTP router.
     pub fn router(&self) -> Router {
+        let json_api = Router::new()
+            .merge(crate::api::routes())
+            .merge(crate::device_api::routes())
+            .merge(crate::push_api::routes())
+            .merge(crate::pool::routes())
+            .merge(crate::meter::routes())
+            .merge(self.hosted_routes())
+            .merge(crate::pairing::routes())
+            .merge(crate::spaces::routes())
+            .merge(crate::pending_deletions::routes())
+            .merge(crate::tcp_shares::routes())
+            .layer(axum::middleware::from_fn(json_api_errors));
         Router::new()
             // Liveness: the process answers. Never touches the disk.
             .route("/healthz", get(crate::route_marker::healthz))
@@ -786,21 +798,7 @@ impl Relay {
             .route(cua_mesh::proto::CONNECT_PATH, get(crate::mesh::connect))
             .route("/relay/v1/machines", get(machine_list))
             .route("/relay/v1/mesh", get(mesh_status))
-            .merge(crate::api::routes())
-            .merge(crate::device_api::routes())
-            .merge(crate::push_api::routes())
-            .merge(
-                crate::pool::routes().layer(axum::middleware::from_fn_with_state(
-                    self.clone(),
-                    crate::pool::phone_guard,
-                )),
-            )
-            .merge(crate::meter::routes())
-            .merge(self.hosted_routes())
-            .merge(crate::pairing::routes())
-            .merge(crate::spaces::routes())
-            .merge(crate::pending_deletions::routes())
-            .merge(crate::tcp_shares::routes())
+            .merge(json_api)
             .merge(if self.share_web_enabled() {
                 crate::share_web::routes()
             } else {
@@ -816,6 +814,7 @@ impl Relay {
                 self.clone(),
                 count_connections,
             ))
+            .layer(axum::middleware::from_fn(security_headers))
             .with_state(self.clone())
     }
 
@@ -1459,6 +1458,125 @@ fn refuse(
     message: impl Into<String>,
 ) -> Response {
     refuse_as(headers, status, code, message, None)
+}
+
+/// The `code` of the JSON body an offline computer is refused with.
+pub const COMPUTER_OFFLINE: &str = "computer_offline";
+
+/// Whether a media-type essence (`type/subtype`, with parameters stripped) is
+/// JSON (`application/json`) or uses a `+json` structured syntax suffix.
+fn is_json_media_type(essence: &str) -> bool {
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    let Some((type_part, subtype_part)) = essence.split_once('/') else {
+        return false;
+    };
+    if type_part.is_empty()
+        || subtype_part.contains('/')
+        || type_part.chars().any(char::is_whitespace)
+        || subtype_part.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let suffix_len = "+json".len();
+    subtype_part.len() > suffix_len
+        && subtype_part
+            .get(subtype_part.len() - suffix_len..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json"))
+}
+
+/// Whether a (non-gRPC) caller speaks JSON: it sends a JSON `Content-Type` or
+/// accepts a JSON media type with a positive quality value across its `Accept`
+/// headers (the Mobile PWA's `fetch` calls do). Wildcards such as `*/*`,
+/// `q=0` rejections, browsers navigating to a page, and `curl` keep the
+/// plain-text answer.
+fn speaks_json(headers: &HeaderMap) -> bool {
+    let sends_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .is_some_and(is_json_media_type);
+    if sends_json {
+        return true;
+    }
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|range| {
+            let mut parts = range.split(';');
+            let essence = parts.next().map_or("", str::trim);
+            if !is_json_media_type(essence) {
+                return false;
+            }
+            !parts.any(|param| {
+                let Some((key, value)) = param.split_once('=') else {
+                    return false;
+                };
+                key.trim().eq_ignore_ascii_case("q")
+                    && !value
+                        .trim()
+                        .parse::<f32>()
+                        .is_ok_and(|q| q.is_finite() && q > 0.0)
+            })
+        })
+}
+
+/// Refuses a request for a computer that is not connected: HTTP 502 and the
+/// `offline` route marker and connection outcome (a sleeping Mac, not a
+/// relay fault).
+///
+/// - gRPC and gRPC-Web callers get `grpc-status: 14` (UNAVAILABLE), as for any
+///   [`refuse`].
+/// - JSON callers get `{"code": "computer_offline", "machineId", "error",
+///   "message"}`, so a client can say "your computer is offline" instead of
+///   showing an opaque gateway error.
+/// - Everyone else gets the plain-text message.
+///
+/// Every refusal is logged (the machine id, never a credential), so rejected
+/// client requests can be told from silence when triaging an incident.
+fn refuse_offline(headers: &HeaderMap, id: &str) -> Response {
+    let status = StatusCode::BAD_GATEWAY;
+    let message = format!("computer {id:?} is not connected");
+    let grpc = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/grpc"));
+    let json = !grpc && speaks_json(headers);
+    // `id` comes from the request path: `?` escapes anything unprintable.
+    tracing::warn!(
+        machine = ?id,
+        status = status.as_u16(),
+        protocol = if grpc { "grpc" } else if json { "json" } else { "http" },
+        "request refused: computer not connected"
+    );
+    let mut response = if json {
+        let body = serde_json::json!({
+            "code": COMPUTER_OFFLINE,
+            "machineId": id,
+            "error": message,
+            "message": message,
+        });
+        let mut response = (status, axum::Json(body)).into_response();
+        response
+            .extensions_mut()
+            .insert(crate::conn_metrics::RelayStatus(status));
+        response
+    } else {
+        refuse(headers, status, GrpcCode::Unavailable, message)
+    };
+    if !grpc {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+        .extensions_mut()
+        .insert(crate::conn_metrics::Offline);
+    response
 }
 
 /// The `ErrorInfo.metadata["kind"]` of a refused thread grant
@@ -2145,6 +2263,132 @@ fn client_ip(trusted: &crate::proxies::TrustedProxies, request: &Request) -> Str
         .iter()
         .filter_map(|v| v.to_str().ok());
     trusted.client_ip(peer, xff).to_string()
+}
+
+/// Marker attached to a forwarded response on an isolated share origin
+/// (`s<id>-<machine>.<domain>`), so [`security_headers`] keeps
+/// `X-Frame-Options` aligned with `frame-ancestors 'self'`.
+#[derive(Clone, Copy)]
+struct IsolatedShareResponse;
+
+/// Applies standard HTTP security response headers across relay responses.
+///
+/// Leaves `1xx` responses (including `101 Switching Protocols` WebSocket
+/// upgrades) untouched so upgrade handshakes stay intact. Always enforces
+/// `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+/// `X-Frame-Options: DENY` (except forwarded responses on isolated share
+/// origins, which default to `SAMEORIGIN` to match `frame-ancestors 'self'`).
+/// Sets `Cache-Control: no-store` on all non-gRPC responses unless a
+/// non-error response already declared an explicit `Cache-Control` (such as
+/// embedded static viewer assets).
+pub(crate) async fn security_headers(request: Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(request).await;
+    let status = response.status();
+    if status.is_informational() {
+        return response;
+    }
+    let isolated_share = response
+        .extensions()
+        .get::<IsolatedShareResponse>()
+        .is_some();
+    let is_grpc = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/grpc"));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if isolated_share {
+        headers
+            .entry(header::X_FRAME_OPTIONS)
+            .or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    } else {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    }
+    if !is_grpc {
+        if status.is_client_error() || status.is_server_error() {
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        } else {
+            headers
+                .entry(header::CACHE_CONTROL)
+                .or_insert(HeaderValue::from_static("no-store"));
+        }
+    }
+    response
+}
+
+fn is_json_api_path(path: &str) -> bool {
+    path == "/.well-known/jwks.json"
+        || (path.starts_with("/v1/")
+            && !path.starts_with("/v1/web/")
+            && !path.starts_with("/v1/mesh/"))
+}
+
+/// Converts unintended plain-text or empty error responses (such as Axum
+/// extractor rejections or `405 Method Not Allowed`) on JSON API routes into
+/// `{"error": ...}` JSON while preserving status, headers (including `Allow`),
+/// extensions, and existing JSON or HTML responses.
+async fn json_api_errors(request: Request, next: axum::middleware::Next) -> Response {
+    if !is_json_api_path(request.uri().path()) {
+        return next.run(request).await;
+    }
+    let is_head = *request.method() == http::Method::HEAD;
+    let response = next.run(request).await;
+    let status = response.status();
+    if is_head || (!status.is_client_error() && !status.is_server_error()) {
+        return response;
+    }
+    let is_plain_or_empty = match response.headers().get(header::CONTENT_TYPE) {
+        None => true,
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|ct| ct.trim().eq_ignore_ascii_case("text/plain")),
+    };
+    if !is_plain_or_empty {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let fallback = || {
+        status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_owned()
+    };
+    let message = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                fallback()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Err(_) => fallback(),
+    };
+    let payload = if status == StatusCode::UNAUTHORIZED {
+        serde_json::json!({ "error": message, "code": "unauthenticated" })
+    } else {
+        serde_json::json!({ "error": message })
+    };
+    let bytes =
+        serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"error\":\"request failed\"}".to_vec());
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 /// Counts each connection route's outcome (see `conn_metrics`).
@@ -3401,16 +3645,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         );
     }
     let Some(machine) = machine else {
-        let mut response = refuse(
-            request.headers(),
-            StatusCode::BAD_GATEWAY,
-            GrpcCode::Unavailable,
-            format!("computer {id:?} is not connected"),
-        );
-        response
-            .extensions_mut()
-            .insert(crate::conn_metrics::Offline);
-        return response;
+        return refuse_offline(request.headers(), &id);
     };
     if machine.active.fetch_add(1, Ordering::SeqCst) >= relay.config.max_streams_per_machine {
         machine.active.fetch_sub(1, Ordering::SeqCst);
@@ -3608,6 +3843,9 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
                     share.as_ref(),
                     relay.config.push.is_some(),
                 );
+                if share.as_ref().is_some_and(|sh| sh.isolated) {
+                    response.extensions_mut().insert(IsolatedShareResponse);
+                }
                 if grace {
                     crate::device_api::flag_grace(&relay, response.headers_mut());
                 }
@@ -3664,6 +3902,9 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         share.as_ref(),
         relay.config.push.is_some(),
     );
+    if share.as_ref().is_some_and(|sh| sh.isolated) {
+        response.extensions_mut().insert(IsolatedShareResponse);
+    }
     if grace {
         crate::device_api::flag_grace(&relay, response.headers_mut());
     }

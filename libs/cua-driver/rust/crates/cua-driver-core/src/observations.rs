@@ -8,9 +8,8 @@
 //!
 //! * the reads, by snapshot id. The rows (and any native handles they hold) of
 //!   a session's latest read of a window resolve its element tokens. The text
-//!   the read printed outlives them, as the baseline of a `since` diff and to
-//!   say what a stale token's row was. The bare id outlives both, so a refusal
-//!   can still name the process it came from.
+//!   the read printed outlives them, as the baseline of a `since` diff. The bare
+//!   id outlives both, so a refusal can still name the process it came from.
 //! * per session and window: the read that is current, how many reads printed
 //!   rows, and the screenshot its pixels refer to. Another session's read
 //!   changes none of it.
@@ -80,6 +79,11 @@ impl SnapshotPayload for () {
 pub struct SnapshotUpdate {
     pub id: Option<u32>,
     pub refreshed: bool,
+    /// True when the read was stored (false when skipped for an
+    /// observation-only read or a session that has already ended).
+    pub recorded: bool,
+    /// True when this recorded read stored a newly captured screenshot frame.
+    pub frame_captured: bool,
     pub invalidated: Vec<u32>,
 }
 
@@ -611,6 +615,8 @@ impl<S: SnapshotPayload> Observations<S> {
                 return SnapshotUpdate {
                     id,
                     refreshed: id.is_some(),
+                    recorded: true,
+                    frame_captured: captured,
                     invalidated: Vec::new(),
                 };
             }
@@ -627,6 +633,8 @@ impl<S: SnapshotPayload> Observations<S> {
         SnapshotUpdate {
             id,
             refreshed: false,
+            recorded: true,
+            frame_captured: captured,
             invalidated: retired.iter().map(|(id, _)| *id).collect(),
         }
     }

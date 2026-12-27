@@ -14,6 +14,7 @@
 use super::frame::{DesktopFrame, DesktopSnapshot};
 use super::gate::{AimedPoint, InputGate, PointerTarget};
 use super::keyboard_route::{Keyboard, KeyboardVia};
+use crate::capture::DisplayCoverage;
 use crate::input::Request;
 use crate::routes::{
     allow_generic_foreground, try_routes, Backend, Outcome, FOREGROUND_ROUTES, INPUT_GATES,
@@ -21,7 +22,7 @@ use crate::routes::{
 };
 use crate::x11::WindowInfo;
 use anyhow::{Context, Result};
-use cua_driver_core::desktop_state::foreground::identity;
+use cua_driver_core::desktop_state::foreground::{identity, operation_deadline};
 use cua_driver_core::desktop_state::Window;
 use cua_driver_core::image_utils::CapturedImage;
 use std::time::{Duration, Instant};
@@ -167,6 +168,11 @@ pub(super) trait WaylandCompositor: Sync {
 
     fn capture_display(&self) -> Outcome<CapturedImage> {
         Outcome::NotApplicable
+    }
+
+    /// What [`Self::capture_display`] shows, asked after it succeeded.
+    fn display_coverage(&self) -> DisplayCoverage {
+        DisplayCoverage::Screen
     }
 
     /// The pixels of one output, oriented to the layout.
@@ -369,6 +375,12 @@ pub(super) fn run_scoped<T>(
 
 /// How long a lookup of the focused process may take.
 pub(super) const FOCUSED_PID_CAP: Duration = Duration::from_millis(500);
+
+/// The focused process on an adapter that reads focus as a `(pid, id)`.
+pub(super) fn focused_pid(read: impl FnOnce(Instant) -> Result<Option<(u32, u64)>>) -> Option<u32> {
+    let deadline = operation_deadline(FOCUSED_PID_CAP);
+    read(deadline).ok().flatten().map(|(pid, _)| pid)
+}
 
 /// How long a compositor may take to apply and report a focus change.
 pub(super) const FOCUS_CONFIRM_CAP: Duration = Duration::from_millis(500);

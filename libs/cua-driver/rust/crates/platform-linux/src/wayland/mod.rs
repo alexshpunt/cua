@@ -3,7 +3,7 @@
 
 //! Native-Wayland backend.
 //!
-//! Used when the experimental backend is enabled under a Wayland compositor.
+//! Used when the native backend is on under a Wayland compositor.
 //! Enumerates toplevels via `zwlr_foreign_toplevel_manager_v1` or the generic
 //! staging `ext_foreign_toplevel_list_v1`, captures per-output screenshots via
 //! `zwlr_screencopy_manager_v1` + `wl_shm` (native — `grim` remains a
@@ -53,7 +53,9 @@ mod libei_input;
 pub(crate) mod libpipewire;
 pub(crate) mod logical_layout;
 pub mod niri;
-pub mod overlay;
+pub(crate) mod overlay;
+#[cfg(feature = "portal-capture")]
+mod pipewire_abi;
 mod pointer;
 pub(crate) mod portal;
 #[cfg(feature = "portal-capture")]
@@ -62,8 +64,11 @@ pub mod portal_screenshot;
 mod primary_seat;
 #[cfg(any(feature = "portal-input", test))]
 mod region_route;
+pub(crate) mod shell_cursor;
 pub mod shell_helper;
 mod shm;
+#[cfg(feature = "portal-capture")]
+pub(crate) mod spa_pod;
 pub mod sway_ipc;
 mod text_keys;
 pub mod umbriel_ipc;
@@ -73,17 +78,14 @@ mod windows;
 mod xkb;
 
 pub use crate::desktop::ENABLE_WAYLAND_ENV;
-pub use activation::{
-    activate_window, activate_window_for_input, activate_window_for_input_target,
-};
-pub use capture::{is_surface_identity_unproven, SurfaceIdentityUnproven};
+pub use activation::activate_window;
+pub use capture::is_surface_identity_unproven;
 pub(crate) use capture::{preview_window, WindowMinimized};
 pub use connection::{probe_managers, WaylandManagers};
 pub(crate) use cua_compositor::inject_target_for_window;
 pub use cua_compositor::{
     inject_accessibility_offset, inject_click, inject_drag, inject_hotkey, inject_parallel_drags,
-    inject_press_key, inject_scroll, inject_socket_path, inject_type_text, is_inject_mode,
-    InjectDrag,
+    inject_press_key, inject_scroll, inject_type_text, is_inject_mode, InjectDrag,
 };
 pub use gate::AimedPoint;
 pub(crate) use identity::without_popups;
@@ -92,36 +94,35 @@ pub use identity::{
 };
 pub(crate) use keyboard_route::text_pacing;
 pub use keyboard_route::{
-    hotkey, hotkey_focused, press_key_focused, type_text_focused, type_text_focused_paced,
+    hotkey_focused, press_key_focused, type_text_focused, type_text_focused_paced,
 };
 pub use layout::DesktopInputSpace;
 pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
-pub use pointer::{
-    click_focused, drag, evdev_pointer_button, last_synth_cursor_pos, scroll, scroll_at,
-    PointerButton, VptrSession, NO_VPTR_MARKER,
-};
+#[cfg(test)]
+pub(crate) use pointer::tests::vptr_output_mode_tests as fake_pointer;
+pub(crate) use pointer::{click_window, element_pointer_gap, PointerButton};
+pub use pointer::{drag, last_synth_cursor_pos, scroll, scroll_at};
 pub(crate) use text_keys::NOTHING_TYPED;
-pub use windows::{
-    app_id_for_window, list_windows_checked, list_windows_dispatch, window_geometry,
-    window_local_to_output, wm_class_dispatch,
-};
 pub(crate) use windows::{
     focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
+};
+pub use windows::{
+    list_windows_checked, list_windows_dispatch, window_geometry, window_local_to_output,
+    wm_class_dispatch,
 };
 
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
-/// True when this is an opted-in Wayland desktop session
+/// True when this session takes the native Wayland backend
 /// ([`crate::desktop::Desktop::Wayland`]).
 ///
 /// The Wayland backend covers toplevel enumeration, per-output capture
 /// (native screencopy + a `grim` fallback), and virtual-pointer /
-/// virtual-keyboard input via the wlroots protocols. Per-window image
-/// capture still depends on the staging `ext-image-copy-capture-v1`
-/// protocol, so the backend stays OFF by default and a pure-Wayland
-/// session is reported as unsupported unless the user explicitly sets
-/// `CUA_DRIVER_RS_ENABLE_WAYLAND=1`.
+/// virtual-keyboard input via the wlroots protocols, with an adapter for each
+/// compositor it is verified on: Hyprland, GNOME, KDE, Sway, niri and the Cua
+/// compositors. It is on by default there and off on any other compositor;
+/// `CUA_DRIVER_RS_ENABLE_WAYLAND` overrides that either way.
 ///
 /// GNOME and KDE export `DISPLAY` for XWayland even when the target and the
 /// desktop are native Wayland, so `DISPLAY` never disables Wayland. Input
@@ -137,7 +138,7 @@ pub fn is_wayland() -> bool {
 /// Reason string when X11 input injection cannot possibly work, so callers
 /// **fail loudly** instead of falling through to an X11 path that no-ops yet
 /// reports success. Triggers only on a *pure* Wayland session — `WAYLAND_DISPLAY`
-/// set, no X11 `DISPLAY` — with the native-Wayland backend NOT opted in (so
+/// set, no X11 `DISPLAY` — with the native-Wayland backend off (so
 /// [`is_wayland`] is false and the X11 path would be chosen). XWayland sessions
 /// (where `DISPLAY` is set) and X11 sessions return `None` and proceed normally.
 /// See #1921.
@@ -149,14 +150,19 @@ pub fn wayland_input_unavailable_reason() -> Option<String> {
     {
         Some(format!(
             "input cannot be delivered: pure Wayland session (no X11 DISPLAY) and \
-             the native-Wayland input backend is not enabled. Set {}=1 to enable \
-             the Wayland backend (wlroots compositors: sway, labwc, hyprland), or \
-             run the target under XWayland so an X11 DISPLAY is available.",
+             the native Wayland backend is off. Set {}=1 to turn it on, or run the \
+             target under XWayland so an X11 DISPLAY is available.",
             ENABLE_WAYLAND_ENV
         ))
     } else {
         None
     }
+}
+
+/// `wayland-<number>`, as a compositor names its own socket.
+fn is_wayland_socket_name(name: &str) -> bool {
+    name.strip_prefix("wayland-")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn wl_sockets(dir: &str) -> std::collections::HashSet<String> {
@@ -165,11 +171,22 @@ fn wl_sockets(dir: &str) -> std::collections::HashSet<String> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| {
-            n.strip_prefix("wayland-")
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        })
+        .filter(|name| is_wayland_socket_name(name))
         .collect()
+}
+
+/// `command` cut off from this process's standard streams.
+fn silent(command: &mut std::process::Command) -> &mut std::process::Command {
+    let null = std::process::Stdio::null;
+    command.stdin(null()).stdout(null()).stderr(null())
+}
+
+/// The base directory `variable` names, else `default` in the home directory.
+fn xdg_home(variable: &str, default: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(variable)
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(default)))
 }
 
 /// "Bring your own compositor": if `CUA_WAYLAND_NEST` is set, spawn a private
@@ -189,19 +206,16 @@ pub fn ensure_nested_session() {
         let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/0".into());
         let comp = std::env::var("CUA_WAYLAND_NEST_COMPOSITOR").unwrap_or_else(|_| "labwc".into());
         let before = wl_sockets(&xdg);
-        let spawned = std::process::Command::new(&comp)
+        let mut command = std::process::Command::new(&comp);
+        command
             .env("WLR_BACKENDS", "headless")
             .env("WLR_RENDERER", "pixman")
             .env("WLR_RENDERER_ALLOW_SOFTWARE", "1")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
             .env("WLR_HEADLESS_OUTPUTS", "1")
             .env_remove("WAYLAND_DISPLAY") // headless: do not nest into the host compositor
-            .env_remove("DISPLAY")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match spawned {
+            .env_remove("DISPLAY");
+        match silent(&mut command).spawn() {
             Ok(child) => {
                 std::mem::forget(child); // keep the compositor alive for our lifetime
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);

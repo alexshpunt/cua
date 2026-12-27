@@ -13,7 +13,6 @@
 // here would churn every adapter's call sites for no runtime gain.
 #![allow(clippy::result_large_err)]
 
-pub mod guide;
 pub mod mcp_skills;
 pub mod mcp_wire;
 
@@ -66,7 +65,6 @@ pub mod authority;
 pub mod authorization;
 pub mod background_input;
 pub mod background_retry;
-pub mod batch_nudge;
 pub mod batch_tools;
 pub mod blocking;
 pub mod browser;
@@ -94,7 +92,6 @@ pub mod driver_surface;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
-pub mod expectation;
 pub mod health_report;
 pub mod image_defaults;
 pub mod image_utils;
@@ -116,10 +113,7 @@ pub mod post_action_wait;
 pub mod process;
 pub mod protocol;
 pub mod recording;
-pub mod recovery_hint;
 pub mod screen_lock;
-#[cfg(feature = "script")]
-pub mod script_tool;
 pub mod security_prompt;
 pub mod server;
 pub mod session;

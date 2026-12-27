@@ -7,16 +7,15 @@ use serde_json::json;
 use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords, coordinate_scale,
-    desktop_click_awaits_cursor_arrival, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
-    foreground_budget, foreground_structured, input_error_result,
-    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    non_ax_escalation, note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
-    prove_token_element, push_evidence, refuse_if_disabled, resolve_cursor_key,
-    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
-    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, unavailable_wayland_focused_input_background,
-    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
+    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local, element_is_menu_role,
+    element_needs_real_click, element_screen_center, foreground_budget, foreground_structured,
+    input_error_result, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, non_ax_escalation, note_action_still_running,
+    parse_mouse_button, prove_token_element, push_evidence, refuse_if_disabled, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
+    spawn_blocking_bounded, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    unavailable_wayland_focused_input_background, window_local_to_screen,
+    window_scope_unproven_refusal, with_pixel_points, x11_background_click,
     x11_pixel_click_no_focus_steal, AimedPoint, PointerRoute, ToolState,
 };
 use super::seat_input;
@@ -24,24 +23,10 @@ use crate::wayland::agent_seat::{
     self, Action,
     DeliveryRoute::{Background, Foreground},
 };
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 #[cfg(test)]
 use super::impl_::{stale_observed_element, token_element_for};
-
-/// A snapshot frame `(x, y, w, h)` as the overlay target rect, only when it
-/// is non-empty and actually contains the glide point (a redirected press or
-/// a frame in another space gets no rect rather than a wrong one).
-fn frame_target_rect(bounds: Option<(i32, i32, u32, u32)>, sx: f64, sy: f64) -> Option<[f64; 4]> {
-    let (x, y, w, h) = bounds?;
-    let rect = [f64::from(x), f64::from(y), f64::from(w), f64::from(h)];
-    (w > 0
-        && h > 0
-        && sx >= rect[0]
-        && sy >= rect[1]
-        && sx <= rect[0] + rect[2]
-        && sy <= rect[1] + rect[3])
-        .then_some(rect)
-}
 
 /// The cursor glides to an element before its click. A failed lookup skips
 /// only the glide, except a window-membership failure, which refuses.
@@ -58,30 +43,18 @@ fn element_click_placement(
     }
 }
 
-async fn reveal_element_click_placement(
+fn reveal_element_click_placement(
     state: &ToolState,
     cursor_id: &str,
     placement: Option<(u64, f64, f64)>,
-    observed_bounds: Option<(i32, i32, u32, u32)>,
 ) {
     let Some((xid, sx, sy)) = placement else {
         return;
     };
     if xid != 0 {
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(cursor_id, OverlayCommand::PinAbove(xid));
     }
-    reveal_pointer_action_target_for(
-        state,
-        cursor_id,
-        sx,
-        sy,
-        true,
-        frame_target_rect(observed_bounds, sx, sy),
-    )
-    .await;
+    reveal_pointer_action_for(state, cursor_id, sx, sy, true);
 }
 
 #[cfg(test)]
@@ -247,14 +220,14 @@ mod token_window_scope_tests {
 #[cfg(test)]
 mod element_click_cursor_tests {
     use super::{
-        element_click_placement, element_screen_center, frame_target_rect,
-        reveal_element_click_placement, ToolState,
+        element_click_placement, element_screen_center, reveal_element_click_placement, ToolState,
     };
     use crate::atspi::snapshot::CachedElement;
     use crate::atspi::{AtspiIdentity, TokenElement};
     use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
     use cua_driver_core::cursor_hook::{set_cursor_hook_fn, CursorHookEvent};
     use cua_driver_core::tool::Tool;
+    use cursor_overlay::OVERLAY;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -308,7 +281,8 @@ mod element_click_cursor_tests {
             "isolated child process owns the cursor hook"
         );
 
-        let _overlay_host = crate::overlay::install_test_live_x11_host();
+        OVERLAY.init(Default::default());
+        OVERLAY.start(cursor_overlay::Blank::open);
         let state = ToolState::new_with_overlay(true);
         let state_tool = state.tool(cua_driver_core::os_backend::Operation::CursorState);
         let session = "probe1";
@@ -318,13 +292,9 @@ mod element_click_cursor_tests {
         let valid = token_with_bounds(Some((1528, 714, 102, 44)));
         let center = element_screen_center(42, &valid, Some(7)).expect("valid bounds center");
         assert_eq!(center, (1579.0, 736.0));
-        assert_eq!(
-            frame_target_rect(valid.observed.bounds, center.0, center.1),
-            Some([1528.0, 714.0, 102.0, 44.0])
-        );
         let placement = element_click_placement(Ok((7, center.0, center.1)), Some(7))
             .expect("valid placement does not refuse");
-        reveal_element_click_placement(&state, session, placement, valid.observed.bounds).await;
+        reveal_element_click_placement(&state, session, placement);
 
         let report = state_tool.invoke(json!({ "session": session })).await;
         assert_ne!(report.is_error, Some(true), "{report:?}");
@@ -365,21 +335,20 @@ mod element_click_cursor_tests {
             let placement = element_click_placement(center_res, Some(7))
                 .expect("missing or empty bounds must not refuse the click");
             assert_eq!(placement, None, "{empty:?}");
-            reveal_element_click_placement(&state, session, placement, token.observed.bounds).await;
+            reveal_element_click_placement(&state, session, placement);
         }
         let after_empty = state.cursor_registry.get(session).expect("session cursor");
-        assert_eq!(after_empty.x.zip(after_empty.y), Some((1579.0, 736.0)));
-        assert!(!after_empty.config.enabled);
+        assert_eq!(after_empty.position, Some((1579.0, 736.0)));
+        assert!(!after_empty.enabled);
         assert_eq!(events.lock().unwrap().len(), 2);
 
         // Linux input intentionally revives a disabled cursor once valid bounds exist.
         let sibling = token_with_bounds(Some((1312, 714, 102, 44)));
         let (sx, sy) = element_screen_center(42, &sibling, Some(7)).expect("sibling center");
-        reveal_element_click_placement(&state, session, Some((7, sx, sy)), sibling.observed.bounds)
-            .await;
+        reveal_element_click_placement(&state, session, Some((7, sx, sy)));
         let revived = state.cursor_registry.get(session).expect("session cursor");
-        assert!(revived.config.enabled);
-        assert_eq!(revived.x.zip(revived.y), Some((1363.0, 736.0)));
+        assert!(revived.enabled);
+        assert_eq!(revived.position, Some((1363.0, 736.0)));
 
         // Human-origin sessions remain suppressed from overlay rendering.
         set_input_origin("human-probe", InputOrigin::Human);
@@ -670,6 +639,87 @@ fn coordinate_click_keeps_wayland_background_refusal_ahead_of_screenshot_context
     );
 }
 
+/// The element clicks native Wayland refuses whatever the element. Only the
+/// nested compositor clicks a window without focusing it.
+fn wayland_element_refusal(
+    delivery: crate::input::delivery::DeliveryMode,
+    modified: bool,
+) -> Option<ToolResult> {
+    if modified {
+        return Some(input_error_result(anyhow::anyhow!(
+            "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
+        )));
+    }
+    unavailable_wayland_focused_input_background(delivery, true)
+}
+
+/// Click the centre of an element on native Wayland and name the route. An
+/// element without a window, a verified place in it or a pointer that may
+/// click there is refused before the focus or the pointer moves.
+fn wayland_element_click(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    xid: Option<u64>,
+    token: &crate::atspi::TokenElement,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<&'static str> {
+    let xid = xid.ok_or_else(|| no_wayland_pointer("its window is unknown"))?;
+    // Refuses empty bounds, whose centre is a corner and not the element.
+    element_screen_center(pid, token, Some(xid)).map_err(no_wayland_pointer)?;
+    let local = if crate::wayland::is_inject_mode() {
+        // The control socket may report a content size smaller than the
+        // surface it clicks, so the centre is not held to that size.
+        resolve_element_local_coords(pid, token, Some(xid))
+    } else if let Some(gap) = crate::wayland::element_pointer_gap(xid) {
+        return Err(no_wayland_pointer(gap));
+    } else if let Some(unplaced) = crate::wayland::compositor::unplaced_refusal(xid) {
+        return Err(no_wayland_pointer(unplaced));
+    } else {
+        checked_element_local_coords(pid, token, Some(xid))
+    };
+    let (_, x, y) = local.map_err(no_wayland_pointer)?;
+    let aim = || {
+        crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
+            .map_err(no_wayland_pointer)
+    };
+    crate::wayland::click_window(req, pid, xid, (x, y), aim, count, button)
+}
+
+const NO_WAYLAND_POINTER: &str =
+    "foreground_unavailable: this Wayland element has no pointer fallback (";
+const NO_WAYLAND_POINTER_SUGGESTION: &str =
+    "Use invoke_menu for a menu command or click a verified pixel with x and y.";
+
+fn no_wayland_pointer(reason: impl std::fmt::Display) -> anyhow::Error {
+    let reason = reason.to_string();
+    let reason = reason
+        .strip_prefix("foreground_unavailable: ")
+        .unwrap_or(&reason);
+    anyhow::anyhow!("{NO_WAYLAND_POINTER}{reason}). {NO_WAYLAND_POINTER_SUGGESTION}")
+}
+
+/// The result of a failed [`wayland_element_click`]. An element without a point
+/// is refused before any input goes out, so the action record must say so and
+/// not that nobody could check the effect. Raising the window doesn't help it.
+fn wayland_element_click_error(error: anyhow::Error) -> ToolResult {
+    let text = error.to_string();
+    let mut result = input_error_result(error);
+    if !text.starts_with(NO_WAYLAND_POINTER) {
+        return result;
+    }
+    if let Some(structured) = result.structured_content.as_mut() {
+        structured["effect"] = json!("refused");
+        if crate::wayland::compositor::refusal_suggestion(&text).is_none() {
+            structured["suggestion"] = json!(NO_WAYLAND_POINTER_SUGGESTION);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod wayland_tests;
+
 /// Where a foreground element click may put the real pointer.
 enum ForegroundElementPlacement {
     /// The element centre lies inside the target window (or a popup of the
@@ -768,17 +818,8 @@ impl super::backend::Native {
                 } else {
                     (sx, sy, None)
                 };
-                crate::overlay::send_command_for(
-                    cursor_id.to_owned(),
-                    cursor_overlay::OverlayCommand::PinAbove(xid),
-                );
-                // A redirected press targets another control: no rect.
-                let target_rect = redirect_note
-                    .is_none()
-                    .then(|| frame_target_rect(observed.bounds, sx, sy))
-                    .flatten();
-                reveal_pointer_action_target_for(&self.state, cursor_id, sx, sy, true, target_rect)
-                    .await;
+                OVERLAY.send(cursor_id, OverlayCommand::PinAbove(xid));
+                reveal_pointer_action_for(&self.state, cursor_id, sx, sy, true);
                 let modifier_owned = modifiers.to_vec();
                 let result = spawn_blocking_bounded(
                     "foreground element click",
@@ -845,7 +886,8 @@ impl super::backend::Native {
                 let Some(xid) = xid else {
                     return ToolResult::error(format!(
                         "click: element [{idx}] (pid {pid}) has no usable on-screen bounds \
-                         ({reason}) and pid {pid} has no window to activate; no input was sent."
+                         ({reason}) and pid {pid} has no window to activate; no input was sent. \
+                         Read the window again with get_window_state."
                     ))
                     .with_structured(json!({
                         "code": "element_bounds_unavailable",
@@ -875,10 +917,7 @@ impl super::backend::Native {
                         "suggestion": "open the containing menu first, or re-snapshot with get_window_state and click by x/y",
                     }));
                 }
-                crate::overlay::send_command_for(
-                    cursor_id.to_owned(),
-                    cursor_overlay::OverlayCommand::PinAbove(xid),
-                );
+                OVERLAY.send(cursor_id, OverlayCommand::PinAbove(xid));
                 let observed_for_ax = observed.clone();
                 let result = spawn_blocking_bounded(
                     "foreground element action",
@@ -1165,39 +1204,8 @@ impl super::backend::Native {
             // sees the cursor "click somewhere else."
             // The overlay draws in layout coordinates, like the input below.
             let (overlay_x, overlay_y) = space.to_layout(sx, sy);
-            let arrival = prepare_desktop_click_cursor(
-                desktop_click_awaits_cursor_arrival(
-                    crate::wayland::is_wayland()
-                        && crate::overlay::wayland_overlay_backend()
-                            == crate::overlay::WaylandOverlayBackend::LayerShell,
-                    crate::overlay::draws_cursor(&cursor_id),
-                ),
-                async {
-                    self.state.cursor_registry.set_enabled(&cursor_id, true);
-                    self.state.cursor_registry.update_position(
-                        &cursor_id,
-                        f64::from(overlay_x),
-                        f64::from(overlay_y),
-                    );
-                    crate::wayland::overlay::animate_and_wait(
-                        cursor_id.clone(),
-                        f64::from(overlay_x),
-                        f64::from(overlay_y),
-                    )
-                    .await
-                },
-                reveal_pointer_action_for(
-                    &self.state,
-                    &cursor_id,
-                    f64::from(overlay_x),
-                    f64::from(overlay_y),
-                    false,
-                ),
-            )
-            .await;
-            if let Err(error) = arrival {
-                return ToolResult::error(error.to_string());
-            }
+            let (overlay_x, overlay_y) = (f64::from(overlay_x), f64::from(overlay_y));
+            reveal_pointer_action_for(&self.state, &cursor_id, overlay_x, overlay_y, false);
             let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move |req| {
                 if crate::wayland::is_wayland() && !modifiers.is_empty() {
                     anyhow::bail!(
@@ -1217,18 +1225,8 @@ impl super::backend::Native {
             })
             .await;
             if matches!(&r, Ok(Ok(()))) {
-                self.state.cursor_registry.note_press(
-                    &cursor_id,
-                    f64::from(overlay_x),
-                    f64::from(overlay_y),
-                );
-                crate::overlay::send_command_for(
-                    cursor_id,
-                    cursor_overlay::OverlayCommand::ClickPulse {
-                        x: f64::from(overlay_x),
-                        y: f64::from(overlay_y),
-                    },
-                );
+                let cursors = &self.state.cursor_registry;
+                cursors.click(&cursor_id, overlay_x, overlay_y);
             }
             return match r {
                 // Screen-absolute click — never driver-verifiable (no
@@ -1317,8 +1315,7 @@ impl super::backend::Native {
                     )
                     .await;
             }
-            reveal_element_click_placement(&self.state, &cursor_id, placement, observed.bounds)
-                .await;
+            reveal_element_click_placement(&self.state, &cursor_id, placement);
 
             // Chromium can execute a genuine AT-SPI action without focus. Try
             // that route before applying its background synthetic-input gate.
@@ -1520,19 +1517,47 @@ impl super::backend::Native {
                 return refusal;
             }
             if crate::wayland::is_wayland() {
-                if !modifiers.is_empty() {
-                    return input_error_result(anyhow::anyhow!(
-                        "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
-                    ));
+                if let Some(refusal) = wayland_element_refusal(delivery, !modifiers.is_empty()) {
+                    return refusal;
                 }
-                if !delivery.is_foreground() {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                    );
-                }
-                return input_error_result(anyhow::anyhow!(
-                    "foreground_unavailable: this Wayland element has no pointer fallback. Use invoke_menu for a menu command or click a verified pixel with x and y."
-                ));
+                let result =
+                    spawn_blocking_bounded("element click", foreground_budget(0), move |req| {
+                        wayland_element_click(req, pid, xid_hint, &token, count as u32, button)
+                    })
+                    .await;
+                return match result {
+                    Ok(Ok(path)) => {
+                        let mode = if delivery.is_foreground() {
+                            "foreground"
+                        } else {
+                            "background"
+                        };
+                        attach_focused_cell(
+                            ToolResult::text(format!(
+                                "Pointer click on [{idx}] (pid {pid}) × {count} \
+                                 (delivery_mode={mode})."
+                            ))
+                            .with_structured(json!({
+                                "path": path,
+                                "verified": false,
+                                "effect": "unverifiable",
+                                "delivery_mode": mode,
+                            })),
+                            pid,
+                        )
+                        .await
+                    }
+                    Ok(Err(error))
+                        if !delivery.is_foreground()
+                            && crate::input::foreground::error_code(&error).is_some() =>
+                    {
+                        crate::input::delivery::background_unavailable_error(
+                            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+                        )
+                    }
+                    Ok(Err(error)) => wayland_element_click_error(error),
+                    Err(error) => ToolResult::error(format!("Task error: {error}")),
+                };
             }
 
             // Only X11 background delivery remains. Give a plain click its
@@ -1678,10 +1703,7 @@ impl super::backend::Native {
             }
         }
 
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
         // Resolve the screen point the cursor glides to. Tool coordinates are
         // always window-local screenshot pixels; native Wayland translates
         // through compositor/AT-SPI geometry while X11 uses XTranslateCoordinates.
@@ -1707,7 +1729,7 @@ impl super::backend::Native {
             .and_then(|r| r.ok())
         };
         if let Some((sx, sy)) = glide_target {
-            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, true).await;
+            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, true);
         }
 
         let (xi, yi) = (x as i32, y as i32);
@@ -1804,24 +1826,19 @@ impl super::backend::Native {
                             _ => {}
                         }
                     }
-                    if crate::wayland::is_inject_mode() {
-                        crate::wayland::inject_click(req, pid, x, y, count as u32, button)?;
-                        return Ok(("wayland_cua_compositor", None, None, None));
-                    }
-                    if !delivery.is_foreground() {
+                    if !delivery.is_foreground() && !crate::wayland::is_inject_mode() {
                         return Ok(("background_unavailable", None, None, None));
                     }
-                    // Native Wayland: focus+raise the target toplevel
-                    // (foreign-toplevel `activate`), then drive `count` virtual-pointer
-                    // button events. Wayland injection routes to the compositor focus.
-                    crate::interaction::with_target_foreground(
+                    let path = crate::wayland::click_window(
                         req,
                         pid,
                         xid,
-                        crate::interaction::session_policy().click,
-                        |req| crate::wayland::click_focused(req, aimed, count as u32, button),
+                        (x, y),
+                        || Ok(aimed),
+                        count as u32,
+                        button,
                     )?;
-                    return Ok(("wayland_activate", None, None, None));
+                    return Ok((path, None, None, None));
                 }
                 // X11 injection. Tiered no-focus-steal delivery (background):
                 //   1. Plain left single-click → AT-SPI doAction at that point.
@@ -2049,8 +2066,6 @@ mod click_button_schema_tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        for need in ["left", "right", "middle", "none"] {
-            assert!(enum_vals.contains(&need), "missing {need} in button.enum");
-        }
+        assert_eq!(enum_vals, ["left", "right", "middle"]);
     }
 }

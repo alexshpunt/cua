@@ -12,13 +12,33 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
         Some(pid) => crate::windows::pid_windows_with_space_snapshot(pid, on_screen_only),
         None => crate::windows::listed_windows_with_space_snapshot(on_screen_only),
     };
+    windows_from_enumeration(
+        filter.app,
+        enumeration,
+        crate::window_kind::classify_with_snapshots,
+    )
+}
+
+fn windows_from_enumeration(
+    app_filter: Option<String>,
+    enumeration: crate::windows::WindowEnumeration,
+    classify: impl FnOnce(
+        &mut Vec<crate::windows::WindowInfo>,
+        bool,
+        Option<&[crate::windows::WindowDescription]>,
+        Option<&[crate::windows::WindowDescription]>,
+    ),
+) -> Result<WindowList, ToolResult> {
     let current_space_id = enumeration.current_space_id;
+    let cache_stamp = enumeration.cache_stamp;
+    let all_descriptions = enumeration.all_descriptions;
+    let on_screen_descriptions = enumeration.on_screen_descriptions;
     let mut windows = enumeration.windows;
 
     // The driver's own windows (the agent cursor overlay) are not targets.
     let own_pid = std::process::id() as i32;
     windows.retain(|w| w.pid != own_pid);
-    if let Some(filter) = filter.app {
+    if let Some(filter) = app_filter {
         let mut owners = std::collections::HashMap::new();
         windows.retain(|w| {
             let (bundle_id, bundle_names) = owners.entry(w.pid).or_insert_with(|| {
@@ -33,12 +53,16 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
             cua_driver_core::tool_args::app_filter_matches(&filter, &names, bundle_id.as_deref())
         });
     }
-    crate::window_kind::classify(
+    classify(
         &mut windows,
         current_space_id.is_some(),
-        enumeration.all_descriptions.as_deref(),
+        all_descriptions.as_deref(),
+        on_screen_descriptions.as_deref(),
     );
     crate::windows::normalize_z_indices(&mut windows);
+    if let Some(stamp) = &cache_stamp {
+        stamp.refresh();
+    }
 
     Ok(WindowList {
         records: windows.iter().map(window_record_json).collect(),
@@ -175,5 +199,102 @@ mod tests {
         let record: cua_driver_contract::WindowInfo =
             serde_json::from_value(tagged).expect("record matches the contract");
         assert_eq!(record.kind.as_deref(), Some("window_sharing_indicator"));
+    }
+
+    #[test]
+    fn listing_visible_windows_does_not_warm_shareable_content_cache() {
+        let enumeration = crate::windows::WindowEnumeration {
+            windows: vec![
+                window(1, 100, "A", "visible", true),
+                window(2, std::process::id() as i32, "Self", "overlay", true),
+            ],
+            current_space_id: Some(1),
+            all_descriptions: None,
+            on_screen_descriptions: None,
+            cache_stamp: None,
+        };
+        let list = windows_from_enumeration(None, enumeration, |_, _, _, _| {})
+            .expect("window listing succeeds");
+        assert_eq!(list.records.len(), 1);
+        assert_eq!(list.records[0]["window_id"], 1);
+        assert!(crate::capture::shareable_content_cache_is_idle_for_test());
+    }
+
+    #[test]
+    fn windows_from_enumeration_stamps_cache_after_classify_without_reviving_invalidated() {
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
+        let make_desc = |id| crate::windows::WindowDescription {
+            window_id: id,
+            pid: 100,
+            app_name: "A".into(),
+            title: "Win".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let stamp = crate::windows::seed_expired_descriptions_with_stamp_for_test(vec![
+            make_desc(0x7FFF_0401),
+            make_desc(0x7FFF_0402),
+        ]);
+        // Both start expired before `windows_from_enumeration` completes.
+        assert!(crate::windows::cached_window_description(0x7FFF_0401).is_none());
+        let enumeration = crate::windows::WindowEnumeration {
+            windows: vec![
+                window(0x7FFF_0401, 100, "A", "kept", true),
+                window(0x7FFF_0402, 100, "A", "closed", true),
+            ],
+            current_space_id: Some(1),
+            all_descriptions: None,
+            on_screen_descriptions: None,
+            cache_stamp: Some(stamp),
+        };
+        windows_from_enumeration(None, enumeration, |_, _, _, _| {
+            crate::windows::invalidate_window_description(0x7FFF_0402);
+        })
+        .expect("window listing succeeds");
+        assert!(crate::windows::cached_window_description(0x7FFF_0401).is_some());
+        assert!(crate::windows::cached_window_description(0x7FFF_0402).is_none());
+    }
+
+    #[test]
+    fn windows_from_enumeration_forwards_on_screen_descriptions() {
+        let on_screen = std::sync::Arc::from([crate::windows::WindowDescription {
+            window_id: 99,
+            pid: 200,
+            app_name: "Service".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 14.0,
+                height: 14.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        }]);
+        let enumeration = crate::windows::WindowEnumeration {
+            windows: vec![window(1, 100, "A", "visible", true)],
+            current_space_id: Some(1),
+            all_descriptions: None,
+            on_screen_descriptions: Some(on_screen),
+            cache_stamp: None,
+        };
+        let mut seen = None;
+        windows_from_enumeration(None, enumeration, |_, _, all, on_scr| {
+            assert!(all.is_none());
+            seen = on_scr.map(|slice| slice.iter().map(|d| d.window_id).collect::<Vec<_>>());
+        })
+        .expect("window listing succeeds");
+        assert_eq!(seen, Some(vec![99]));
     }
 }

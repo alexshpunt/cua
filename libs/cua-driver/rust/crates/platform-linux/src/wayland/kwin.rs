@@ -8,6 +8,7 @@
 use super::capture::{surface_identity_unproven, WindowMinimized};
 use super::compositor::{with_registration_hint, Body, Focused, Listing, WaylandCompositor};
 use super::{gate, kwin_access, kwin_capture, kwin_gate, kwin_helper};
+use crate::capture::DisplayCoverage;
 use crate::input::Request;
 use crate::routes::Outcome;
 use crate::x11::WindowInfo;
@@ -41,21 +42,17 @@ impl WaylandCompositor for Adapter {
     }
 
     fn raise(&self, id: u64, pid: Option<u32>) -> Outcome<()> {
-        if !kwin_capture::knows_window(id) {
-            return Outcome::NotApplicable;
-        }
-        kwin_capture::activate(id, pid).into()
+        Outcome::when(kwin_capture::knows_window(id), || {
+            kwin_capture::activate(id, pid)
+        })
     }
 
     /// Only under the window's own input gate, which holds back whatever
     /// would reach another window if focus moves again.
     fn activate(&self, req: Request<'_>, id: u64, pid: Option<u32>) -> Outcome<()> {
-        if !kwin_capture::knows_window(id) {
-            return Outcome::NotApplicable;
-        }
-        gate::armed(req, id)
-            .and_then(|gate| gate.activate(req, pid))
-            .into()
+        Outcome::when(kwin_capture::knows_window(id), || {
+            gate::armed(req, id)?.activate(req, pid)
+        })
     }
 
     fn with_focus(
@@ -122,19 +119,16 @@ impl WaylandCompositor for Adapter {
     }
 
     fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
-        if !kwin_capture::knows_window(id) {
-            return Outcome::NotApplicable;
-        }
-        kwin_capture::capture(id, pid)
-            .map(CapturedImage::Rgba)
-            .map_err(|error| {
+        Outcome::when(kwin_capture::knows_window(id), || {
+            let captured = kwin_capture::capture(id, pid).map_err(|error| {
                 tracing::debug!("KWin window capture refused: {error:#}");
                 if error.is::<WindowMinimized>() {
                     return error;
                 }
                 surface_identity_unproven(id, "KWin could not capture this exact window")
-            })
-            .into()
+            })?;
+            Ok(CapturedImage::Rgba(captured))
+        })
     }
 
     fn capture_display(&self) -> Outcome<CapturedImage> {
@@ -146,6 +140,14 @@ impl WaylandCompositor for Adapter {
         .map_or(Outcome::NotApplicable, |frame| {
             Outcome::Done(CapturedImage::Rgba(frame))
         })
+    }
+
+    fn display_coverage(&self) -> DisplayCoverage {
+        if kwin_capture::hides_caller_windows() {
+            DisplayCoverage::ScreenWithoutOwnWindows
+        } else {
+            DisplayCoverage::Screen
+        }
     }
 
     /// KWin's portal/libei input goes to whatever holds focus when it lands,

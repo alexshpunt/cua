@@ -14,10 +14,9 @@ use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 
-#[cfg(test)]
 use std::sync::Arc;
 
-use super::click::BackgroundPixelFocus;
+use super::action_common::{input_refusal, run_input, BackgroundPixelFocus, KnownTarget};
 #[cfg(test)]
 use super::ToolState;
 use crate::apps;
@@ -27,6 +26,7 @@ use crate::input::mouse::{
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
 use cua_driver_core::pacing::poll_until;
+use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
 
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
@@ -62,13 +62,10 @@ impl super::backend::Native {
             {
                 return refusal;
             }
-            let cursor_for_drag = cursor_key.clone();
-            crate::cursor::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::SetPressed(true),
-            );
+            let observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
+            OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(true));
 
-            let result = spawn_blocking(move || {
+            let dragged = run_input("desktop drag", move || {
                 let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 let drag = Drag {
                     from: Aim::desktop(from_x, from_y),
@@ -78,32 +75,22 @@ impl super::backend::Native {
                     modifiers: &modifiers,
                     button,
                 };
-                drag_foreground(prompt, 0, drag, observe(cursor_for_drag))
+                drag_foreground(prompt, 0, drag, observe)
             })
             .await;
             apps::invalidate_frontmost_pid_cache();
-            crate::cursor::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::SetPressed(false),
-            );
-            if matches!(&result, Ok(Ok(()))) {
-                self.state
-                    .cursor_registry
-                    .update_position(&cursor_key, to_x, to_y);
+            OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(false));
+            if let Err(failure) = dragged {
+                return failure;
             }
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
-                ))
-                .with_structured(serde_json::json!({
-                    "scope": "desktop",
-                    "path": "hid",
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) => crate::security_prompt::tool_result(&error)
-                    .unwrap_or_else(|| ToolResult::error(format!("desktop drag failed: {error}"))),
-                Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
-            };
+            return ToolResult::text(format!(
+                "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
+            ))
+            .with_structured(serde_json::json!({
+                "scope": "desktop",
+                "path": "hid",
+                "effect": "unverifiable"
+            }));
         };
         let pid = pid as i32;
         let delivery_mode = call.delivery;
@@ -179,13 +166,10 @@ impl super::backend::Native {
         }
 
         // Animate agent cursor along drag path (start → end).
-        // `animate_cursor_to` queues the glide on the overlay thread without
-        // blocking or altering app window stacking.
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-        );
-        crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), from_sx, from_sy, None);
+        OVERLAY.send(&cursor_key, OverlayCommand::PinAbove(wid as u64));
+        self.state
+            .cursor_registry
+            .aim(&cursor_key, from_sx, from_sy);
 
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // Drags can trigger drag-and-drop side-effects that spawn helper
@@ -217,15 +201,16 @@ impl super::backend::Native {
                 .flatten()
         };
         // Move/drop `pre_drag_windows` here so the snapshot cannot be reused
-        // after `BackgroundPixelFocus::enter_with_windows` activates or sleeps.
+        // after `BackgroundPixelFocus::enter` activates or sleeps.
         let focus = if fg {
             drop(pre_drag_windows);
             None
         } else {
-            match BackgroundPixelFocus::enter_with_windows(
+            match BackgroundPixelFocus::enter(
                 undo,
                 (pid, wid),
                 prior_front,
+                KnownTarget::default(),
                 &cursor_key,
                 pre_drag_windows,
             )
@@ -239,11 +224,8 @@ impl super::backend::Native {
 
         // Dispatch blocking drag synthesis.
         let mods_owned = modifiers.clone();
-        let cursor_for_drag = cursor_key.clone();
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::SetPressed(true),
-        );
+        let observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
+        OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(true));
         let result = KEY_FOCUS
             .suppressed(
                 // Neither mode suppresses the target: foreground deliberately
@@ -265,7 +247,6 @@ impl super::backend::Native {
                             modifiers: &modifiers,
                             button,
                         };
-                        let observe = observe(cursor_for_drag);
                         if fg {
                             // Keep the exact target window active for the
                             // complete HID gesture, then restore the prior
@@ -314,18 +295,7 @@ impl super::backend::Native {
                 },
             )
             .await;
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::SetPressed(false),
-        );
-        if matches!(
-            &result,
-            Ok(Ok(BackgroundDrag::Gesture | BackgroundDrag::SessionDropped))
-        ) {
-            self.state
-                .cursor_registry
-                .update_position(&cursor_key, to_sx, to_sy);
-        }
+        OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(false));
 
         apps::invalidate_frontmost_pid_cache();
         if let Some(focus) = focus {
@@ -335,10 +305,7 @@ impl super::backend::Native {
         let changes = snapshot.detect_async().await;
         apps::invalidate_frontmost_pid_cache();
 
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-        );
+        OVERLAY.send(&cursor_key, OverlayCommand::PinAbove(wid as u64));
 
         let mod_suffix = if modifiers.is_empty() {
             String::new()
@@ -506,41 +473,19 @@ impl super::backend::Native {
             button,
             modifiers: modifiers.to_vec(),
         };
-        let cursor_key = cursor_key.to_owned();
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-        );
-        crate::cursor::overlay::animate_cursor_to(
-            cursor_key.clone(),
-            from_screen.0,
-            from_screen.1,
-            None,
-        );
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::SetPressed(true),
-        );
+        let cursors = &self.state.cursor_registry;
+        OVERLAY.send(cursor_key, OverlayCommand::PinAbove(wid as u64));
+        cursors.aim(cursor_key, from_screen.0, from_screen.1);
+        OVERLAY.send(cursor_key, OverlayCommand::SetPressed(true));
         let reply = crate::browser::execute_main(&electron_drag_js(&spec), pid).await;
         let outcome = match &reply {
             Ok(text) => parse_electron_drag_reply(text),
             Err(_) => None,
         };
         if matches!(outcome, Some(ElectronDragReply::Delivered { .. })) {
-            crate::cursor::overlay::animate_cursor_to(
-                cursor_key.clone(),
-                to_screen.0,
-                to_screen.1,
-                None,
-            );
-            self.state
-                .cursor_registry
-                .update_position(&cursor_key, to_screen.0, to_screen.1);
+            cursors.aim(cursor_key, to_screen.0, to_screen.1);
         }
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::SetPressed(false),
-        );
+        OVERLAY.send(cursor_key, OverlayCommand::SetPressed(false));
         match outcome {
             Some(ElectronDragReply::Delivered {
                 route,
@@ -608,13 +553,8 @@ enum BackgroundDrag {
 }
 
 /// Show each dispatched pointer position on the agent cursor.
-fn observe(cursor_key: String) -> impl FnMut(f64, f64) {
-    move |x, y| {
-        crate::cursor::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::track_pointer_command(x, y),
-        );
-    }
+fn observe(cursors: Arc<CursorRegistry>, cursor_key: String) -> impl FnMut(f64, f64) {
+    move |x, y| cursors.follow(&cursor_key, x, y)
 }
 
 /// Wait (up to 2 s) until `pid` shows no drag image, so a drag-and-drop
@@ -706,9 +646,7 @@ fn drag_and_drop_session_result(pid: i32, wid: u32, suffix: String) -> ToolResul
 }
 
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
-    crate::security_prompt::tool_result(&error)
-        .or_else(|| crate::input::skylight::foreground_target_tool_result(&error))
-        .unwrap_or_else(|| ToolResult::error(format!("drag failed: {error}")))
+    input_refusal(&error).unwrap_or_else(|| ToolResult::error(format!("drag failed: {error}")))
 }
 
 fn window_id_required(foreground: bool) -> ToolResult {

@@ -5,7 +5,7 @@
 //! vary. Delivery, session state and operator grants never select a schema.
 
 use super::Operation::{self, *};
-use crate::{tool::ToolDef, tool_schema as schema};
+use crate::{image_utils::MAX_JPEG_QUALITY, tool::ToolDef, tool_schema as schema};
 use cua_driver_contract::Platform::{self, *};
 use serde_json::{json, Value};
 
@@ -13,6 +13,7 @@ impl Operation {
     pub fn name(self) -> &'static str {
         match self {
             Click => "click",
+            Hover => "hover",
             PressKey => "press_key",
             TypeText => "type_text",
             Scroll => "scroll",
@@ -52,7 +53,7 @@ impl Operation {
             input_schema: self.input_schema(platform),
             read_only: matches!(self, ListApps | ListWindows | Desktop | Window),
             destructive: matches!(self, Click | PressKey | TypeText | Drag | SetValue | Kill),
-            idempotent: matches!(self, ListApps | ListWindows | Activate | Kill)
+            idempotent: matches!(self, Hover | ListApps | ListWindows | Activate | Kill)
                 || (platform != Linux && matches!(self, Launch | SetValue)),
             open_world: matches!(
                 self,
@@ -69,7 +70,8 @@ impl Operation {
                     window_point and screen_point in the result.\n\nBackground pixel clicks try the accessible \
                     action or container selection first, then the virtual pointer. A newly opened menu returns \
                     popup.window_id for get_window_state. X11 supports left, middle, right and modifiers. Native \
-                    Wayland accepts only unmodified left clicks.",
+                    Wayland supports left, right and double clicks but no modifiers. Clicks there that need the \
+                    pointer require delivery_mode \"foreground\".",
                 Windows => "Use an element_token from this turn's latest get_window_state for UIA actions, including on \
                     minimized or hidden windows. Use action:\"expand\" for a dropdown. For custom surfaces use x/y \
                     in the visible window's screenshot. Choose exactly one addressing mode. Window scope requires \
@@ -79,24 +81,49 @@ impl Operation {
                 Macos => "Use element_token from the latest AX tree for this window. For custom surfaces use visible \
                     window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where \
                     advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui \
-                    for supported hover controls. To hover with the real pointer (hover-only controls, \
-                    tooltips), pass button:\"none\" and delivery_mode:\"foreground\" with the window target: \
-                    it moves the real pointer to that window point without fronting.\n\nA popup press waits up to 1 s for items and leaves the menu \
+                    for supported hover controls. To hover, use the hover tool.\n\nA popup press waits up to 1 s for items and leaves the menu \
                     open. Prefer set_value for a known choice. Background presses that would raise a web select or \
                     covered popup are refused (select_menu_would_raise_window or background_unavailable with \
                     popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard \
                     and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was \
                     sent.",
             },
+            Hover => match platform {
+                Macos => "Move the pointer to x,y without pressing a button. Use it for hover-only toolbars and \
+                    tooltips.\n\nWith a window target, x,y are that window's get_window_state screenshot pixels, \
+                    so get_desktop_state is not needed. delivery_mode \"background\" (default) hovers without \
+                    moving the user's pointer where the app allows it (AXShowAlternateUI, Electron pages). \
+                    delivery_mode \"foreground\" moves the real pointer to that window point and leaves it \
+                    there, so hover-only controls and native tooltips appear. It does not raise the window and \
+                    refuses a covered point. Then call get_window_state to read what appeared.\n\nWith a \
+                    desktop target, x,y are get_desktop_state screenshot pixels and the real pointer moves. With \
+                    no target, only the drawn agent cursor moves.",
+                Linux => "Move the pointer to x,y without pressing a button. Use it for hover-only toolbars and \
+                    tooltips.\n\nWith a window target, x,y are that window's get_window_state screenshot pixels, \
+                    so get_desktop_state is not needed. The app is hovered through a separate pointer (X11, or \
+                    Hyprland with the Cua plugin) and the user's pointer never moves. The result says whether \
+                    the app saw the hover. On X11 the call holds the point for dwell_ms and returns any tooltip \
+                    or popup that appeared.\n\nWith a desktop target, x,y are get_desktop_state screenshot \
+                    pixels and the real pointer moves there and stays. Add dwell_ms on X11 to read a tooltip \
+                    the separate pointer cannot show (GTK3). With no target, only the drawn agent cursor moves.",
+                Windows => "Move the pointer to x,y without pressing a button. Use it for hover-only toolbars and \
+                    tooltips.\n\nWith a desktop target, x,y are get_desktop_state screenshot pixels and the \
+                    real pointer moves there and stays, so hover-only controls and native tooltips appear. Then \
+                    call get_window_state to read them.\n\nWith a window target, x,y are that window's \
+                    get_window_state screenshot pixels, but only the drawn agent cursor moves, in either \
+                    delivery_mode, and the app sees no hover. The same holds with no target.",
+            },
             PressKey => match platform {
-                Linux => "Press and release a key in the target window.",
+                Linux => "Press and release a key in the target window. For a shortcut, pass modifiers \
+                    (key \"c\", modifiers [\"ctrl\"]) or one string (\"ctrl+c\").",
                 Windows => "Press and release one key. Specify window_id when the pid owns multiple windows. Background \
                     uses PostMessage or a matching UIA accelerator for XAML shortcuts. Use modifiers for \
                     chords.\n\nWith element_token, foreground focuses the control first. Background posts to the \
                     exact native HWND without establishing focus for later keys. WebView targets may use a focus \
                     click. Unsafe background delivery returns background_unavailable.",
                 Macos => "Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, \
-                    pagedown, f1–f12, letter or digit). Background posts to the pid or uses menu shortcut handling. \
+                    pagedown, f1–f12, letter or digit). For a shortcut, pass modifiers (key \"c\", modifiers \
+                    [\"cmd\"]) or one string (\"cmd+c\"). Background posts to the pid or uses menu shortcut handling. \
                     Foreground requires window_id and sends HID events.\n\nAn element_token focuses that element \
                     first. target_focus_unconfirmed means no key was sent. On covered popup buttons, background up, \
                     down, space or return can fail with background_unavailable (popup_menu_would_raise_window). Use \
@@ -109,9 +136,10 @@ impl Operation {
                     press_key with optional modifiers for special keys. Background WM_CHAR works on legacy Win32 \
                     controls. Use a token for XAML targets that drop it. Native ConsoleHost on Windows ARM64 refuses \
                     synthesized text.\n\nForeground input can replace the exact focused, writable, empty UIA \
-                    Document when supported. This checks value and caret, but may lose formatting or undo history. A \
-                    browser echo cannot prove renderer acceptance. After SetValue starts, inspect an unverifiable \
-                    outcome before retrying. No automatic native replay.\n\ndelay_ms=0 batches up to 16 UTF-16 \
+                    Document when supported. This checks value and caret, but may lose formatting or undo history. \
+                    Packaged Notepad instead gets the text at the caret or over the selection, with formatting and \
+                    undo kept. A browser echo cannot prove renderer acceptance. After the write starts, inspect an \
+                    unverifiable outcome before retrying. No automatic native replay.\n\ndelay_ms=0 batches up to 16 UTF-16 \
                     units. A positive delay paces keys for autocomplete. Remaining text after partial acceptance is \
                     paced. UIA writes are atomic.",
                 Macos => "Insert at the token or focused element with AXSelectedText. For special keys and shortcuts use \
@@ -138,10 +166,11 @@ impl Operation {
                     y`. Sends a real wheel event at that point, so it scrolls whatever is under it. The only way to \
                     scroll nested `overflow:auto` regions in web views.\n- Keystroke: no target, just pid + \
                     direction. PageDown/PageUp (by='page') or arrows (by='line') on the focused \
-                    scroller.\n\nElectron/Chromium windows drop background wheel events: there a background scroll \
-                    reveals the content just past the edge of the scroll container under the target through \
-                    accessibility (about `amount` notches); `delivery_mode:\"foreground\"` is the \
-                    fallback.\n`amount` is wheel notches (targeted) or key repetitions (keystroke).",
+                    scroller.\n\nElectron windows, and Chromium browser windows that are not in front, drop \
+                    background wheel events and keystrokes. A background scroll there sends nothing and \
+                    returns `background_unavailable`: scroll the page with `browser_cdp`, or use \
+                    `bring_to_front` or `delivery_mode:\"foreground\"` if the window may come \
+                    forward.\n`amount` is wheel notches (targeted) or key repetitions (keystroke).",
             },
             Drag => match platform {
                 Linux => "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds \
@@ -215,17 +244,20 @@ impl Operation {
             Desktop => match platform {
                 Linux => "Capture the full display in the desktop action coordinate frame. Use the returned PNG directly \
                     as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. \
-                    No AT-SPI walk.",
+                    No AT-SPI walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
+                    metadata_only \"display\" or \"pointer\".",
                 Windows => "Capture the full display in true screen pixels, full size unless `max_image_dimension` caps it. \
                     Use its PNG as the coordinate source for actions whose target is \
                     {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size. Vision-only: no UIA \
-                    tree walk.",
+                    tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
+                    metadata_only \"display\" or \"pointer\".",
                 Macos => "Capture the full display. The long edge is capped at `max_image_dimension` (the configured \
                     default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned \
                     image map back to the screen through the session's desktop capture scale or its `capture_id`. \
                     Use its PNG as the coordinate source for actions whose target is \
                     {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale \
-                    factor. Vision-only: no AX tree walk.",
+                    factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
+                    metadata_only \"display\" or \"pointer\".",
             },
             ListWindows => match platform {
                 Linux => "List top-level windows. Each record includes z_index (integer or null; higher values are closer \
@@ -464,7 +496,7 @@ impl Operation {
                         or get_desktop_state. With x,y it is consumed atomically; stale or mismatched captures \
                         are refused."}),
                 }),
-                "button": schema::click_button_schema(),
+                "button": schema::button_schema(),
                 "count": (match platform {
                     Linux => json!({"type": "integer", "minimum": 1, "maximum": 3,
                         "description": "Number of clicks in one press train: 1 (default), 2 = double-click, 3 = \
@@ -491,12 +523,32 @@ impl Operation {
                     Macos => json!({"type": "string", "enum": ["background","foreground"],
                         "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the \
                         window, acts, then restores the prior app; needs window_id and is required for modified \
-                        clicks. With button:\"none\" and a window target, \"background\" moves only the agent \
-                        cursor, and \"foreground\" moves the real pointer to that window point without fronting \
-                        so the app sees a hover (x,y stay window screenshot pixels); use it only when nobody is \
-                        using this screen or the user agreed. Escalate in order: AX element_token, background \
+                        clicks. Escalate in order: AX element_token, background \
                         pixel, foreground, checking state between rungs; a click has no read-back except \
                         list-row selection."}),
+                }),
+            }),
+            Hover => json!({
+                "session": schema::session_schema(),
+                "pid": {"type": "integer", "description": "Target process ID, with window_id. Same as a window target."},
+                "window_id": {"type": "integer", "description": "Target window ID, with pid."},
+                "x": {"type": "number", "description": "X in the target window's own get_window_state screenshot \
+                    pixels, or in get_desktop_state pixels for a desktop target."},
+                "y": {"type": "number", "description": "Y in the same screenshot as x."},
+                "scope": {"type": "string", "enum": ["window","desktop"],
+                    "description": "Default \"window\". \"desktop\", without pid/window_id, is the same as a \
+                    desktop target."},
+                "delivery_mode": schema::delivery_mode_schema_with(match platform {
+                    Macos => "Window target: \"background\" (default) never moves the user's pointer. \
+                        \"foreground\" moves the real pointer to that window point and leaves it there, so \
+                        hover-only controls and native tooltips appear. Use it only when nobody is using this \
+                        screen or the user agreed. A desktop target always moves the real pointer and refuses \
+                        \"background\".",
+                    Linux => "Window target: \"background\" (default) hovers through a separate pointer. \
+                        \"foreground\" does not move the real pointer either. For that, use a desktop target, \
+                        which refuses \"background\".",
+                    Windows => "Window target: only the drawn agent cursor moves, in either mode. To move the \
+                        real pointer use a desktop target, which refuses \"background\".",
                 }),
             }),
             PressKey => json!({
@@ -782,9 +834,10 @@ impl Operation {
                 "element_token": schema::element_token_schema(),
                 "value": {"type": "string", "description": (match platform {
                     Linux => "New value. Written through AT-SPI EditableText/Value when the element exposes \
-                        them; otherwise (GTK2 spin scales, VCL spin buttons) the field is clicked with the \
-                        session's real pointer, its text selected and replaced through the virtual keyboard and \
-                        committed with Tab, then read back.",
+                        them; otherwise (GTK2 spin scales, VCL spin buttons, and Qt line edits and spin \
+                        boxes, whose accessibility write would skip their validator) the field is clicked with \
+                        the session's real pointer, its text selected and replaced through the virtual keyboard \
+                        and committed with Tab, then read back.",
                     Windows => "New value. UIA will coerce to the element's native type.",
                     Macos => "New value, coerced to the element's type.",
                 })},
@@ -811,10 +864,10 @@ impl Operation {
                     Macos => "Default true. False returns the tree only. screenshot_out_file still forces capture.",
                 })},
                 "screenshot_out_file": {"type": "string", "description": (match platform {
-                    Linux => "When set, write the PNG to this file path (~ expanded) instead of embedding \
-                        base64 in the response. The structured output carries screenshot_file_path instead.",
-                    Windows => "When set, write the PNG to this file path instead of embedding base64 in the \
-                        response. The structured output will contain `screenshot_file_path` instead.",
+                    Linux => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
+                        this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead.",
+                    Windows => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
+                        this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead.",
                     Macos => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
                         this file path (~ expanded) instead of embedding base64 in the response. The structured \
                         output will contain screenshot_file_path instead.",
@@ -844,12 +897,20 @@ impl Operation {
                 "timeout_ms": schema::timeout_ms_schema(),
                 "max_image_dimension": {"type": "integer", "minimum": 0,
                     "description": "Override the screenshot long-edge limit in pixels. 0 gives native resolution."},
+                "screenshot_format": screenshot_format_schema(),
+                "screenshot_quality": screenshot_quality_schema(),
             }),
             Desktop => json!({
                 "session": schema::session_schema(),
-                "screenshot_out_file": {"type": "string", "description": "Write PNG here instead of base64."},
+                "screenshot_out_file": {"type": "string", "description": "Write the screenshot (PNG, or \
+                    JPEG with screenshot_format:\"jpeg\") here instead of base64."},
                 "metadata_only": schema::desktop_metadata_schema(),
                 "max_image_dimension": schema::desktop_max_image_dimension_schema(),
+                "screenshot_format": screenshot_format_schema(),
+                "screenshot_quality": screenshot_quality_schema(),
+                "display_only": {"type": "boolean", "description": "Default false. Returns pixels for display \
+                    without registering an action capture or changing the frame of desktop-scope x/y. The image \
+                    cannot ground input actions."},
             }),
             ListWindows => json!({
                 "pid": {"type": "integer", "description": (match platform {
@@ -921,12 +982,14 @@ impl Operation {
         };
         match platform {
             Linux => {
-                if matches!(self, Click | Scroll | Drag) {
+                if matches!(self, Click | Hover | Scroll | Drag) {
                     properties["cursor_id"] = json!({"type": "string", "description": "Optional multi-cursor instance id. Default: 'default'."});
                 }
-                if matches!(self, Click) {
+                if matches!(self, Hover) {
                     properties["dwell_ms"] = json!({"type": "integer", "minimum": 50, "maximum": 5000,
-                        "description": "X11 button=none hover observation budget in milliseconds."});
+                        "description": "X11: how long to hold the point while waiting for a tooltip or hover \
+                        effect, in milliseconds. Returns early once a tooltip appears. A window target \
+                        defaults to 900. A desktop target waits and reports only when this is set."});
                 }
                 if matches!(self, Click | PressKey | TypeText | Scroll | Drag) {
                     properties["coordinate_frame"] = coordinate_frame_schema();
@@ -999,12 +1062,6 @@ impl Operation {
                     properties["locked_input"] = locked_input_schema();
                 }
                 if matches!(self, Window) {
-                    properties["screenshot_format"] = json!({"type": "string", "enum": ["png","jpeg"],
-                        "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is \
-                        smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); \
-                        pixel coordinates are unchanged."});
-                    properties["screenshot_quality"] = json!({"type": "integer", "minimum": 1, "maximum": 95,
-                        "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."});
                     properties["capture_timeout_ms"] = schema::capture_timeout_ms_schema();
                 }
                 if matches!(self, Launch) {
@@ -1023,6 +1080,7 @@ impl Operation {
         schema["properties"] = properties;
         let required: &[&str] = match self {
             Click if platform != Windows => &[],
+            Hover => &["x", "y"],
             PressKey => &["key"],
             TypeText => &["text"],
             Scroll => &["direction"],
@@ -1039,6 +1097,18 @@ impl Operation {
             schema
         }
     }
+}
+
+fn screenshot_format_schema() -> Value {
+    json!({"type": "string", "enum": ["png","jpeg"],
+        "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is \
+        smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); \
+        pixel coordinates are unchanged."})
+}
+
+fn screenshot_quality_schema() -> Value {
+    json!({"type": "integer", "minimum": 1, "maximum": MAX_JPEG_QUALITY,
+        "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."})
 }
 
 fn delivery_mode(platform: Platform) -> Value {
@@ -1087,6 +1157,46 @@ const DRAG_DELIVERY: &str = "Window-scoped drag on macOS: \"background\" (defaul
      the window, drives the physical pointer through the gesture, then restores the prior \
      frontmost app; use it only when a background drag had no effect. Desktop scope ignores \
      this field.";
+
+#[test]
+fn every_platform_advertises_the_same_screenshot_encoding_options() {
+    for operation in [Desktop, Window] {
+        for platform in [Linux, Windows, Macos] {
+            let schema = operation.definition(platform).input_schema;
+            let properties = &schema["properties"];
+            assert_eq!(properties["screenshot_format"], screenshot_format_schema());
+            assert_eq!(
+                properties["screenshot_quality"],
+                screenshot_quality_schema()
+            );
+            assert_eq!(properties["display_only"]["type"], "boolean");
+            assert!(properties["screenshot_out_file"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("JPEG with screenshot_format"));
+        }
+    }
+}
+
+// The live schema and the typed SDK contract must accept the same fields.
+#[test]
+fn desktop_schema_matches_the_typed_contract_fields() {
+    let fields = |schema: &Value| -> std::collections::BTreeSet<String> {
+        schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let contract =
+        <cua_driver_contract::GetDesktopStateInput as cua_driver_contract::ToolInput>::input_schema(
+        );
+    for platform in [Linux, Windows, Macos] {
+        let live = Desktop.definition(platform).input_schema;
+        assert_eq!(fields(&live), fields(&contract), "{platform:?}");
+    }
+}
 
 // Windows resolves the snapshot element and tries UIA ScrollPattern before the
 // window-level fallback, so the catalog must not call the token a no-op.
@@ -1151,14 +1261,33 @@ fn linux_bring_to_front_warns_activation_does_not_bind_later_input() {
 }
 
 #[test]
-fn macos_click_documents_foreground_window_hover() {
-    let def = Click.definition(Macos);
-    assert!(def.description.contains("button:\"none\""));
-    assert!(def.description.contains("delivery_mode:\"foreground\""));
-    let delivery = def.input_schema["properties"]["delivery_mode"]["description"]
-        .as_str()
-        .expect("macOS click delivery_mode description");
-    assert!(delivery.contains("button:\"none\""));
-    assert!(delivery.contains("real pointer"));
-    assert!(delivery.contains("without fronting"));
+fn hover_describes_what_each_platform_does_with_the_real_pointer() {
+    for platform in [Linux, Macos, Windows] {
+        let hover = Hover.definition(platform);
+        assert_eq!(hover.input_schema["required"], json!(["x", "y"]));
+        assert!(hover.description.contains("without pressing a button"));
+        assert!(hover.description.contains("tooltips"));
+        assert!(!hover.destructive && hover.idempotent);
+        let properties = &hover.input_schema["properties"];
+        assert_eq!(properties["dwell_ms"].is_object(), platform == Linux);
+        assert_eq!(properties["cursor_id"].is_object(), platform == Linux);
+        assert!(properties.get("button").is_none());
+
+        let click = Click.definition(platform);
+        assert_eq!(
+            click.input_schema["properties"]["button"]["enum"],
+            json!(["left", "right", "middle"])
+        );
+        assert!(click.input_schema["properties"].get("dwell_ms").is_none());
+    }
+    // Only macOS moves the real pointer for a foreground window target.
+    let delivery = |platform| {
+        Hover.definition(platform).input_schema["properties"]["delivery_mode"]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(delivery(Macos).contains("moves the real pointer to that window point"));
+    assert!(delivery(Linux).contains("does not move the real pointer"));
+    assert!(delivery(Windows).contains("in either mode"));
 }

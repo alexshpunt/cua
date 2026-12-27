@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
+    image_utils::ScreenshotEncoding,
     os_backend::{
         ActivateWindow, AppList, Click, CursorCommand, DesktopImage, Drag, FrameReadback, Hover,
         Input, Key, Launch, Menu, OsBackend, Scroll, Text, WindowFilter, WindowList, WindowRead,
@@ -53,6 +54,16 @@ impl OsBackend for Native {
     async fn click(&self, input: Input<Self, Click>) -> ToolResult {
         self.deliver_click(input).await
     }
+    async fn settle_focus_click(&self, window_id: Option<u64>, _foreground: bool) {
+        use cua_driver_core::os_backend::FOCUS_CLICK_SETTLE;
+        let Some(window) = window_id else {
+            return tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
+        };
+        let _ = cua_driver_core::desktop_state::spawn_blocking(move || {
+            crate::input::settle_client(window, FOCUS_CLICK_SETTLE)
+        })
+        .await;
+    }
     async fn hover(&self, hover: Hover) -> ToolResult {
         self.move_pointer(hover).await
     }
@@ -76,8 +87,13 @@ impl OsBackend for Native {
     async fn observe(&self, request: WindowRead) -> ToolResult {
         self.observe_window(request).await
     }
-    fn capture(&self, session: Option<&str>, cap: Option<u32>) -> Result<DesktopImage, ToolResult> {
-        self.capture_desktop(session, cap)
+    fn capture(
+        &self,
+        session: Option<&str>,
+        cap: Option<u32>,
+        encoding: ScreenshotEncoding,
+    ) -> Result<DesktopImage, ToolResult> {
+        self.capture_desktop(session, cap, encoding)
     }
     fn publish_desktop(
         &self,

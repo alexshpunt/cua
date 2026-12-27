@@ -78,6 +78,11 @@ pub mod atspi;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod atspi_state;
 
+// AT-SPI cold-bridge retry policy; un-gated so its unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_bridge_retry;
+
 // Chromium/Electron identity matching; un-gated so its unit tests run on every
 // host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -99,7 +104,7 @@ pub mod recording_hooks;
 pub mod security_prompt;
 
 #[cfg(target_os = "linux")]
-pub mod video_wayland;
+mod video;
 
 #[cfg(target_os = "linux")]
 pub mod wayland;
@@ -317,7 +322,6 @@ pub fn register_tools_with_cursor_and_provider(
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
-        overlay::run_on_thread();
     }
     tools::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
 }

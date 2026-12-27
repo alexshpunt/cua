@@ -822,7 +822,6 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "get_desktop_state",
     "get_window_state",
     "parse_visual_regions",
-    "verify_state",
     "list_apps",
     "list_windows",
     "debug_window_info",
@@ -831,6 +830,7 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
 ];
 const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
     "click",
+    "hover",
     "drag",
     "scroll",
     "parallel_mouse_drag",
@@ -845,12 +845,13 @@ pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
     "get_window_state[with_file_output]",
     "start_recording",
     "stop_recording",
-    "install_extension",
 ];
 /// Input tools whose events could answer an operating-system security or
-/// consent prompt. Pointer moves and window placement answer nothing.
+/// consent prompt, or aim the pointer at one. Window placement answers
+/// nothing.
 const OS_SECURITY_PROMPT_OPERATIONS: &[&str] = &[
     "click",
+    "hover",
     "drag",
     "scroll",
     "parallel_mouse_drag",
@@ -1127,8 +1128,7 @@ pub fn enforcement_adapters_for_call(
         && !desktop_metadata(tool, args);
     let transfers_file = matches!(tool, "start_recording" | "stop_recording")
         || writes_screenshot(tool, args)
-        || writes_local_file_to_clipboard(tool, args)
-        || installs_extension(tool, args);
+        || writes_local_file_to_clipboard(tool, args);
     [
         ("browser_prepare.existing_profile", existing_profile),
         (
@@ -1176,10 +1176,6 @@ fn writes_local_file_to_clipboard(tool: &str, args: &Value) -> bool {
     tool == "clipboard_write" && (args["image_path"].is_string() || args["file_path"].is_string())
 }
 
-fn installs_extension(tool: &str, args: &Value) -> bool {
-    tool == "install_extension" && args["confirm"] == true
-}
-
 fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
     let selector_matches = |selector: &&str| {
         *selector == tool
@@ -1207,12 +1203,12 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         | "get_agent_cursor_state"
         | "get_recording_state"
         | "check_for_update"
-        | "get_guide"
         | "health_report"
         | "probe" => RiskClass::R0,
 
         // Local reversible control and lifecycle operations.
         "click"
+        | "hover"
         | "drag"
         | "scroll"
         | "parallel_mouse_drag"
@@ -1220,7 +1216,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         | "press_key"
         | "set_value"
         | "run_steps"
-        | "run_script"
         | "invoke_menu"
         | "launch_app"
         | "bring_to_front"
@@ -1238,7 +1233,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         | "list_windows"
         | "debug_window_info"
         | "check_permissions"
-        | "verify_state"
         | "set_config"
         | "agent_display"
         | "start_recording"
@@ -1255,8 +1249,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         "create_space" | "fork_space" | "delete_space" | "stop_space" | "start_space"
         | "space_bash" | "share_tcp_port" | "stop_tcp_share" => RiskClass::R3,
 
-        "get_desktop_state" | "get_window_state" | "kill_app" | "stop_recording"
-        | "install_extension" => RiskClass::R3,
+        "get_desktop_state" | "get_window_state" | "kill_app" | "stop_recording" => RiskClass::R3,
 
         _ => RiskClass::Unclassified,
     }
@@ -1301,7 +1294,6 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskClass {
         "check_permissions" if !os_permission_prompt_requested(tool, args) => RiskClass::R0,
         "start_recording" => RiskClass::R3,
         "clipboard_write" if writes_local_file_to_clipboard(tool, args) => RiskClass::R3,
-        "install_extension" if !installs_extension(tool, args) => RiskClass::R0,
         _ => advertised_risk_for(tool),
     }
 }
@@ -1391,6 +1383,7 @@ fn enforce_hard_invariants(tool: &str, args: &Value) -> Result<(), Authorization
     let process_targeting_tool = matches!(
         tool,
         "click"
+            | "hover"
             | "drag"
             | "scroll"
             | "type_text"
@@ -1399,7 +1392,6 @@ fn enforce_hard_invariants(tool: &str, args: &Value) -> Result<(), Authorization
             | "kill_app"
             | "bring_to_front"
             | "get_window_state"
-            | "verify_state"
             | "browser_prepare"
     );
     if process_targeting_tool
@@ -1816,18 +1808,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_state_is_bounded_observation_not_file_egress() {
-        for args in [
-            serde_json::json!({}),
-            serde_json::json!({"include_screenshot": true}),
-        ] {
-            let observation = classify_tool_call("verify_state", &args);
-            assert_eq!(observation, RiskClass::R2);
-        }
-        assert_eq!(advertised_risk_for("verify_state"), RiskClass::R2);
-    }
-
-    #[test]
     fn prompt_is_only_a_protected_operation_where_the_platform_prompts() {
         let args = serde_json::json!({"prompt": true});
         assert!(os_permission_prompt_requested_on(
@@ -2080,17 +2060,6 @@ mod tests {
         assert_eq!(
             ids("set_window_frame", serde_json::json!({})),
             vec!["desktop_input"]
-        );
-        assert_eq!(
-            ids("install_extension", serde_json::json!({})),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            ids(
-                "install_extension",
-                serde_json::json!({"name": "perception", "confirm": true})
-            ),
-            vec!["file_transfer_and_output"]
         );
         assert_eq!(
             ids("get_browser_state", serde_json::json!({})),

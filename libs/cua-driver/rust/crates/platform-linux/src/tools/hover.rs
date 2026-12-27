@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The buttonless branch of `click`. An overlay move never presses a button.
+//! `hover`: a pointer move without a button press. An overlay move never presses a button.
 
 use super::backend::Native;
 use cua_driver_core::{
@@ -16,6 +16,7 @@ use super::impl_::{
 };
 use super::seat_input;
 use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Background};
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 impl Native {
     pub(super) async fn move_pointer(
@@ -68,13 +69,13 @@ impl Native {
                 .await;
         }
         let cursor_id = resolve_cursor_key(&call);
-        crate::overlay::send_command_for(cursor_id.clone(), cursor_overlay::OverlayCommand::Unpin);
+        OVERLAY.send(&cursor_id, OverlayCommand::Unpin);
         // End pointing upper-left (45°) — matches Swift's
         // `AgentCursor.animateAndWait(endAngleDegrees: 45)` convention so the
         // overlay arrow settles to the natural macOS-style pose.
         // Use the acknowledged animation path so a first-ever move seeds and
         // displays the session cursor just as reliably as a coordinate click.
-        reveal_pointer_action_for(&self.state, &cursor_id, x, y, false).await;
+        reveal_pointer_action_for(&self.state, &cursor_id, x, y, false);
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1}); the user pointer was unchanged."
         ))
@@ -124,12 +125,9 @@ impl Native {
                 .and_then(Result::ok)
         };
         let cursor_id = resolve_cursor_key(call);
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
         if let Some((sx, sy)) = screen {
-            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false).await;
+            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false);
         }
         let moved = format!(
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
@@ -299,7 +297,7 @@ fn window_hover_result(
             "ok": true,
             "hover_delivered": false,
             "code": "hover_unavailable",
-            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, click button=none scope=desktop with dwell_ms (moves the user's pointer)."
+            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, hover with scope=desktop and dwell_ms (moves the user's pointer)."
         }),
         None => json!({"ok": true, "hover_delivered": null}),
     };
@@ -358,7 +356,7 @@ fn x11_hover_result(
                 " [code hover_tooltip_not_shown] Enter, leave and motion reached the app (hover \
                  styles and hover-only controls react), but GTK3 shows a tooltip only for the \
                  user's own pointer, so a hover tooltip cannot appear for this background \
-                 pointer. To read a tooltip, repeat as click {button:\"none\",scope:\"desktop\", x, y, dwell_ms} \
+                 pointer. To read a tooltip, repeat as hover {scope:\"desktop\", x, y, dwell_ms} \
                  (desktop screenshot pixels): it moves the user's real pointer for dwell_ms \
                  and returns the tooltip's pixels.",
             );
@@ -558,16 +556,16 @@ mod window_hover_result_tests {
 mod session_cursor_target_tests {
     use super::super::impl_::ToolState;
     use super::reveal_pointer_action_for;
-    #[tokio::test]
-    async fn pointer_position_survives_an_unavailable_overlay() {
+    #[test]
+    fn pointer_position_survives_an_unavailable_overlay() {
         let state = ToolState::new();
-        reveal_pointer_action_for(&state, "no-renderer", 123.0, 456.0, true).await;
+        reveal_pointer_action_for(&state, "no-renderer", 123.0, 456.0, true);
 
         let cursor = state
             .cursor_registry
             .get("no-renderer")
             .expect("pointer action records its position independently of rendering");
-        assert!(cursor.config.enabled, "input must revive its agent cursor");
-        assert_eq!(cursor.x.zip(cursor.y), Some((123.0, 456.0)));
+        assert!(cursor.enabled, "input must revive its agent cursor");
+        assert_eq!(cursor.position, Some((123.0, 456.0)));
     }
 }

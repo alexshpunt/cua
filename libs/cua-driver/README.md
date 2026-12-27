@@ -70,9 +70,9 @@ runtime-neutral agent boundary.
 
 ### Embedded Wayland sessions
 
-The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
+The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK`, `UMBRIEL_SOCKET` and
 `HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
-enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+on (the default on Hyprland, GNOME, KDE, Sway, niri and the Cua compositors) and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
 `XDG_RUNTIME_DIR` using the display name and the process ID serving
 `WAYLAND_DISPLAY`. An explicit socket takes precedence. Before using niri or
 Hyprland IPC, the driver verifies that the IPC socket and `WAYLAND_DISPLAY`
@@ -137,16 +137,19 @@ The canonical GUI runners execute the complete Rust harness catalog:
 Linux X11/session: scripts/ci/linux/run-rust-e2e.sh
 Linux Sway:        scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux niri:        CUA_E2E_WAYLAND_SESSION=niri scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux GNOME:       CUA_E2E_WAYLAND_SESSION=gnome scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux KDE:         CUA_E2E_WAYLAND_SESSION=kde scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux nested:      scripts/ci/linux/run-rust-e2e-inject.sh
-Linux GNOME/KDE:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
+Linux own login:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
 Linux real Xorg:   scripts/ci/linux/run-rust-e2e-desktop.sh xorg
 Windows:           .\scripts\ci\windows\run-rust-e2e.ps1 -RequireGui
 macOS:             scripts/ci/macos/run-rust-e2e.sh
 ```
 
-The Sway runner creates a controlled stock-wlroots session; Nix owns the Linux
-source/package gate and the optional nested `cua-compositor` session. GNOME,
-KDE, real Xorg, Windows, and macOS use an existing graphical login (Windows:
+The Wayland runner creates a controlled session: stock wlroots, niri, or a
+headless GNOME Shell or KWin. Nix owns the Linux source/package gate and the
+optional nested `cua-compositor` session. The `run-rust-e2e-desktop.sh` runner,
+Windows, and macOS use an existing graphical login (Windows:
 an interactive console or RDP session; macOS: a logged-in session with
 Accessibility and Screen Recording). See
 [`docs/test-harnesses-guide.md`](docs/test-harnesses-guide.md) and, for macOS in
@@ -206,8 +209,6 @@ Muse loads MCP servers at session startup.
 
 Contributor documentation:
 
-- `docs/cursor-themes.md` documents the default semantic cursor and custom
-  dotLottie authoring contract.
 - `docs/test-matrix.md` maps unit and canonical harness E2E suites.
 - `docs/action-support.md` is the empirical platform behavior ledger.
 - `docs/test-harnesses-guide.md` explains fixture and runner ownership.

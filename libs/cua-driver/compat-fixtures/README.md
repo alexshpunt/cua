@@ -35,8 +35,8 @@ freeze that method. Current language tests cover the new signatures and typed
 native-window discovery and observation.
 
 Contract 0.10 replaces the screen-size and pointer reads with
-`get_desktop_state(metadata_only="display" | "pointer")`, pointer motion with
-`click(button="none")`, and shortcut chords with `press_key` and `modifiers`.
+`get_desktop_state(metadata_only="display" | "pointer")` and shortcut chords
+with `press_key` and `modifiers`. Contract 0.12 moves the pointer with `hover`.
 Use `set_agent_cursor` to patch settings on a named session and
 `get_agent_cursor_state` to read them. The package fixtures track the
 replacement methods and types. The baseline applications are unchanged.
@@ -46,6 +46,14 @@ The released `cua-driver-rs-v0.28.2` UniFFI wire order is also frozen:
 appended as ordinal 3. `GetWindowStateInput.max_image_dimension` is appended to
 the existing record fields. Future UniFFI enum variants and record fields must
 remain append-only unless an explicit compatibility decision says otherwise.
+
+The agent cursor has one built-in look and one glide. The `motion` and `theme`
+fields of `SetAgentCursorInput`, `cursor_motion` and `cursor_theme` of
+`StartSessionInput`, the matching output fields and types, and the cursor motion
+planner (`CursorTrajectory`, `plan_cursor_move` and related items) are removed
+from the contract and both SDKs. Their records are encoded without the removed
+fields, so upgrade the bindings and the native library together. The TypeScript
+fixture drops `CursorTrajectoryLike`; no baseline application used these items.
 
 RFC 2549 independently accepts one additive CLI change: `cua-driver mcp
 --direct`. Bare MCP behavior remains platform-defined (direct on Windows and

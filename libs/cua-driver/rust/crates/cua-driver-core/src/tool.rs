@@ -444,15 +444,9 @@ impl ToolDef {
         let input_schema = advertised_runtime_input_schema(&self.name, &self.input_schema);
         let caps = advertised_capabilities_for(&self.name, &input_schema);
         let risk = crate::authorization::risk_metadata_json(&self.name);
-        // Tools that most often need a guide point at `get_guide`, so an agent
-        // that never reads the skill still learns where the guidance lives.
-        let description = match crate::guide::description_hint(&self.name) {
-            Some(hint) => format!("{} {hint}", self.description),
-            None => self.description.clone(),
-        };
         let mut entry = serde_json::json!({
             "name": self.name,
-            "description": description,
+            "description": self.description,
             "inputSchema": input_schema,
             "annotations": {
                 "readOnlyHint": self.read_only,
@@ -483,7 +477,7 @@ impl ToolDef {
 /// The argument names absent from the tool's advertised closed schema, as one
 /// refusal message that also lists the accepted names, so the caller can fix
 /// every name in one retry instead of guessing one at a time.
-fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
+pub(crate) fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
     let schema = advertised_runtime_input_schema(&def.name, &def.input_schema);
     if schema["additionalProperties"] != false {
         return None;
@@ -498,7 +492,7 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
     if unknown.is_empty() {
         return None;
     }
-    // A direct action named by role/name: that targeting lives in run_steps.
+    // Actions take tokens or pixels, so a target given by name needs a read.
     const NAME_TARGET: &[&str] = &["role", "name", "label", "app", "window", "nth"];
     let name_targeted = crate::batch_tools::BATCHABLE_TOOLS.contains(&def.name.as_str())
         && unknown.iter().all(|name| NAME_TARGET.contains(name));
@@ -517,13 +511,10 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
         "arguments"
     };
     let hint = if name_targeted {
-        format!(
-            ". To target by role/name/app/window, send the same arguments as one run_steps \
-             step: run_steps {{\"steps\":[{{\"{}\": {{...}}}}]}}",
-            def.name
-        )
+        ". Actions do not look targets up: find the window with list_windows, read it with \
+         get_window_state (`query` narrows by name) and pass the row's element_token"
     } else {
-        String::new()
+        ""
     };
     Some(format!(
         "{noun} {}; accepted: {}{hint}",
@@ -537,9 +528,6 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
 /// validation, so a batch step accepts what a direct call accepts. `Err` is a
 /// refusal detail for an alias that cannot be translated.
 pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> Result<(), String> {
-    if tool_name == "drag" && args.get("button").and_then(Value::as_str) == Some("none") {
-        return Err("drag requires a mouse button".into());
-    }
     if cfg!(target_os = "linux") && tool_name == "set_value" {
         if let Some(value @ Value::Number(_)) = args.get_mut("value") {
             *value = Value::String(value.to_string());
@@ -812,7 +800,7 @@ fn normalize_scroll_args(tool_name: &str, args: &mut Value) -> Result<(), String
             return Err(
                 "dx and dy are both 0, so there is nothing to scroll. Pass direction \
                  (up, down, left or right) and amount (wheel notches). To hover without \
-                 scrolling, use click with button=none."
+                 scrolling, use hover."
                     .to_owned(),
             )
         }
@@ -886,12 +874,6 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
     schema
 }
 
-/// `~/.cua-driver/config.json` key that turns `run_script` off when `true`.
-pub const DISABLE_CONFIG_KEY: &str = "disable_run_script";
-/// Legacy `~/.cua-driver/config.json` key. `false` turns `run_script` off;
-/// `true` changes nothing.
-pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
-
 /// Centralised tool name → capability tokens map. Lookup is by name so
 /// platform-specific tool modules don't have to declare their own
 /// capabilities — keeps the additive-only contract tight and avoids
@@ -928,11 +910,10 @@ pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
 /// - `session.lifecycle.start`, `session.lifecycle.read`,
 ///   `session.lifecycle.list`, `session.lifecycle.end`
 /// - `agent_cursor.move`, `agent_cursor.set_enabled`,
-///   `agent_cursor.set_motion`, `agent_cursor.set_theme`,
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `browser.state`, `browser.prepare`, `browser.cdp`
-/// - `driver.update_check`, `driver.guide`, `driver.probe`
+/// - `driver.update_check`, `driver.probe`
 ///
 /// Tools with no entry get `[]` — that's fine, it just means
 /// downstream consumers fall back to matching by tool name for them.
@@ -1001,8 +982,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "stop_recording" => &["recording.stop"],
         "get_recording_state" => &["recording.state"],
         "run_steps" => &["input.batch"],
-        "run_script" => &["input.script"],
-        "install_extension" => &["extension.install"],
 
         // ── browser-tool v1 (exact-or-refused CDP surface) ───────────
         // Additive tokens; see `crate::browser` for semantics. The
@@ -1015,7 +994,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
 
         // ── driver self-service ──────────────────────────────────────
         "check_for_update" => &["driver.update_check"],
-        "get_guide" => &["driver.guide"],
         "probe" => &["driver.probe"],
 
         // ── unsupported_platform stub & anything else ────────────────
@@ -1531,7 +1509,7 @@ impl ToolRegistry {
     }
 
     /// Share the platform's reads, so dispatch can check a `ui_tree_revision`
-    /// and `run_steps` can tell a token's window and what its row was.
+    /// and `run_steps` can tell a token's window.
     pub fn set_observations<S: SnapshotPayload>(&mut self, store: Arc<Observations<S>>) {
         self.observations = store;
     }
@@ -1733,9 +1711,6 @@ impl ToolRegistry {
     /// Register the platform-independent session lifecycle tools.
     pub fn register_session_tools(&mut self) {
         crate::session_tools::register(self);
-        self.register_handler(crate::guide::def(), |args| {
-            std::future::ready(crate::guide::get_guide(args))
-        });
         self.register_batch_tools();
     }
 
@@ -1745,21 +1720,6 @@ impl ToolRegistry {
     /// registry handle.
     fn register_batch_tools(&mut self) {
         crate::batch_tools::register(self);
-        // On by default; the operator can turn it off (see script_tool).
-        #[cfg(feature = "script")]
-        match crate::script_tool::disabled_by() {
-            None => self.register_script_tool(),
-            Some(setting) => tracing::debug!("run_script not offered: turned off by {setting}"),
-        }
-        #[cfg(not(feature = "script"))]
-        tracing::debug!("run_script not offered: built without the `script` engine feature");
-    }
-
-    /// Register the `run_script` tool, which, like
-    /// `run_steps`, re-enters this registry for every driver call.
-    #[cfg(feature = "script")]
-    pub fn register_script_tool(&mut self) {
-        crate::script_tool::register(self);
     }
 
     pub fn register_perception_tool(
@@ -2059,9 +2019,7 @@ impl ToolRegistry {
             .await
     }
 
-    /// The canonical native dispatch boundary. Every refusal and every
-    /// unconfirmed action leaves it with a `hint` (and a `next_call` when one
-    /// exists); see [`crate::recovery_hint`].
+    /// The canonical native dispatch boundary.
     async fn invoke_authorized(
         &self,
         name: &str,
@@ -2073,16 +2031,6 @@ impl ToolRegistry {
         // integer every reader below expects (#5617).
         let mut args = args;
         cua_driver_contract::window_id::normalize_window_id_args(&mut args);
-        let seed = crate::recovery_hint::Seed::from_args(&args);
-        let nudge_args = serde_json::json!({
-            "pid": args.get("pid"),
-            "window_id": args.get("window_id"),
-        });
-        let session = args
-            .get("session")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let in_batch = crate::pacing::in_batch();
         let wait = crate::desktop_state::Dispatch::current().action_wait(name, &args);
         // Nested SDK plans can reenter this path. Keep a single copy of
         // the registry future off the native executor's stack.
@@ -2091,7 +2039,7 @@ impl ToolRegistry {
                 Ok(wait) => {
                     crate::post_action_wait::scope(
                         wait,
-                        self.invoke_authorized_unannotated(name, args, context, evidence),
+                        self.invoke_scoped(name, args, context, evidence),
                     )
                     .await
                 }
@@ -2104,20 +2052,16 @@ impl ToolRegistry {
             }
             result
         });
-        let mut result =
-            if is_physical_desktop_action(name) || matches!(name, "run_steps" | "run_script") {
-                crate::desktop_state::request(invoke)
-                    .await
-                    .unwrap_or_else(|error| ToolResult::error(error.to_string()))
-            } else {
-                invoke.await
-            };
-        crate::recovery_hint::annotate(name, &seed, &mut result);
-        crate::batch_nudge::annotate(name, session.as_deref(), in_batch, &nudge_args, &mut result);
-        result
+        if is_physical_desktop_action(name) || name == "run_steps" {
+            crate::desktop_state::request(invoke)
+                .await
+                .unwrap_or_else(|error| ToolResult::error(error.to_string()))
+        } else {
+            invoke.await
+        }
     }
 
-    async fn invoke_authorized_unannotated(
+    async fn invoke_scoped(
         &self,
         name: &str,
         mut args: Value,
@@ -2189,7 +2133,7 @@ impl ToolRegistry {
             context,
             evidence.internal_browser_view,
         ) {
-            return permission_denied_result(error.to_string());
+            return permission_denied_result(format!("{error}. {PERMISSION_ADVICE}"));
         }
 
         let mut public_args = args.clone();
@@ -2253,7 +2197,7 @@ impl ToolRegistry {
         {
             return protected_refusal(
                 "foreign_process_termination_denied",
-                "standard mode may terminate only a process proven to have been launched by this Cua runtime with this call's session label, or with none when this call has none",
+                "standard mode may terminate only a process proven to have been launched by this Cua runtime with this call's session label, or with none when this call has none. If you launched it, retry with the session label launch_app used; otherwise quit the app from its own menu or ask the user",
             );
         }
         if runtime_proves_driver_owned {
@@ -2274,22 +2218,8 @@ impl ToolRegistry {
         {
             return protected_refusal(
                 "os_permission_prompt_requires_trusted_host",
-                "operating-system permission prompts must be initiated by a trusted host outside the agent tool path; call check_permissions with prompt=false to inspect state",
+                "operating-system permission prompts must be initiated by a trusted host outside the agent tool path; call check_permissions with prompt=false to see what is missing, then ask the user to grant it",
             );
-        }
-
-        if let Some(key) = [DISABLE_CONFIG_KEY, LEGACY_CONFIG_KEY]
-            .into_iter()
-            .find(|key| name == "set_config" && args.get(key).is_some())
-        {
-            return ToolResult::error(format!(
-                "config key '{key}' is set by whoever runs cua-driver, in \
-                 ~/.cua-driver/config.json or the environment, not through set_config"
-            ))
-            .with_structured(serde_json::json!({
-                "code": "config_key_operator_only",
-                "key": key,
-            }));
         }
 
         if let Some(detail) = unknown_argument {
@@ -2523,7 +2453,6 @@ impl ToolRegistry {
                     | "stop_recording"
                     | "get_recording_state"
                     | "run_steps"
-                    | "run_script"
                     | "start_session"
                     | "end_session"
             );
@@ -3117,15 +3046,6 @@ impl ToolRegistry {
                         .to_owned(),
                 )
             }
-            "install_extension" if args.get("confirm").and_then(Value::as_bool) == Some(true) => (
-                serde_json::json!({
-                    "kind": "extension_install",
-                    "extension": "perception",
-                    "direction": "local_catalog_to_driver",
-                }),
-                "Allow Cua to install the reviewed perception extension into the Driver home"
-                    .to_owned(),
-            ),
             _ => {
                 return Err(protected_scope_refusal(
                     "the file-transfer operation has no reviewed exact scope",
@@ -3588,12 +3508,7 @@ fn platform_args(
 fn session_requiring_tool(tool_name: &str) -> bool {
     !matches!(
         tool_name,
-        "check_permissions"
-            | "health_report"
-            | "get_guide"
-            | "get_session"
-            | "list_sessions"
-            | "end_session"
+        "check_permissions" | "health_report" | "get_session" | "list_sessions" | "end_session"
     )
 }
 
@@ -3873,7 +3788,7 @@ mod runtime_isolation_tests {
             self.last_args.lock().unwrap().replace(args.clone());
             let result = crate::protocol::ToolResult::text("operation ran");
             // Hover producers attach their own record.
-            if self.def.name == "click" && args["button"] == "none" {
+            if self.def.name == "hover" {
                 return result.with_action_record(
                     crate::action_record::ActionExecutionRecord::cursor_move(
                         crate::action_record::ActionTransport::MacosCgEventHid,
@@ -4390,6 +4305,7 @@ resources:
     #[cfg(feature = "yaml")]
     #[tokio::test]
     async fn manifest_launch_reaches_the_platform_only_for_launchable_apps() {
+        use super::PERMISSION_ADVICE;
         const MANIFEST: &str = "version: 3\nexpires_after: 1h\nidle_timeout: 30m\nresources:\n  apps:\n    - bundle_id: com.apple.TextEdit\n      launch: true\n    - bundle_id: com.apple.Preview\n      launch: false\nallow:\n  tools: [launch_app]\n";
         // A loaded manifest narrows every mode, so the launch grant applies to
         // standard and unrestricted runtimes as well as bounded ones.
@@ -4424,8 +4340,8 @@ resources:
                     let structured = result.structured_content.unwrap();
                     assert_eq!(structured["refusal"]["code"], "permission_denied");
                     let expected = format!(
-                        "Permission denied: launch_app bundle_id '{bundle_id}' {}",
-                        "is outside the capability manifest"
+                        "Permission denied: launch_app bundle_id '{bundle_id}' is outside the \
+                         capability manifest. {PERMISSION_ADVICE}"
                     );
                     assert_eq!(structured["refusal"]["message"], expected, "{mode:?}");
                 }
@@ -5645,9 +5561,6 @@ resources:
                     standard_context(),
                 )
                 .await;
-            if SKIP_SUPPORTED {
-                assert!(result.structured_content.as_ref().unwrap()["hint"].is_string());
-            }
             assert_eq!(refusal_code(result), "invalid_arguments", "{value}");
         }
         assert_eq!(
@@ -5709,15 +5622,12 @@ resources:
                     .invoke_with_context(tool, args, standard_context())
                     .await;
                 assert_eq!(result.is_error, Some(true));
-                let mut structured = result.structured_content.expect("structured refusal");
-                // The refusal also carries a recovery hint (see `recovery_hint`).
-                let hint = structured
-                    .as_object_mut()
-                    .and_then(|object| object.remove("hint"))
-                    .expect("a desktop background refusal carries a hint");
-                assert!(hint
-                    .as_str()
-                    .is_some_and(|hint| hint.contains("target {kind:\"window\"")));
+                assert!(matches!(
+                    &result.content[0],
+                    Content::Text { text, .. }
+                        if text.starts_with(reason) && text.contains("target {kind:\"window\"")
+                ));
+                let structured = result.structured_content.expect("structured refusal");
                 assert_eq!(
                     structured,
                     serde_json::json!({
@@ -6624,19 +6534,6 @@ resources:
             )
             .await;
         assert_eq!(unknown.is_error, Some(true));
-        for key in ["disable_run_script", "experimental_script"] {
-            for args in [
-                serde_json::json!({"key": key, "value": true}),
-                serde_json::json!({key: true}),
-            ] {
-                let refused = registry
-                    .invoke_with_context("set_config", args.clone(), context.clone())
-                    .await;
-                let structured = refused.structured_content.unwrap();
-                assert_eq!(structured["code"], "config_key_operator_only", "{args}");
-                assert_eq!(structured["key"], key, "{args}");
-            }
-        }
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
     }
@@ -6777,29 +6674,9 @@ resources:
         let object = structured.as_object().expect("ActionResult is an object");
         assert_eq!(
             object.keys().map(String::as_str).collect::<Vec<_>>(),
-            [
-                "delivery",
-                "effect",
-                "hint",
-                "next_call",
-                "route",
-                "summary"
-            ]
+            ["delivery", "effect", "route", "summary"]
         );
         assert_eq!(structured["effect"], "unverifiable");
-        // An unconfirmed click says what to read next, built from the request.
-        assert_eq!(
-            structured["next_call"],
-            serde_json::json!({
-                "tool": "get_window_state",
-                "arguments": {
-                    "pid": 42,
-                    "window_id": 7,
-                    "session": "projection",
-                    "since": "latest",
-                },
-            })
-        );
         assert_eq!(structured["delivery"]["mode"], "unknown");
         // The producer's text travels inside the closed contract for clients
         // that surface only structuredContent.
@@ -7436,6 +7313,11 @@ resources:
     }
 }
 
+/// What to do about a call the session's permission rules, or the user,
+/// refused. Another route to the same effect is not a recovery.
+const PERMISSION_ADVICE: &str = "Do not retry or work around it: tell the user what was refused, \
+     and ask them to allow it if the task needs it";
+
 fn permission_denied_result(message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(serde_json::json!({
         "status": "refused",
@@ -7447,6 +7329,10 @@ fn permission_denied_result(message: String) -> ToolResult {
 }
 
 fn protected_consent_refusal(error: crate::consent::ConsentError) -> ToolResult {
+    let message = match &error {
+        crate::consent::ConsentError::ProtectedScope(error) => error.to_string(),
+        error => format!("{error}. {PERMISSION_ADVICE}"),
+    };
     let code = match &error {
         crate::consent::ConsentError::Unavailable => "authorization_required",
         crate::consent::ConsentError::Declined => "authorization_declined",
@@ -7459,7 +7345,6 @@ fn protected_consent_refusal(error: crate::consent::ConsentError) -> ToolResult 
         }
         crate::consent::ConsentError::BoundedResource(_) => "bounded_resource_outside_manifest",
     };
-    let message = error.to_string();
     ToolResult::error(message.clone()).with_structured(serde_json::json!({
         "status": "refused",
         "refusal": {
@@ -7703,6 +7588,7 @@ mod capability_tests {
     const TOOLS_REQUIRING_CAPABILITIES: &[&str] = &[
         // pointer
         "click",
+        "hover",
         "drag",
         "scroll",
         "parallel_mouse_drag",
@@ -7738,10 +7624,8 @@ mod capability_tests {
         "start_recording",
         "stop_recording",
         "get_recording_state",
-        "install_extension",
         // misc
         "check_for_update",
-        "get_guide",
         "probe",
         // Browser binding and CDP
         "get_browser_state",
@@ -7810,15 +7694,12 @@ mod capability_tests {
         // agent cursor
         "agent_cursor.move",
         "agent_cursor.set_enabled",
-        "agent_cursor.set_motion",
-        "agent_cursor.set_theme",
         "agent_cursor.set_badge",
         "agent_cursor.state",
         // recording
         "recording.start",
         "recording.stop",
         "recording.state",
-        "extension.install",
         "visual.regions.parse",
         // Browser binding and CDP
         "browser.state",
@@ -8106,13 +7987,7 @@ mod capability_tests {
         // Keys old consumers (Swift Hermes, the .NET driver, etc.)
         // already read — must still be present.
         assert_eq!(entry["name"], "click");
-        // `click` also carries the one-line batching pointer.
-        let description = entry["description"].as_str().unwrap();
-        assert!(
-            description.starts_with("Click an element."),
-            "{description}"
-        );
-        assert!(description.contains("run_steps"), "{description}");
+        assert_eq!(entry["description"], "Click an element.");
         assert!(entry["inputSchema"].is_object());
         assert_eq!(entry["annotations"]["readOnlyHint"], false);
         assert_eq!(entry["annotations"]["destructiveHint"], true);
@@ -8202,9 +8077,9 @@ mod capability_tests {
 
     #[test]
     fn typed_non_action_tools_advertise_outputs_without_inventing_runtime_schemas() {
-        let verify = ToolDef {
-            name: "verify_state".into(),
-            description: "Verify.".into(),
+        let typed = ToolDef {
+            name: "get_desktop_state".into(),
+            description: "Capture.".into(),
             input_schema: serde_json::json!({"type":"object","properties":{}}),
             read_only: true,
             destructive: false,
@@ -8212,7 +8087,7 @@ mod capability_tests {
             open_world: false,
         }
         .to_list_entry();
-        assert!(verify["outputSchema"].is_object());
+        assert!(typed["outputSchema"].is_object());
 
         let runtime_only = ToolDef {
             name: "runtime_only_probe".into(),
@@ -8320,7 +8195,7 @@ mod argument_shape_tests {
     }
 
     #[test]
-    fn a_direct_action_named_by_role_points_to_run_steps() {
+    fn an_action_named_by_role_points_to_a_read_and_its_token() {
         let click = ToolDef {
             name: "click".into(),
             description: String::new(),
@@ -8332,9 +8207,9 @@ mod argument_shape_tests {
         };
         let detail =
             unknown_argument(&click, &json!({"pid": 1, "role": "button", "name": "OK"})).unwrap();
-        assert!(detail.contains("one run_steps step"), "{detail}");
+        assert!(detail.contains("pass the row's element_token"), "{detail}");
         let other = unknown_argument(&click, &json!({"pid": 1, "bogus": 1})).unwrap();
-        assert!(!other.contains("run_steps"), "{other}");
+        assert!(!other.contains("element_token"), "{other}");
     }
 
     #[test]
@@ -8452,17 +8327,7 @@ mod argument_shape_tests {
 
     #[test]
     fn set_config_key_value_alias_matches_the_direct_field_for_every_key() {
-        for key in [
-            "max_image_dimension",
-            "cursor.motion",
-            "cursor.motion.style",
-            "cursor.motion.timing",
-            "cursor.motion.effects.trail",
-            "cursor.motion.effects.glow",
-            "cursor.motion.effects.magnet",
-            "cursor.motion.effects.ripple",
-            "cursor.motion.effects.squish",
-        ] {
+        for key in ["max_image_dimension", "cursor.badges"] {
             let mut aliased = json!({"key": key, "value": "default"});
             normalize_argument_aliases("set_config", &mut aliased).unwrap();
             assert_eq!(aliased, json!({key: "default"}), "{key}");

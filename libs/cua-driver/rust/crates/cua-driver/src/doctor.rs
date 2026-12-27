@@ -25,8 +25,7 @@
 //!   XWayland, or the opted-in native Wayland backend), top-level window
 //!   enumeration over that route, AT-SPI bus availability hint.
 //! - **macOS**: existing legacy-cleanup steps (LaunchAgent plist + update
-//!   script), plus a hint to run `cua-driver diagnose` for a full
-//!   TCC / cdhash / install layout dump.
+//!   script), plus where to read the permission state.
 
 use std::path::{Path, PathBuf};
 
@@ -472,7 +471,7 @@ fn wait_for_child(
 fn append_platform_probes(report: &mut Report) {
     // Classify the session the way the driver routes it, not from the raw
     // variables alone: a Wayland session takes the X11 routes through
-    // XWayland unless the native backend is opted in.
+    // XWayland while the native backend is off.
     let desktop = platform_linux::desktop::desktop();
     let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
@@ -559,10 +558,10 @@ fn display_server_probe(
             "display server",
             "neither DISPLAY nor WAYLAND_DISPLAY set — window-driving tools will fail",
         )
-        .with_detail(format!(
-            "run from an interactive desktop session (X11, or Wayland with XWayland or \
-             {ENABLE_WAYLAND_ENV}=1) or set DISPLAY explicitly."
-        )),
+        .with_detail(
+            "run from an interactive X11 or Wayland desktop session, or set DISPLAY or \
+             WAYLAND_DISPLAY explicitly.",
+        ),
         (Desktop::X11, Some(d)) => Probe::ok("display server", format!("X11 (DISPLAY={d})")),
         (Desktop::XWayland(_), Some(d)) => Probe::ok(
             "display server",
@@ -570,8 +569,8 @@ fn display_server_probe(
         )
         .with_detail(format!(
             "Window discovery, capture and input take the X11 routes through XWayland \
-             and reach only X11 clients. Set {ENABLE_WAYLAND_ENV}=1 for the experimental \
-             native Wayland backend."
+             and reach only X11 clients. Set {ENABLE_WAYLAND_ENV}=1 for the native \
+             Wayland backend."
         )),
         (Desktop::XWayland(_), None) => Probe::warn(
             "display server",
@@ -580,21 +579,20 @@ fn display_server_probe(
         .with_detail(format!(
             "Without the native backend, window discovery, capture and input take the X11 \
              routes, which need XWayland. Start your session with XWayland enabled, or set \
-             {ENABLE_WAYLAND_ENV}=1 for the experimental native Wayland backend."
+             {ENABLE_WAYLAND_ENV}=1 for the native Wayland backend."
         )),
         (Desktop::Wayland(_), display) => Probe::ok(
             "display server",
             match display {
-                Some(d) => format!(
-                    "native Wayland (WAYLAND_DISPLAY={w}, {ENABLE_WAYLAND_ENV} set; DISPLAY={d})"
-                ),
-                None => format!("native Wayland (WAYLAND_DISPLAY={w}, {ENABLE_WAYLAND_ENV} set)"),
+                Some(d) => format!("native Wayland (WAYLAND_DISPLAY={w}, DISPLAY={d})"),
+                None => format!("native Wayland (WAYLAND_DISPLAY={w})"),
             },
         )
-        .with_detail(
+        .with_detail(format!(
             "The health_report tool's wayland_backend check lists the compositor \
-             protocols the native backend can use.",
-        ),
+             protocols the native backend can use. Set {ENABLE_WAYLAND_ENV}=0 for the X11 \
+             routes instead."
+        )),
     }
 }
 
@@ -1002,8 +1000,8 @@ fn append_legacy_cleanup_probes(report: &mut Report, legacy_plist: &Path, legacy
     }
 
     report.push(Probe::ok(
-        "TCC + cdhash report",
-        "for a full bundle / signature / TCC dump, run `cua-driver diagnose`",
+        "permissions",
+        "run `cua-driver permissions status` for Accessibility and Screen Recording access",
     ));
 }
 
@@ -1490,14 +1488,23 @@ pub fn run(fix: bool) -> Report {
     report
 }
 
-/// macOS: other copies of the app that macOS can launch instead of the
-/// installed one, and permission rows tied to another path or version.
+/// macOS: symlinked app-bundle check, other copies of the app that macOS can
+/// launch instead of the installed one, and permission rows (system and user
+/// TCC databases) tied to another path or version.
 #[cfg(target_os = "macos")]
 fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
     use crate::duplicate_copies as copies;
 
     let active = PathBuf::from(crate::bundle::app_bundle_path());
+    let app_name = crate::bundle::app_name();
+    let cli_name = crate::bundle::cli_name();
     let bundle_id = crate::bundle::bundle_id();
+
+    let current_exe = std::env::current_exe().ok();
+    for probe in copies::app_bundle_probes(&active, current_exe.as_deref(), app_name, cli_name) {
+        report.push(probe);
+    }
+
     let (registered, indexed_only): (Vec<_>, Vec<_>) =
         copies::discover(&active, bundle_id, &copies::run_program)
             .into_iter()
@@ -1515,7 +1522,7 @@ fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
     };
     report.push(copies::duplicate_probe(
         &active,
-        crate::bundle::app_name(),
+        app_name,
         &registered,
         &indexed_only,
         fixed
@@ -1523,16 +1530,14 @@ fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
             .map(|(outcomes, remaining)| (outcomes.as_slice(), remaining.as_slice())),
     ));
 
-    let executable = active
-        .join("Contents/MacOS")
-        .join(crate::bundle::cli_name());
-    let rows = crate::bundle::app_paths()
-        .user_home
-        .ok_or_else(|| "HOME is not set".to_owned())
-        .and_then(|home| copies::read_tcc_rows(&home, &copies::run_program));
-    report.push(copies::permission_row_probe(&executable, rows, |bundle| {
-        copies::bundle_version_of(bundle, &copies::run_program)
-    }));
+    let executable = active.join("Contents/MacOS").join(cli_name);
+    let user_home = crate::bundle::app_paths().user_home;
+    let tcc_checks = copies::read_tcc_databases(user_home.as_deref(), &copies::run_program_result);
+    report.push(copies::permission_row_probe(
+        &executable,
+        &tcc_checks,
+        |bundle| copies::bundle_version_of(bundle, &copies::run_program),
+    ));
 }
 
 /// The cross-platform probes over explicit host inputs, then `platform`'s.
@@ -1635,7 +1640,7 @@ mod tests {
         );
         assert!(detail(&xwayland).contains(&opt_in), "{xwayland:?}");
 
-        // Without the opt-in, a Wayland-only session has no route: it needs
+        // With the backend off, a Wayland-only session has no route: it needs
         // XWayland or the native backend, and the warning names both.
         let wayland_only = display_server_probe(
             Desktop::XWayland(Compositor::Other),
@@ -1653,16 +1658,15 @@ mod tests {
         );
         assert!(detail(&wayland_only).contains(&opt_in), "{wayland_only:?}");
 
-        // With the opt-in, the native backend is the route: no XWayland
-        // needed, with or without a DISPLAY beside it.
+        // With the backend on, it is the route: no XWayland needed, with or
+        // without a DISPLAY beside it. The detail names the way back.
+        let opt_out = format!("{ENABLE_WAYLAND_ENV}=0");
         let native =
             display_server_probe(Desktop::Wayland(Compositor::Other), None, Some("wayland-1"));
         assert_eq!(native.status, Status::Ok);
-        assert_eq!(
-            native.message,
-            format!("native Wayland (WAYLAND_DISPLAY=wayland-1, {ENABLE_WAYLAND_ENV} set)")
-        );
+        assert_eq!(native.message, "native Wayland (WAYLAND_DISPLAY=wayland-1)");
         assert!(!detail(&native).contains("XWayland"), "{native:?}");
+        assert!(detail(&native).contains(&opt_out), "{native:?}");
         let hybrid = display_server_probe(
             Desktop::Wayland(Compositor::Hyprland),
             Some(":1"),
@@ -1671,9 +1675,7 @@ mod tests {
         assert_eq!(hybrid.status, Status::Ok);
         assert_eq!(
             hybrid.message,
-            format!(
-                "native Wayland (WAYLAND_DISPLAY=wayland-1, {ENABLE_WAYLAND_ENV} set; DISPLAY=:1)"
-            )
+            "native Wayland (WAYLAND_DISPLAY=wayland-1, DISPLAY=:1)"
         );
     }
 
@@ -1765,11 +1767,7 @@ mod tests {
         let labels: Vec<_> = report.probes.iter().map(|p| p.label.as_str()).collect();
         assert_eq!(
             labels,
-            [
-                "legacy LaunchAgent",
-                "legacy update script",
-                "TCC + cdhash report"
-            ]
+            ["legacy LaunchAgent", "legacy update script", "permissions"]
         );
         assert_eq!(report.probes[0].message, "not present");
         assert!(report.probes[1].message.starts_with("removed stale "));

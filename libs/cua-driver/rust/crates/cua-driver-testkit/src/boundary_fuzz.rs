@@ -28,9 +28,9 @@
 use arbitrary::Unstructured;
 use cua_driver_contract::{
     ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, InvokeMenuInput,
+    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, HoverInput, InvokeMenuInput,
     ListSessionsInput, PressKeyInput, ScrollInput, SetAgentCursorInput, SetWindowFrameInput,
-    StartSessionInput, ToolInput, TypeTextInput, VerifyStateInput,
+    StartSessionInput, ToolInput, TypeTextInput,
 };
 use cua_driver_core::authorization::PermissionMode;
 use cua_driver_core::protocol::{Request, Response, ToolResult};
@@ -479,13 +479,13 @@ typed_inputs!(
     SetWindowFrameInput,
     InvokeMenuInput,
     ClickInput,
+    HoverInput,
     DragInput,
     ScrollInput,
     TypeTextInput,
     ClipboardReadInput,
     ClipboardWriteInput,
     PressKeyInput,
-    VerifyStateInput,
 );
 
 /// Raw bytes as JSON text offered to every typed contract input.

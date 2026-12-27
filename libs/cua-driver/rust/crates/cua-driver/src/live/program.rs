@@ -255,7 +255,7 @@ impl Action {
         }
     }
 
-    fn control(&self) -> Option<&Control> {
+    pub fn control(&self) -> Option<&Control> {
         match self {
             Self::Click(control)
             | Self::DoubleClick(control)
@@ -487,7 +487,7 @@ impl View {
             let step = match action {
                 Action::Expect(text) => {
                     ensure!(!text.trim().is_empty(), "empty expectation");
-                    json!({"expect":{"text":text,"timeout_ms":1500}})
+                    json!({"expect":text})
                 }
                 Action::Click(c) | Action::DoubleClick(c) | Action::RightClick(c) => {
                     let mut args = self.target(c)?;
@@ -549,11 +549,7 @@ impl View {
                     args["text"] = json!(text);
                     json!({"type_text":args})
                 }
-                Action::Hover(p) => {
-                    let mut args = self.hover(*p, desktop)?;
-                    args["button"] = json!("none");
-                    json!({"click":args})
-                }
+                Action::Hover(p) => json!({"hover":self.hover(*p, desktop)?}),
                 Action::Drag([x, y, u, v]) => {
                     self.point([*x, *y])?;
                     self.point([*u, *v])?;
@@ -938,7 +934,7 @@ mod tests {
                 json!({"type_text":{"x":12,"y":9,"text":"Ada"}}),
                 json!({"click":{"name":"0"}}),
                 json!({"click":{"name":"Save"}}),
-                json!({"expect":{"text":"Saved","timeout_ms":1500}}),
+                json!({"expect":"Saved"}),
             ]
         );
     }
@@ -1120,10 +1116,10 @@ mod tests {
         .unwrap();
         let steps = current.compile(&turn, false, Some(&desktop)).unwrap();
         let scale = if cfg!(target_os = "macos") { 2 } else { 1 };
-        assert_eq!(steps[0]["click"]["x"], 160 * scale);
-        assert_eq!(steps[0]["click"]["y"], 80 * scale);
+        assert_eq!(steps[0]["hover"]["x"], 160 * scale);
+        assert_eq!(steps[0]["hover"]["y"], 80 * scale);
         assert_eq!(
-            steps[0]["click"]["target"],
+            steps[0]["hover"]["target"],
             json!({"kind":"desktop","display_id":"primary"})
         );
     }
@@ -1177,7 +1173,7 @@ mod tests {
         } else {
             assert_eq!(
                 result.unwrap()[1],
-                json!({"click":{"button":"none","x":4,"y":5,"target":{"kind":"window","pid":42,"window_id":9}}})
+                json!({"hover":{"x":4,"y":5,"target":{"kind":"window","pid":42,"window_id":9}}})
             );
         }
     }

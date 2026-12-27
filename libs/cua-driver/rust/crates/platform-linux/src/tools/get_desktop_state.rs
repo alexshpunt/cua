@@ -1,33 +1,37 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_core::image_utils::ScreenshotEncoding;
 use cua_driver_core::os_backend::DesktopImage;
 use cua_driver_core::protocol::ToolResult;
+use cursor_overlay::capture_exclusion::{AgentOverlayCapture, ResidualCheck};
 use serde_json::{json, Value};
 
 use super::impl_::{
     normalize_desktop_capture_for_action_frame, window_record_json, x11_screen_size,
 };
 
-fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopImage> {
+fn capture_display(
+    max_image_dimension: Option<u32>,
+    encoding: ScreenshotEncoding,
+) -> anyhow::Result<DesktopImage> {
     use crate::routes::Backend;
     let layout = crate::wayland::desktop_layout()?;
     let ((image, coverage), overlay_capture) =
         cursor_overlay::capture_exclusion::capture_excluding_overlays(
             &crate::overlay_capture::OverlayExcluder,
-            |hidden| {
-                let (image, coverage) = match &layout {
+            |_| {
+                let capture = match &layout {
                     Some(plan) if plan.composite => (
                         plan.backend.compose_display(&plan.frame)?,
                         crate::capture::DisplayCoverage::Screen,
                     ),
                     _ => crate::desktop::desktop().capture_display()?,
                 };
-                let (image, residual) =
-                    crate::overlay_capture::verify_hidden_image_region(image, Some((0, 0)), hidden);
-                Ok::<_, anyhow::Error>(((image, coverage), residual))
+                Ok::<_, anyhow::Error>((capture, ResidualCheck::Clean))
             },
         )?;
+    let overlay_capture = overlay_report(coverage, overlay_capture);
 
     // A generic Wayland output without a logical layout uses native pixels.
     let (screen_w, screen_h) = match &layout {
@@ -35,12 +39,17 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
         None if crate::wayland::is_wayland() => image.dimensions()?,
         None => x11_screen_size()?,
     };
-    let (png, shot_w, shot_h, mut scale_factor) = normalize_desktop_capture_for_action_frame(
+    let (bytes, shot_w, shot_h, mut scale_factor) = normalize_desktop_capture_for_action_frame(
         image,
         screen_w,
         screen_h,
         max_image_dimension.unwrap_or_default(),
+        encoding,
     )?;
+    // Recheck the lock before returning pixels so display-only reads, JPEGs
+    // (which skip publishing), and `screenshot_out_file` writes (which run
+    // before publishing) cannot deliver a frame across a lock transition.
+    crate::interaction::admit_lock(cua_driver_core::screen_lock::LockScope::Capture, None)?;
     // Which pid owns which window is what the agent needs before its
     // first click; without it the first action guesses `pid: 1`.
     let mut windows = crate::wayland::list_windows_dispatch(None);
@@ -69,7 +78,8 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
     }
     report_coverage(coverage, &mut note, &mut extra);
     Ok(DesktopImage {
-        png,
+        bytes,
+        encoding,
         size: (shot_w, shot_h),
         original: (screen_w, screen_h),
         screen: (screen_w, screen_h),
@@ -85,8 +95,22 @@ impl super::backend::Native {
         &self,
         _session: Option<&str>,
         cap: Option<u32>,
+        encoding: ScreenshotEncoding,
     ) -> Result<DesktopImage, ToolResult> {
-        capture_display(cap).map_err(|e| ToolResult::error(format!("Capture error: {e}")))
+        capture_display(cap, encoding).map_err(|e| ToolResult::error(format!("Capture error: {e}")))
+    }
+}
+
+/// What happened to the agent cursor in a capture whose route may have left the
+/// overlay out by itself, where the driver could not.
+fn overlay_report(
+    coverage: crate::capture::DisplayCoverage,
+    report: AgentOverlayCapture,
+) -> AgentOverlayCapture {
+    if coverage == crate::capture::DisplayCoverage::ScreenWithoutOwnWindows && !report.is_clean() {
+        AgentOverlayCapture::excluded(crate::overlay_capture::KWIN_METHOD)
+    } else {
+        report
     }
 }
 
@@ -96,7 +120,7 @@ fn report_coverage(
     frame_note: &mut String,
     structured: &mut Value,
 ) {
-    if coverage == crate::capture::DisplayCoverage::Screen {
+    if coverage != crate::capture::DisplayCoverage::X11WindowsOnly {
         return;
     }
     frame_note.push_str("; this frame has ");
@@ -272,7 +296,12 @@ mod tests {
     fn only_a_frame_of_x11_windows_is_reported_as_partial() {
         let mut note = String::new();
         let mut structured = json!({});
-        report_coverage(DisplayCoverage::Screen, &mut note, &mut structured);
+        for whole in [
+            DisplayCoverage::Screen,
+            DisplayCoverage::ScreenWithoutOwnWindows,
+        ] {
+            report_coverage(whole, &mut note, &mut structured);
+        }
         assert_eq!(note, "");
         assert_eq!(structured, json!({}));
 
@@ -283,5 +312,19 @@ mod tests {
             "{note}"
         );
         assert_eq!(structured["capture_coverage"], "x11_windows_only");
+    }
+
+    #[test]
+    fn a_capture_without_the_drivers_windows_is_reported_as_free_of_the_overlay() {
+        let shown = || AgentOverlayCapture::not_excluded("drawn by the compositor");
+        let clean = DisplayCoverage::ScreenWithoutOwnWindows;
+        assert_eq!(
+            overlay_report(clean, shown()),
+            AgentOverlayCapture::excluded("kwin_hide_caller_windows")
+        );
+        assert_eq!(overlay_report(DisplayCoverage::Screen, shown()), shown());
+        // No overlay ran, so nothing was left out.
+        let absent = AgentOverlayCapture::not_present;
+        assert_eq!(overlay_report(clean, absent()), absent());
     }
 }

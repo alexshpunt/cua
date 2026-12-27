@@ -11,13 +11,16 @@ pub use cursor::CursorCommand;
 mod input;
 pub use input::{
     desktop_input_result, invalid_pointer_arguments, scale_points, Click, Drag, FocusClick, Hover,
-    Input, Key, Scroll, Text,
+    Input, Key, Scroll, Text, FOCUS_CLICK_SETTLE,
 };
 mod observation;
 mod schema;
 mod window;
 
-pub use apps::{AppList, Applications, Launch, WindowFilter};
+pub use apps::{
+    launched_process_running, AppList, Applications, Launch, WindowFilter, LAUNCH_EXITED,
+    LAUNCH_WITHOUT_WINDOW,
+};
 pub use observation::{append_summary_note, DesktopImage, WindowImage, WindowRead, WindowView};
 pub use window::{menu_refusal, ActivateWindow, FrameReadback, Menu, WindowList};
 
@@ -26,7 +29,7 @@ use crate::{
     call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
     delivery::DeliveryMode,
-    expectation::{ToolObservationProvider, VerifyStateTool},
+    image_utils::ScreenshotEncoding,
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
     security_prompt::PromptInput,
@@ -44,6 +47,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     Click,
+    Hover,
     PressKey,
     TypeText,
     Scroll,
@@ -90,7 +94,14 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     }
     async fn menu(&self, menu: Menu) -> ToolResult;
     const WALK_LIMITS: crate::walk_defaults::WalkLimits;
-    fn capture(&self, session: Option<&str>, cap: Option<u32>) -> Result<DesktopImage, ToolResult>;
+    /// Capture the primary display and encode it as `encoding`.
+    fn capture(
+        &self,
+        session: Option<&str>,
+        cap: Option<u32>,
+        encoding: ScreenshotEncoding,
+    ) -> Result<DesktopImage, ToolResult>;
+    /// Register an actionable PNG desktop capture and return its `capture_id`.
     fn publish_desktop(
         &self,
         call: &Call,
@@ -104,6 +115,12 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     async fn cursor(&self, command: CursorCommand) -> ToolResult;
 
     async fn click(&self, input: Input<Self, Click>) -> ToolResult;
+    /// Wait until keys sent next reach the widget a focus click named. An
+    /// adapter returns early only on proof that the click was handled or that
+    /// the keys queue behind it; without one it waits [`FOCUS_CLICK_SETTLE`].
+    async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
+        tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
+    }
     async fn hover(&self, hover: Hover) -> ToolResult;
     async fn drag(&self, input: Drag) -> ToolResult;
     async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult;
@@ -156,10 +173,16 @@ impl<B: OsBackend> DesktopTool<B> {
         let os = &self.backend;
         Ok(match self.operation {
             Click => {
-                admit(input::Pointer::parse(os, &args)?, check)
-                    .await?
-                    .deliver(os, recorded)
-                    .await
+                let mut input = admit(Input::click(os, &args)?, check).await?;
+                input.action.recorded = recorded;
+                os.click(input).await
+            }
+            Hover => {
+                let hover = input::Hover::parse(&args, B::PLATFORM)?;
+                if let Some(window) = &hover.window {
+                    os.admit_pid(window.pid, hover.call.prompt)?;
+                }
+                os.hover(admit(hover, check).await?).await
             }
             Drag => {
                 os.drag(admit(input::Drag::parse(os, &args)?, check).await?)
@@ -280,14 +303,23 @@ pub fn register<B: OsBackend>(
             }
         }
     };
-    add(registry, &[ListApps, ListWindows, Window]);
-    registry.register(Box::new(VerifyStateTool::new(Arc::new(
-        ToolObservationProvider::new(Arc::new(tool(ListWindows)), Arc::new(tool(Window))),
-    ))));
     add(
         registry,
         &[
-            Launch, Kill, Activate, SetFrame, Menu, Click, Drag, TypeText, PressKey, SetValue,
+            ListApps,
+            ListWindows,
+            Window,
+            Launch,
+            Kill,
+            Activate,
+            SetFrame,
+            Menu,
+            Click,
+            Hover,
+            Drag,
+            TypeText,
+            PressKey,
+            SetValue,
             Scroll,
         ],
     );

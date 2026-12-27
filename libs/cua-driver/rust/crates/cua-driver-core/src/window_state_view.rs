@@ -13,6 +13,8 @@
 //! * a stated truncation line when the walk hit the `max_elements` budget,
 //! * with `since: <snapshot_id>`, only the rows that changed against that
 //!   snapshot, falling back to a full read when the snapshot is unknown.
+//! * `capture_id=<id>` on the text header when this read registered a capture,
+//!   next to `snapshot_id` and `ui_tree_revision` when those are present.
 //!
 //! `full_output: true` restores the full tree and structured payload (both
 //! representations, all metadata, the platform walk caps), with snapshot identity
@@ -338,13 +340,16 @@ fn shape(
     }
     // Publish identity even for full_output and empty trees. It comes from the
     // completed structured result, never a guessed or not-yet-published id.
+    // capture_id is included when this read registered one, including a
+    // capture-only read that has no snapshot_id and no tree revision.
+    let capture_id = registered_capture_id(structured);
     let sid = structured.get("snapshot_id").and_then(Value::as_str);
     let shot_size = structured
         .get("screenshot_width")
         .and_then(Value::as_u64)
         .zip(structured.get("screenshot_height").and_then(Value::as_u64))
         .filter(|&(w, h)| w > 0 && h > 0);
-    if sid.is_some() || revision.is_some() || shot_size.is_some() {
+    if sid.is_some() || revision.is_some() || shot_size.is_some() || capture_id.is_some() {
         for part in content.iter_mut() {
             if let Content::Text { text, .. } = part {
                 if text.starts_with("window_id=") {
@@ -360,6 +365,9 @@ fn shape(
                     }
                     if let Some(revision) = revision {
                         identity.push_str(&format!(" ui_tree_revision={revision}"));
+                    }
+                    if let Some(capture_id) = &capture_id {
+                        identity.push_str(&format!(" capture_id={capture_id}"));
                     }
                     if !identity.is_empty() {
                         text.insert_str(end, &identity);
@@ -531,6 +539,8 @@ fn shape(
             }
         }
     }
+    // A capture-only or empty-tree read has no tree block to rewrite. The
+    // capture, snapshot, and revision ids were already stamped on the header above.
     rewrite_tree_block(content, &md, &header_extra, &shown);
     drop_walk_diagnostics(opts, structured);
 }
@@ -642,6 +652,33 @@ fn append_to_tree_block(content: &mut [Content], line: &str) {
     }
 }
 
+/// `capture_id` already published on this observation, when it is a non-empty string.
+fn registered_capture_id(structured: &Value) -> Option<String> {
+    structured
+        .get("capture_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// Add ` capture_id=<id>` to the first line of an observation summary.
+///
+/// `get_window_state` and `get_desktop_state` use the same spelling, so a
+/// text-only MCP host can read the id that `structuredContent` already carries.
+pub fn append_capture_id(summary: &mut String, capture_id: &str) {
+    if capture_id.is_empty() {
+        return;
+    }
+    let field = format!("capture_id={capture_id}");
+    let newline = summary.find('\n').unwrap_or(summary.len());
+    let insertion = if summary[..newline].is_empty() {
+        field
+    } else {
+        format!(" {field}")
+    };
+    summary.insert_str(newline, &insertion);
+}
+
 /// Walk diagnostics cost every read context and no caller acts on them:
 /// `truncated` and the truncation hint (built from them above) already say
 /// when a walk stopped early. `verbose:true` keeps them.
@@ -703,9 +740,9 @@ fn fallback_text(reason: &str) -> &'static str {
 
 /// Replace the markdown inside the platform's text block with `body`, and add
 /// `header_extra` to the end of that block's first line.
-fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) {
+fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) -> bool {
     if md.is_empty() {
-        return;
+        return false;
     }
     for part in content.iter_mut() {
         let Content::Text { text, .. } = part else {
@@ -730,8 +767,9 @@ fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, bod
         out.push_str(body);
         out.push_str(suffix);
         *text = out;
-        return;
+        return true;
     }
+    false
 }
 
 fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
@@ -805,88 +843,6 @@ fn truncation_line(structured: &Value, key: &ViewKey) -> Option<String> {
         "Tree truncated at max_elements={} ({pending} more node(s) not shown). Pass a larger max_elements, or query/max_depth to reach the rest.",
         key.max_elements
     ))
-}
-
-/// The markdown row `[index]` of an earlier read, e.g.
-/// `- [14] AXButton "Save" [actions=[press]]`. Lets a caller holding a stale
-/// element token find the same element again by what it was.
-pub(crate) fn row_in(markdown: &str, index: u64) -> Option<&str> {
-    let marker = format!("[{index}] ");
-    markdown.lines().map(str::trim).find(|line| {
-        line.strip_prefix("- ")
-            .is_some_and(|rest| rest.starts_with(&marker))
-    })
-}
-
-/// The menu path of row `[index]` of an earlier read, when that row is an item
-/// in the app's menu bar: the labels of its AXMenuBarItem and AXMenuItem
-/// ancestors, then its own. `None` for any other row.
-pub(crate) fn menu_path_in(markdown: &str, index: u64) -> Option<Vec<String>> {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let marker = format!("[{index}] ");
-    let at = lines.iter().position(|line| {
-        line.trim_start()
-            .strip_prefix("- ")
-            .is_some_and(|rest| rest.starts_with(&marker))
-    })?;
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let item = |line: &str| -> Option<(String, String)> {
-        let rest = line.trim_start().strip_prefix("- ")?;
-        let rest = rest
-            .strip_prefix('[')
-            .and_then(|r| r.split_once("] ").map(|(_, r)| r))
-            .unwrap_or(rest);
-        let (role, rest) = rest.split_once(' ').unwrap_or((rest, ""));
-        let label = rest
-            .trim_start()
-            .strip_prefix('"')
-            .and_then(|r| r.split_once('"').map(|(label, _)| label.to_owned()))
-            .unwrap_or_default();
-        Some((role.to_owned(), label))
-    };
-    let (role, label) = item(lines[at])?;
-    if !matches!(role.as_str(), "AXMenuItem" | "AXMenuBarItem") || label.is_empty() {
-        return None;
-    }
-    let mut path = vec![label];
-    let mut level = indent(lines[at]);
-    for line in lines[..at].iter().rev() {
-        if indent(line) >= level {
-            continue;
-        }
-        level = indent(line);
-        let (role, label) = item(line)?;
-        match role.as_str() {
-            "AXMenuBar" => {
-                path.reverse();
-                return Some(path);
-            }
-            "AXMenuItem" | "AXMenuBarItem" if !label.is_empty() => path.push(label),
-            "AXMenu" => {}
-            _ => return None,
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-#[test]
-fn menu_paths_come_from_the_menu_bar_ancestors() {
-    let md = "- [0] AXWindow \"Doc\"\n  - [3] AXButton \"OK\"\n- [27] AXMenuBar\n  - [700] AXMenuBarItem \"Sheet\" [actions=[press]]\n    - [701] AXMenu\n      - [760] AXMenuItem \"Navigate\" [actions=[press]]\n        - [761] AXMenu\n          - [771] AXMenuItem \"To Next Sheet\" [actions=[press]]\n      - [780] AXMenuItem \"Delete Sheet...\"\n";
-    assert_eq!(
-        menu_path_in(md, 771),
-        Some(vec![
-            "Sheet".to_owned(),
-            "Navigate".to_owned(),
-            "To Next Sheet".to_owned()
-        ])
-    );
-    assert_eq!(
-        menu_path_in(md, 780),
-        Some(vec!["Sheet".to_owned(), "Delete Sheet...".to_owned()])
-    );
-    assert_eq!(menu_path_in(md, 3), None, "not a menu item");
-    assert_eq!(menu_path_in(md, 999), None);
 }
 
 fn resolve_since(
@@ -1652,6 +1608,92 @@ mod tests {
         assert!(text.contains("row [1] is \"s000000a1:1\""));
         assert!(!text.contains("this read stops at row"));
         assert!(text.ends_with(OLD));
+        assert!(!text.contains("capture_id="));
+    }
+
+    #[test]
+    fn header_includes_capture_id_beside_snapshot_id() {
+        let (mut content, mut s) = payload("s000000b1", OLD);
+        s["capture_id"] = json!("cap_00000001");
+        apply(&opts(json!({})), &ctx(7301), &mut content, &mut s);
+        let text = text_of(&content);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000b1 ui_tree_revision={revision} capture_id=cap_00000001\n"
+        )));
+        assert!(text.contains("element_token for row [N] = s000000b1:N"));
+        assert_eq!(s["capture_id"], "cap_00000001");
+        assert_eq!(s["snapshot_id"], "s000000b1");
+        assert_eq!(s["tree_markdown"], OLD);
+    }
+
+    #[test]
+    fn capture_only_header_includes_capture_id_without_a_tree() {
+        let mut content = vec![
+            Content::image_png("AAAA".into()),
+            Content::text("window_id=7 pid=9 size=10x10"),
+        ];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 9,
+            "capture_id": "cap_00000001"
+        });
+        apply(&opts(json!({})), &ctx(7302), &mut content, &mut structured);
+        assert_eq!(
+            text_of(&content),
+            "window_id=7 pid=9 size=10x10 capture_id=cap_00000001"
+        );
+        assert_eq!(structured["capture_id"], "cap_00000001");
+    }
+
+    #[test]
+    fn empty_tree_markdown_still_puts_capture_id_on_the_header() {
+        let mut content = vec![Content::text("window_id=7 pid=9 size=10x10 elements=0\n\n")];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 9,
+            "snapshot_id": "s000000b3",
+            "tree_markdown": "",
+            "capture_id": "cap_00000001",
+            "elements": []
+        });
+        apply(&opts(json!({})), &ctx(7304), &mut content, &mut structured);
+        let revision = structured["ui_tree_revision"].as_u64().unwrap();
+        assert!(text_of(&content).starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=0 snapshot_id=s000000b3 ui_tree_revision={revision} capture_id=cap_00000001\n"
+        )));
+        assert_eq!(structured["capture_id"], "cap_00000001");
+        assert_eq!(structured["snapshot_id"], "s000000b3");
+    }
+
+    #[test]
+    fn blank_capture_id_is_left_off_the_header() {
+        let (mut content, mut s) = payload("s000000b2", OLD);
+        s["capture_id"] = json!("");
+        apply(&opts(json!({})), &ctx(7303), &mut content, &mut s);
+        let text = text_of(&content);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000b2 ui_tree_revision={revision}\n"
+        )));
+        assert!(!text.contains("capture_id="));
+        assert_eq!(s["capture_id"], "");
+    }
+
+    #[test]
+    fn append_capture_id_stays_on_the_summary_header_line() {
+        let mut summary =
+            "desktop screenshot 10x10 px (screen 20x20 px)\nVisible windows:".to_owned();
+        append_capture_id(&mut summary, "cap_00000001");
+        assert_eq!(
+            summary,
+            "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
+        );
+        append_capture_id(&mut summary, "");
+        assert_eq!(
+            summary,
+            "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
+        );
     }
 
     #[test]

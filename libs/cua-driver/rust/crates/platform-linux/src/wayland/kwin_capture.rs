@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::capture::WindowMinimized;
-use super::compositor_peer::session;
+use super::compositor_peer::{current_uid, declares_desktop, session};
+use super::connection::{client_state, Client, Global, Globals};
 use super::identity::{windows as ids, PopupRecord, Source};
 use cua_driver_core::image_utils::RgbaFrame;
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context};
 use tokio::io::AsyncReadExt;
-use wayland_client::{protocol::{wl_callback, wl_registry}, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window_management::{
     self as management, OrgKdePlasmaWindowManagement,
 };
@@ -27,6 +28,8 @@ use crate::x11::WindowInfo;
 
 const KWIN: &str = "org.kde.KWin";
 const SCREENSHOT: &str = "org.kde.KWin.ScreenShot2";
+/// The ScreenShot2 version that added `hide-caller-windows`: KWin 6.6.1. KWin declares it unsigned.
+const HIDE_CALLER_WINDOWS_VERSION: u32 = 5;
 const TIMEOUT: Duration = Duration::from_secs(5);
 type Properties = HashMap<String, OwnedValue>;
 
@@ -36,45 +39,19 @@ struct Windows {
     uuids: Vec<String>,
     stacking: Vec<String>,
     stacking_complete: bool,
-    roundtrips: u32,
     target_state: Option<u32>,
     pids: HashMap<String, u32>,
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for Windows {
-    fn event(
-        state: &mut Self,
-        _: &wl_callback::WlCallback,
-        _: wl_callback::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        state.roundtrips += 1;
-    }
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for Windows {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == OrgKdePlasmaWindowManagement::interface().name && version >= 13 {
-                state.manager = Some(registry.bind(name, version.min(17), qh, ()));
-            }
+impl Globals for Windows {
+    fn global(&mut self, global: Global<'_, Self>) {
+        if global.version() >= 13 {
+            global.bind_to(&mut self.manager, 17);
         }
     }
 }
+
+client_state!(Windows);
 
 impl Dispatch<OrgKdePlasmaWindowManagement, ()> for Windows {
     fn event(
@@ -146,32 +123,19 @@ pub(crate) fn is_protocol_unavailable(error: &anyhow::Error) -> bool {
 
 /// A Plasma window-management connection, past its registry roundtrip.
 struct Plasma {
-    connection: Connection,
-    queue: EventQueue<Windows>,
-    state: Windows,
+    client: Client<Windows>,
     manager: OrgKdePlasmaWindowManagement,
     deadline: Instant,
 }
 
 impl Plasma {
     fn connect(connection: Connection) -> anyhow::Result<Self> {
-        let mut queue = connection.new_event_queue::<Windows>();
-        connection.display().get_registry(&queue.handle(), ());
-        connection.display().sync(&queue.handle(), ());
-        let mut state = Windows::default();
+        let mut client = Client::new(connection, Windows::default());
         let deadline = Instant::now() + TIMEOUT;
-        super::connection::dispatch_until(
-            &mut queue,
-            &mut state,
-            deadline,
-            "KWin registry",
-            |state| state.roundtrips == 1,
-        )?;
-        let manager = state.manager.clone().ok_or(ProtocolUnavailable)?;
+        client.sync_until("KWin registry", deadline, |_| true)?;
+        let manager = client.state.manager.clone().ok_or(ProtocolUnavailable)?;
         Ok(Self {
-            connection,
-            queue,
-            state,
+            client,
             manager,
             deadline,
         })
@@ -179,31 +143,21 @@ impl Plasma {
 
     /// One more server roundtrip, then until `done` holds.
     fn roundtrip(&mut self, what: &str, done: impl Fn(&Windows) -> bool) -> anyhow::Result<()> {
-        self.connection.display().sync(&self.queue.handle(), ());
-        let target = self.state.roundtrips + 1;
-        super::connection::dispatch_until(
-            &mut self.queue,
-            &mut self.state,
-            self.deadline,
-            what,
-            |state| state.roundtrips == target && done(state),
-        )
+        self.client.sync_until(what, self.deadline, done)
     }
 }
 
 fn window_snapshot(connection: Connection) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let mut plasma = Plasma::connect(connection)?;
     if plasma.manager.version() >= 17 {
-        plasma
-            .manager
-            .get_stacking_order(&plasma.queue.handle(), ());
+        plasma.manager.get_stacking_order(&plasma.client.qh(), ());
     }
     plasma.roundtrip("KWin windows", |state| state.stacking_complete)?;
     let Windows {
         mut uuids,
         stacking,
         ..
-    } = plasma.state;
+    } = plasma.client.state;
     uuids.sort();
     uuids.dedup();
     Ok((uuids, stacking))
@@ -218,15 +172,15 @@ fn window_pids(connection: Connection, uuids: &[String]) -> anyhow::Result<HashM
         .map(|uuid| {
             plasma
                 .manager
-                .get_window_by_uuid(uuid.clone(), &plasma.queue.handle(), uuid.clone())
+                .get_window_by_uuid(uuid.clone(), &plasma.client.qh(), uuid.clone())
         })
         .collect();
     plasma.roundtrip("KWin window owners", |_| true)?;
     for window in windows {
         window.destroy();
     }
-    let _ = plasma.connection.flush();
-    Ok(plasma.state.pids)
+    let _ = plasma.client.connection.flush();
+    Ok(plasma.client.state.pids)
 }
 
 /// The window's owner: KWin's own answer when it gives one, else the announced pid.
@@ -244,12 +198,7 @@ pub(crate) fn mark_session_recognized() {
 /// Whether this session is confirmed to be KWin (either previously enumerated
 /// via KWin or `XDG_CURRENT_DESKTOP` explicitly names `KDE`).
 pub(crate) fn is_confirmed_session() -> bool {
-    session().kwin
-        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
-            desktop
-                .split(':')
-                .any(|name| name.trim().eq_ignore_ascii_case("kde"))
-        })
+    session().kwin || declares_desktop("kde")
 }
 
 /// Whether this session could be KWin, so other compositors skip its probes.
@@ -261,10 +210,7 @@ pub(crate) fn may_be_session() -> bool {
 
 fn desktop_may_be_kde(desktop: Option<&str>) -> bool {
     desktop.is_none_or(|desktop| {
-        desktop.trim().is_empty()
-            || desktop
-                .split(':')
-                .any(|name| name.trim().eq_ignore_ascii_case("kde"))
+        desktop.trim().is_empty() || crate::desktop::lists_desktop(desktop, "kde")
     })
 }
 
@@ -338,8 +284,7 @@ async fn owner(connection: &zbus::Connection) -> anyhow::Result<String> {
         .await?;
     let uid = dbus.get_connection_unix_user(owner.clone().into()).await?;
     ensure!(
-        uid == super::kwin_helper::current_uid()
-            && super::kwin_helper::is_trusted_kwin_process(pid),
+        uid == current_uid() && super::kwin_helper::is_trusted_kwin_process(pid),
         "KWin D-Bus owner is not the trusted session compositor"
     );
     Ok(owner.to_string())
@@ -362,10 +307,14 @@ pub(super) fn same_uuid(left: &str, right: &str) -> bool {
     left.trim_matches(['{', '}']) == right.trim_matches(['{', '}'])
 }
 
-fn number(properties: &Properties, name: &str) -> anyhow::Result<u32> {
-    let value = properties
+fn property<'a>(properties: &'a Properties, name: &str) -> anyhow::Result<&'a OwnedValue> {
+    properties
         .get(name)
-        .with_context(|| format!("KWin omitted {name}"))?;
+        .with_context(|| format!("KWin omitted {name}"))
+}
+
+fn number(properties: &Properties, name: &str) -> anyhow::Result<u32> {
+    let value = property(properties, name)?;
     u32::try_from(value)
         .ok()
         .or_else(|| i32::try_from(value).ok().and_then(|n| n.try_into().ok()))
@@ -373,18 +322,12 @@ fn number(properties: &Properties, name: &str) -> anyhow::Result<u32> {
 }
 
 fn text<'a>(properties: &'a Properties, name: &str) -> anyhow::Result<&'a str> {
-    <&str>::try_from(
-        properties
-            .get(name)
-            .context(format!("KWin omitted {name}"))?,
-    )
-    .with_context(|| format!("KWin returned invalid {name}"))
+    <&str>::try_from(property(properties, name)?)
+        .with_context(|| format!("KWin returned invalid {name}"))
 }
 
 fn coordinate(properties: &Properties, name: &str) -> anyhow::Result<f64> {
-    let value = properties
-        .get(name)
-        .with_context(|| format!("KWin omitted {name}"))?;
+    let value = property(properties, name)?;
     f64::try_from(value)
         .ok()
         .or_else(|| i32::try_from(value).ok().map(f64::from))
@@ -557,11 +500,7 @@ fn properties_are_native_wayland(properties: &Properties) -> bool {
 }
 
 fn minimized(properties: &Properties) -> anyhow::Result<bool> {
-    Ok(bool::try_from(
-        properties
-            .get("minimized")
-            .context("KWin omitted minimized")?,
-    )?)
+    Ok(bool::try_from(property(properties, "minimized")?)?)
 }
 
 fn require_unminimized(properties: &Properties) -> anyhow::Result<()> {
@@ -608,12 +547,8 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
                 "KWin returned negative dimensions"
             );
             let (width, height) = (width.round() as u32, height.round() as u32);
-            let desktops = Vec::<String>::try_from(
-                properties
-                    .get("desktops")
-                    .context("KWin omitted desktops")?
-                    .try_clone()?,
-            )?;
+            let desktops =
+                Vec::<String>::try_from(property(&properties, "desktops")?.try_clone()?)?;
             let native_wayland = properties_are_native_wayland(&properties);
             let xid = ids().assign(&uuid, Source::kwin(native_wayland))?;
             windows.push(WindowInfo {
@@ -742,21 +677,17 @@ pub fn activate(window_id: u64, pid: Option<u32>) -> anyhow::Result<()> {
 fn request_active(mut plasma: Plasma, uuid: String) -> anyhow::Result<()> {
     let window = plasma
         .manager
-        .get_window_by_uuid(uuid.clone(), &plasma.queue.handle(), uuid);
+        .get_window_by_uuid(uuid.clone(), &plasma.client.qh(), uuid);
     plasma.roundtrip("KWin window state", |_| true)?;
     let active = management::State::Active as u32;
     window.set_state(active, active);
-    plasma.connection.display().sync(&plasma.queue.handle(), ());
-    let after_request = plasma.state.roundtrips + 1;
-    let confirmed = super::connection::dispatch_until(
-        &mut plasma.queue,
-        &mut plasma.state,
-        Instant::now() + Duration::from_secs(1),
+    let confirmed = plasma.client.sync_until(
         "KWin activation",
-        |state| state.roundtrips >= after_request && is_active(state.target_state),
+        Instant::now() + Duration::from_secs(1),
+        |state| is_active(state.target_state),
     );
     window.destroy();
-    let _ = plasma.connection.flush();
+    let _ = plasma.client.connection.flush();
     confirmed
 }
 
@@ -897,6 +828,32 @@ pub(super) fn capture_workspace() -> anyhow::Result<RgbaFrame> {
     })
 }
 
+/// Whether KWin leaves the windows of the process that asks out of
+/// [`capture_workspace`], as it does since KWin 6.6.1.
+pub(super) fn hides_caller_windows() -> bool {
+    run(async move {
+        let connection = zbus::Connection::session().await?;
+        let owner = owner(&connection).await?;
+        hides_caller_windows_on(&connection, &owner).await
+    })
+    .inspect_err(|error| tracing::debug!("KWin's ScreenShot2 version is unknown: {error:#}"))
+    .unwrap_or(false)
+}
+
+async fn hides_caller_windows_on(
+    connection: &zbus::Connection,
+    owner: &str,
+) -> anyhow::Result<bool> {
+    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(connection)
+        .destination(owner)?
+        .path("/org/kde/KWin/ScreenShot2")?
+        .interface(SCREENSHOT)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    Ok(proxy.get_property::<u32>("Version").await? >= HIDE_CALLER_WINDOWS_VERSION)
+}
+
 async fn workspace_image(connection: &zbus::Connection, owner: &str) -> anyhow::Result<RgbaFrame> {
     let (result, mut reader) = request_image(
         connection,
@@ -904,6 +861,8 @@ async fn workspace_image(connection: &zbus::Connection, owner: &str) -> anyhow::
         None,
         [
             ("include-cursor", false.into()),
+            // Keeps the agent cursor out. An older KWin ignores it.
+            ("hide-caller-windows", true.into()),
             // The action frame is logical. Asking for it here avoids encoding
             // a full-size image only to decode and shrink it afterwards.
             ("native-resolution", false.into()),
@@ -1213,11 +1172,17 @@ mod tests {
     /// and records the options it was asked for.
     struct FakeScreenShot2 {
         kind: &'static str,
+        version: u32,
         asked: std::sync::Arc<Mutex<Option<Properties>>>,
     }
 
     #[zbus::interface(name = "org.kde.KWin.ScreenShot2")]
     impl FakeScreenShot2 {
+        #[zbus(property)]
+        fn version(&self) -> u32 {
+            self.version
+        }
+
         async fn capture_workspace(
             &self,
             options: Properties,
@@ -1251,9 +1216,13 @@ mod tests {
         }
     }
 
-    /// `workspace_image` against a fake KWin on a private bus, or None (skip)
-    /// when `dbus-daemon` is not installed.
-    fn workspace_from_fake(kind: &'static str) -> Option<(anyhow::Result<RgbaFrame>, Properties)> {
+    /// `workspace_image` against a fake KWin on a private bus with what
+    /// `hides_caller_windows` makes of its version, or None (skip) when
+    /// `dbus-daemon` is not installed.
+    fn workspace_from_fake(
+        kind: &'static str,
+        version: u32,
+    ) -> Option<(anyhow::Result<(RgbaFrame, bool)>, Properties)> {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("bus.conf");
         std::fs::write(
@@ -1289,6 +1258,7 @@ mod tests {
         let asked = std::sync::Arc::new(Mutex::new(None));
         let fake = FakeScreenShot2 {
             kind,
+            version,
             asked: asked.clone(),
         };
         let exchange = async {
@@ -1301,7 +1271,8 @@ mod tests {
             let client = zbus::connection::Builder::address(address.trim())?
                 .build()
                 .await?;
-            workspace_image(&client, &owner).await
+            let frame = workspace_image(&client, &owner).await?;
+            Ok((frame, hides_caller_windows_on(&client, &owner).await?))
         };
         let result = tokio::runtime::Runtime::new()
             .unwrap()
@@ -1314,13 +1285,15 @@ mod tests {
 
     #[test]
     fn the_workspace_is_asked_for_in_logical_pixels_without_the_cursor_and_decoded() {
-        let Some((frame, asked)) = workspace_from_fake("raw") else {
+        let Some((captured, asked)) = workspace_from_fake("raw", 5) else {
             return;
         };
         let flag = |name: &str| asked.get(name).and_then(|value| bool::try_from(value).ok());
         assert_eq!(flag("native-resolution"), Some(false));
         assert_eq!(flag("include-cursor"), Some(false));
-        let frame = frame.unwrap();
+        assert_eq!(flag("hide-caller-windows"), Some(true));
+        let (frame, hides_caller_windows) = captured.unwrap();
+        assert!(hides_caller_windows);
         let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
         let pixels: Vec<[u8; 4]> = image.pixels().map(|pixel| pixel.0).collect();
@@ -1338,8 +1311,17 @@ mod tests {
     }
 
     #[test]
+    fn a_kwin_before_6_6_1_keeps_the_callers_windows_in_the_workspace() {
+        let Some((captured, _)) = workspace_from_fake("raw", 4) else {
+            return;
+        };
+        let (_, hides_caller_windows) = captured.unwrap();
+        assert!(!hides_caller_windows);
+    }
+
+    #[test]
     fn a_workspace_reply_that_is_not_raw_pixels_is_an_error() {
-        let Some((frame, _)) = workspace_from_fake("png") else {
+        let Some((frame, _)) = workspace_from_fake("png", 5) else {
             return;
         };
         assert_eq!(
