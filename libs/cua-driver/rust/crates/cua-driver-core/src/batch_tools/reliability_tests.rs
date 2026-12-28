@@ -171,6 +171,47 @@ async fn an_explicit_background_step_is_never_sent_in_the_foreground() {
 }
 
 #[tokio::test]
+async fn a_background_refusal_without_escalation_is_not_retried_in_foreground() {
+    let harness = Harness::new();
+    let message = "Background and foreground delivery are both unavailable.";
+    let structured = json!({
+        "code": "background_unavailable",
+        "effect": "refused",
+        "suggestion": "Act on the element by its element_token if it has one.",
+    });
+
+    for foreground_fallback in [false, true] {
+        let before = harness.hits("click");
+        let result = harness
+            .run(json!({
+                "pid": 1,
+                "window_id": 2,
+                "foreground_fallback": foreground_fallback,
+                "steps": [{
+                    "tool": "click",
+                    "args": {
+                        "x": 3,
+                        "y": 4,
+                        "fail_message": message,
+                        "fail_structured": structured,
+                    }
+                }]
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            harness.hits("click"),
+            before + 1,
+            "foreground_fallback={foreground_fallback}: {}",
+            text(&result)
+        );
+        let out = text(&result);
+        assert!(!out.contains("delivery_mode"), "{out}");
+        assert!(!out.contains("foreground_fallback"), "{out}");
+    }
+}
+
+#[tokio::test]
 async fn a_step_whose_input_may_have_landed_is_never_replayed() {
     let harness = Harness::new();
     let hint = "Retry this action with delivery_mode:\"foreground\".";
@@ -180,7 +221,7 @@ async fn a_step_whose_input_may_have_landed_is_never_replayed() {
     for structured in [
         json!({"code": "background_unavailable", "effect": "unverifiable",
                "suggestion": hint, "escalation": escalation}),
-        json!({"code": "ax_timeout", "effect": "unknown", "escalation": escalation}),
+        json!({"code": "app_unresponsive", "effect": "unknown", "escalation": escalation}),
         json!({"code": "background_unavailable", "effect": "partial",
                "delivery": {"mode": "background", "delivered_count": 2},
                "escalation": escalation}),
@@ -316,13 +357,13 @@ async fn a_failed_step_reports_the_refusals_own_hint_and_next_call() {
             {"tool": "click", "args": {"pid": 1, "window_id": 2, "x": 3, "y": 4,
                 "fail_message": "click refused: the window is covered",
                 "fail_structured": {
-                    "code": "background_occluded", "hint": hint, "next_call": next_call
+                    "code": "target_occluded", "hint": hint, "next_call": next_call
                 }}}
         ]}))
         .await;
     assert_eq!(result.is_error, Some(true));
     let step = &result.structured_content.as_ref().unwrap()["steps"][0];
-    assert_eq!(step["code"], "background_occluded");
+    assert_eq!(step["code"], "target_occluded");
     assert_eq!(step["hint"], hint);
     assert_eq!(step["next_call"], next_call);
 }
@@ -357,9 +398,8 @@ async fn a_refused_step_line_names_the_structured_reason() {
     let harness = Harness::new();
     for (structured, expected) in [
         (
-            json!({"code": "background_unavailable", "reason": "popup_menu_would_raise_window",
-                "type_select": "activation_showed_windows"}),
-            "why (reason: popup_menu_would_raise_window, type_select: activation_showed_windows)",
+            json!({"code": "background_unavailable", "reason": "popup_menu_would_raise_window"}),
+            "why (reason: popup_menu_would_raise_window)",
         ),
         (
             json!({"reason": "window_not_key"}),

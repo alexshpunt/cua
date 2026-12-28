@@ -17,11 +17,13 @@ pub mod args;
 pub mod disk_arch;
 pub mod export;
 pub mod firmware;
+mod golden;
 pub mod img;
+mod layers;
 pub mod qmp;
 pub mod snapshot;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,9 +33,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::auto::QemuPackageManager;
+use crate::disk_image::{self, AdmittedDisk};
 use crate::error::{Result, VmmError};
 use crate::exec::{GuestExec, SshExec};
 use crate::host;
+use crate::registry_auth::registry_of;
 use crate::runtime::{CheckpointExport, DiskResolver, GuestIdentity, Runtime};
 use crate::types::*;
 
@@ -535,6 +539,10 @@ pub struct QemuRuntime {
 
 const LAYERS: &str = "_layers";
 
+/// How long a layer collection waits for the disks being made (a live fork
+/// or checkpoint takes as long as writing the VM's memory).
+const GC_WAIT: Duration = Duration::from_secs(5);
+
 /// Directory (under the VM root) of stable paths for running warm-pool
 /// members. A pool member's QEMU opens its disk, seed and varstore through
 /// `_run/<member>/...`, a symlink to the member's directory that a claim
@@ -608,7 +616,8 @@ impl QemuRuntime {
             std::fs::remove_dir_all(self.dir(name))?;
             drop(_g);
             drop(owner);
-            return self.collect_layers().await;
+            self.collect_layers().await;
+            return Ok(());
         }
         // Stopping a VM waits on its own process, so it runs outside the
         // runtime lock and deletes of many VMs overlap.
@@ -625,7 +634,8 @@ impl QemuRuntime {
             let _ = std::fs::remove_dir_all(gateway_run_dir(&self.dir(name)));
         }
         drop(owner);
-        self.collect_layers().await
+        self.collect_layers().await;
+        Ok(())
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -844,12 +854,56 @@ impl QemuRuntime {
         Ok(accel.to_string())
     }
 
+    /// The chain of `disk`, admitted: one of this runtime's, or an image.
+    /// Checked before a QEMU tool opens it, also when an earlier version of
+    /// cua (which did not check images) made the VM.
+    fn disk_chain(&self, disk: &Path, within: Option<&[PathBuf]>) -> Result<Vec<AdmittedDisk>> {
+        disk_image::managed_chain(
+            disk,
+            &disk_image::ManagedDirs {
+                root: &self.cfg.root,
+                imported: &self.cfg.root.join(export::IMPORTED),
+                within,
+            },
+        )
+    }
+
+    /// `disk` (a VM's, a checkpoint's, a base's) with its whole backing
+    /// chain checked.
+    pub fn admitted_disk(&self, disk: &Path) -> Result<AdmittedDisk> {
+        Ok(self.disk_chain(disk, None)?.swap_remove(0))
+    }
+
+    /// Checks the disks `st` is about to run with, against the formats its
+    /// state names.
+    fn check_drives(&self, st: &QemuState) -> Result<()> {
+        let mut drives = vec![(&st.disk, &st.disk_format)];
+        if let Firmware::UefiPflash {
+            vars, vars_format, ..
+        } = &st.firmware
+        {
+            drives.push((vars, vars_format));
+        }
+        for (path, format) in drives {
+            let disk = self.admitted_disk(path)?;
+            if disk.format().as_str() != format {
+                return Err(VmmError::Refused(format!(
+                    "disk image {} is refused: it is {}, but '{}' records it as {format}",
+                    path.display(),
+                    disk.format().as_str(),
+                    st.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn resolve_source(
         &self,
         image: &ImageSource,
         arch: Arch,
         creds: Option<&RegistryCredentials>,
-    ) -> Result<PathBuf> {
+    ) -> Result<AdmittedDisk> {
         match image {
             ImageSource::Disk { path } => {
                 if !path.exists() {
@@ -858,13 +912,18 @@ impl QemuRuntime {
                         path.display()
                     )));
                 }
-                Ok(path.clone())
+                AdmittedDisk::admit(path)
             }
             ImageSource::Oci { reference } => match &self.cfg.resolver {
                 // Credentials only for the image's own registry.
                 Some(r) => {
-                    let creds = creds.filter(|c| c.applies_to(registry_of(reference)));
-                    r.resolve_with_credentials(reference, arch, creds).await
+                    let creds = creds
+                        .map(|c| c.bound_to(reference))
+                        .filter(|c| c.applies_to(&registry_of(reference)));
+                    let disk = r
+                        .resolve_with_credentials(reference, arch, creds.as_ref())
+                        .await?;
+                    AdmittedDisk::admit(&disk)
                 }
                 None => Err(VmmError::invalid(format!(
                     "cannot boot OCI reference '{reference}' under QEMU without a DiskResolver \
@@ -971,7 +1030,7 @@ impl QemuRuntime {
     async fn create_instance(
         &self,
         name: &str,
-        backing: Option<&Path>,
+        backing: Option<&AdmittedDisk>,
         install_iso: Option<PathBuf>,
         spec_like: &StartSpec,
         source: Option<String>,
@@ -1001,12 +1060,12 @@ impl QemuRuntime {
         let arch = spec_like.effective_arch();
         let disk = dir.join("disk.qcow2");
         let res: Result<QemuState> = async {
-            match backing {
+            let made = match backing {
                 Some(b) => img::create_overlay(b, &disk).await?,
                 None => img::create_blank(&disk, spec_like.disk_size_gb.unwrap_or(32)).await?,
-            }
+            };
             if let Some(gb) = spec_like.disk_size_gb {
-                img::grow_to(&disk, gb).await?;
+                img::grow_to(&made, gb).await?;
             }
             let (os, want) = boot_hints(backing, arch, spec_like).await;
             let firmware = self.setup_firmware(&dir, arch, os, want).await?;
@@ -1113,6 +1172,7 @@ impl QemuRuntime {
         boot: Boot,
         persist: bool,
     ) -> Result<()> {
+        self.check_drives(st)?;
         windows_arm_host(st.os, st.arch, Arch::host(), host::HostOs::current())?;
         let floored;
         let spec = if guest_memory_mb(st.os, st.arch, spec.memory_mb) > spec.memory_mb {
@@ -1971,7 +2031,11 @@ impl QemuRuntime {
         std::fs::create_dir_all(&layers)?;
         let layer = layers.join(format!("{}-{}.qcow2", st.name, unique_suffix()));
         std::fs::rename(&st.disk, &layer)?;
-        if let Err(e) = img::create_overlay(&layer, &st.disk).await {
+        let made = match self.admitted_disk(&layer) {
+            Ok(l) => img::create_overlay(&l, &st.disk).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
             // Put the disk back so the instance is not left without one.
             let _ = std::fs::rename(&layer, &st.disk);
             return Err(e);
@@ -2038,53 +2102,41 @@ impl QemuRuntime {
     /// quadratic. Deletes that wait together share collections: a delete
     /// returns once a collection that began after its own removal has
     /// finished (its own, or one a concurrent delete ran).
-    async fn collect_layers(&self) -> Result<()> {
+    ///
+    /// The removal it follows is done, so a collection that cannot run (a
+    /// disk is being made in another process, or some entry cannot be read)
+    /// is no error of it: every layer stays, for the next one.
+    async fn collect_layers(&self) {
         use std::sync::atomic::Ordering::SeqCst;
         let ticket = self.gc_asked.fetch_add(1, SeqCst) + 1;
         let mut done = self.gc_done.lock().await;
         if *done >= ticket {
-            return Ok(());
+            return;
         }
+        let deadline = tokio::time::Instant::now() + GC_WAIT;
+        let (_g, lock) = loop {
+            let g = self.lock.lock().await;
+            match self.lock_goldens() {
+                Ok(Some(lock)) => break (g, Ok(lock)),
+                Ok(None) if tokio::time::Instant::now() < deadline => {}
+                Ok(None) => {
+                    let busy = "a VM is being created, forked, checkpointed, claimed or imported";
+                    break (g, Err(VmmError::other(busy)));
+                }
+                Err(e) => break (g, Err(e)),
+            }
+            // Never waited for with the runtime lock: a start that holds the
+            // golden one may need it.
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         // Every removal up to `upto` happened before this collection starts.
         let upto = self.gc_asked.load(SeqCst);
-        let _g = self.lock.lock().await;
         self.gc_runs.fetch_add(1, SeqCst);
-        self.gc_layers().await?;
+        if let Err(e) = lock.and_then(|lock| self.gc_layers(&lock)) {
+            tracing::warn!(error = %e, "unused QEMU disk layers were not collected");
+        }
         *done = upto;
-        Ok(())
-    }
-
-    /// Delete layer files no remaining entry references.
-    async fn gc_layers(&self) -> Result<()> {
-        let layers = self.layers_dir();
-        let Ok(entries) = std::fs::read_dir(&layers) else {
-            return Ok(());
-        };
-        let mut used: BTreeSet<PathBuf> = BTreeSet::new();
-        // Overlays name their backing by path: header reads instead of a
-        // `qemu-img info` per entry (a delete of one of N forks would
-        // otherwise run N of them, under the lock). A fork source's empty
-        // fork overlay holds its layer too.
-        for st in self.all_states()? {
-            let template = self.dir(&st.name).join(FORK_OVERLAY);
-            for top in [st.disk.clone(), template] {
-                if !top.exists() {
-                    continue;
-                }
-                for f in std::iter::once(top.clone()).chain(backing_files(&top)) {
-                    used.insert(std::fs::canonicalize(&f).unwrap_or(f));
-                }
-            }
-        }
-        for e in entries.flatten() {
-            let p = std::fs::canonicalize(e.path()).unwrap_or_else(|_| e.path());
-            if !used.contains(&p) {
-                tracing::debug!(layer = %p.display(), "removing unreferenced layer");
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-        self.gc_imported(&self.all_states()?);
-        Ok(())
     }
 
     /// The bootable instances under this runtime's root: [`Runtime::list`]
@@ -2561,7 +2613,7 @@ impl Budget {
 /// containerDisk boots without per-image flags: a GPT with an ESP and no BIOS
 /// boot partition needs UEFI, and Microsoft partitions mean a Windows guest.
 async fn boot_hints(
-    backing: Option<&Path>,
+    backing: Option<&AdmittedDisk>,
     arch: Arch,
     spec: &StartSpec,
 ) -> (GuestOs, Option<BootFirmware>) {
@@ -2575,11 +2627,11 @@ async fn boot_hints(
     match img::partition_layout(disk).await {
         Ok(Some(layout)) => {
             if layout.windows && os == GuestOs::Linux {
-                tracing::info!(disk = %disk.display(), "Windows partitions found; booting as a Windows guest");
+                tracing::info!(disk = %disk.path().display(), "Windows partitions found; booting as a Windows guest");
                 os = GuestOs::Windows;
             }
             if want.is_none() && layout.efi_only() {
-                tracing::info!(disk = %disk.display(), "GPT disk without a BIOS boot partition; booting UEFI");
+                tracing::info!(disk = %disk.path().display(), "GPT disk without a BIOS boot partition; booting UEFI");
                 want = Some(BootFirmware::Efi);
             }
         }
@@ -2601,38 +2653,69 @@ pub fn usernet_established(table: &str, host_port: u16, guest_port: u16) -> bool
     })
 }
 
-/// The backing files of qcow2 image `path`, nearest first, read from the
-/// image headers (no `qemu-img`; a missing or non-qcow2 file ends the
-/// chain).
+/// The backing file qcow2 image `path` names (no `qemu-img`: read from its
+/// header). `None`: it names none, or is no qcow2. An error: it cannot be
+/// read, or its header makes no sense.
+fn next_backing(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let mut h = [0u8; disk_image::V2_HEADER];
+    let mut n = 0;
+    while n < h.len() {
+        match f.read(&mut h[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if n < 4 || h[..4] != *b"QFI\xfb" {
+        return Ok(None);
+    }
+    if n < h.len() {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
+            "its qcow2 header is truncated",
+        ));
+    }
+    let off = u64::from_be_bytes(h[8..16].try_into().expect("8 bytes"));
+    let len = u32::from_be_bytes(h[16..20].try_into().expect("4 bytes")) as usize;
+    if (off == 0) != (len == 0) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "its qcow2 header has half a backing file reference",
+        ));
+    }
+    if off == 0 {
+        return Ok(None);
+    }
+    if len > 4096 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "its backing file name is too long",
+        ));
+    }
+    let mut name = vec![0u8; len];
+    f.seek(SeekFrom::Start(off))?;
+    f.read_exact(&mut name)?;
+    let name =
+        PathBuf::from(String::from_utf8(name).map_err(|e| Error::new(ErrorKind::InvalidData, e))?);
+    Ok(Some(if name.is_absolute() {
+        name
+    } else {
+        path.parent().map(|d| d.join(&name)).unwrap_or(name)
+    }))
+}
+
+/// The backing files of qcow2 image `path`, nearest first (a missing,
+/// unreadable or non-qcow2 file ends the chain). As long as the longest
+/// chain a VM runs on: what is cut off here looks unused.
 pub fn backing_files(path: &Path) -> Vec<PathBuf> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut out = Vec::new();
-    let mut cur = path.to_path_buf();
-    for _ in 0..32 {
-        let Ok(mut f) = std::fs::File::open(&cur) else {
-            break;
-        };
-        let mut h = [0u8; 20];
-        if f.read_exact(&mut h).is_err() || h[..4] != *b"QFI\xfb" {
-            break;
-        }
-        let off = u64::from_be_bytes(h[8..16].try_into().expect("8 bytes"));
-        let len = u32::from_be_bytes(h[16..20].try_into().expect("4 bytes")) as usize;
-        if off == 0 || len == 0 || len > 4096 {
-            break;
-        }
-        let mut name = vec![0u8; len];
-        if f.seek(SeekFrom::Start(off)).is_err() || f.read_exact(&mut name).is_err() {
-            break;
-        }
-        let name = PathBuf::from(String::from_utf8_lossy(&name).into_owned());
-        let next = if name.is_absolute() {
-            name
-        } else {
-            cur.parent().map(|d| d.join(&name)).unwrap_or(name)
-        };
-        out.push(next.clone());
-        cur = next;
+    let mut out: Vec<PathBuf> = Vec::new();
+    while out.len() < disk_image::MAX_CHAIN
+        && let Ok(Some(next)) = next_backing(out.last().map_or(path, PathBuf::as_path))
+    {
+        out.push(next);
     }
     out
 }
@@ -3186,18 +3269,18 @@ impl Runtime for QemuRuntime {
         }
         let arch = Arch::host();
         let src = self.resolve_source(image, arch, None).await?;
-        let fmt = img::info(&src, true).await?.format;
         let source = match image {
             ImageSource::Oci { reference } => Some(reference.clone()),
-            _ => Some(src.display().to_string()),
+            ImageSource::Disk { path } => Some(path.display().to_string()),
+            ImageSource::Existing => None,
         };
         let st = QemuState {
             name: base_name.into(),
             kind: EntryKind::Base,
             arch,
             os: GuestOs::Linux,
-            disk: std::fs::canonicalize(&src)?,
-            disk_format: fmt,
+            disk: src.path().to_path_buf(),
+            disk_format: src.format().as_str().into(),
             install_iso: None,
             seed_iso: None,
             firmware: Firmware::Bios,
@@ -3317,14 +3400,17 @@ impl Runtime for QemuRuntime {
                                 .extension()
                                 .is_some_and(|e| e.eq_ignore_ascii_case("iso")) =>
                         {
-                            (None, Some(path.clone()))
+                            (
+                                None,
+                                Some(AdmittedDisk::admit_iso(path)?.path().to_path_buf()),
+                            )
                         }
                         other => (
                             Some(
                                 self.resolve_source(
                                     other,
                                     spec.effective_arch(),
-                                    spec.registry_auth.as_ref(),
+                                    spec.bound_registry_auth().as_ref(),
                                 )
                                 .await?,
                             ),
@@ -3337,7 +3423,7 @@ impl Runtime for QemuRuntime {
                         ImageSource::Existing => None,
                     };
                     let st = self
-                        .create_instance(&spec.name, backing.as_deref(), iso, spec, source)
+                        .create_instance(&spec.name, backing.as_ref(), iso, spec, source)
                         .await?;
                     (st, backing)
                 }
@@ -3374,8 +3460,8 @@ impl Runtime for QemuRuntime {
         }
         // A new VM of a configuration with a golden snapshot restores it
         // (recording it first if needed) instead of booting.
-        if let Some(backing) = fresh_backing.as_deref()
-            && let Some(key) = self.golden_key(&st, spec, backing).await
+        if let Some(backing) = fresh_backing.as_ref()
+            && let Some(key) = self.golden_key(&st, spec, backing.path()).await
         {
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
@@ -3385,7 +3471,7 @@ impl Runtime for QemuRuntime {
                 .await
                 .map_err(|e| budget.report(e))
             {
-                Ok(snap) => self.adopt_snapshot(&mut st, &snap).await?,
+                Ok((snap, hold)) => self.adopt_snapshot(&mut st, &snap, hold).await?,
                 Err(e) => {
                     tracing::warn!(error = %e, "could not record a golden QEMU snapshot; booting cold")
                 }
@@ -3419,7 +3505,7 @@ impl Runtime for QemuRuntime {
             // Always seed a Linux guest (see `seed_for_spec`).
             self.write_seed(&mut st, spec).await?;
             if let Some(gb) = spec.disk_size_gb {
-                img::grow_to(&st.disk, gb).await?;
+                img::grow_to(&self.admitted_disk(&st.disk)?, gb).await?;
             }
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
@@ -3438,15 +3524,24 @@ impl Runtime for QemuRuntime {
                     return Err(e);
                 }
                 // A golden snapshot this host cannot load (a new QEMU, a
-                // changed CPU): drop it and boot cold from the image.
+                // changed CPU): boot cold from the image, and drop the
+                // snapshot unless other VMs' disks are layered on it. A VM
+                // made earlier has its own disk on it, and keeps both.
+                let Some(backing) = fresh_backing.as_ref() else {
+                    let _ = self.save(&st);
+                    return Err(e);
+                };
                 tracing::warn!(error = %e, golden = %snap.dir.display(), "golden snapshot did not restore; booting cold");
-                self.drop_golden(&snap);
                 st.restore_from = None;
-                let backing = fresh_backing.as_deref().ok_or(e)?;
                 let _ = std::fs::remove_file(&st.disk);
-                img::create_overlay(backing, &st.disk).await?;
+                let disk = img::create_overlay(backing, &st.disk).await?;
                 if let Some(gb) = spec.disk_size_gb {
-                    img::grow_to(&st.disk, gb).await?;
+                    img::grow_to(&disk, gb).await?;
+                }
+                // This VM no longer uses it, on disk too.
+                self.save(&st)?;
+                if let Err(e) = self.drop_golden(&snap) {
+                    tracing::warn!(error = %e, "the golden snapshot that did not restore stays");
                 }
             }
             if st.restore_from.is_none() && !Self::is_running(&st) {
@@ -3561,7 +3656,8 @@ impl Runtime for QemuRuntime {
             return Err(VmmError::invalid("a VM needs at least 256 MiB of memory"));
         }
         if let Some(gb) = shape.disk_gb {
-            let have = img::info(&st.disk, true).await?.virtual_size;
+            let disk = self.admitted_disk(&st.disk)?;
+            let have = img::info(&disk, true).await?.virtual_size;
             if u64::from(gb) * 1024 * 1024 * 1024 < have {
                 return Err(VmmError::invalid(format!(
                     "a disk only grows: it is {} GiB, not {gb}",
@@ -3601,6 +3697,9 @@ impl Runtime for QemuRuntime {
             return Err(VmmError::AlreadyExists(new_name.to_string()));
         }
         let (from, to) = (self.dir(member), self.dir(new_name));
+        // A scan for golden snapshots in use must not miss the member while
+        // its directory moves.
+        let hold = self.hold_goldens().await?;
         std::fs::rename(&from, &to)?;
         // The member's QEMU re-opens its images through the alias.
         self.point_alias(member, &to)?;
@@ -3624,6 +3723,7 @@ impl Runtime for QemuRuntime {
             .filter(|v| !v.is_empty())
             .map(str::to_string);
         self.save(&st)?;
+        drop(hold);
         // The Space's token (and hostname): a seeded guest's cua-spacesd
         // follows its token file, so `Init` cannot rotate it; the identity
         // provider rewrites it. The member became a machine of its own when
@@ -3661,6 +3761,9 @@ impl Runtime for QemuRuntime {
         };
         let _owner = self.own(src_name).await;
         let _g = self.lock.lock().await;
+        // The source's disk may be layered on a golden snapshot, and the
+        // fork's will be too.
+        let _hold = self.hold_goldens().await?;
         if self.state_path(new_name).exists() {
             return Err(VmmError::AlreadyExists(new_name.to_string()));
         }
@@ -3682,7 +3785,11 @@ impl Runtime for QemuRuntime {
             }
             let (snap, firmware, ssh) = self.save_memory(&src, &dir.join("snapshot"), true).await?;
             let disk = dir.join("disk.qcow2");
-            if let Err(e) = img::create_overlay(&snap.disk(), &disk).await {
+            let made = match self.admitted_disk(&snap.disk()) {
+                Ok(d) => img::create_overlay(&d, &disk).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = made {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(e);
             }
@@ -3733,7 +3840,8 @@ impl Runtime for QemuRuntime {
                 )?;
                 let layers = self.layers_dir();
                 let layer = layers.join(format!("{src_name}-{snap}-{}.qcow2", unique_suffix()));
-                img::convert(&src.disk, &layer, false, Some(snap)).await?;
+                let disk = self.admitted_disk(&src.disk)?;
+                img::convert(&disk, &layer, false, Some(snap)).await?;
                 layer
             }
             (None, EntryKind::Base | EntryKind::Checkpoint) => src.disk.clone(),
@@ -3743,6 +3851,7 @@ impl Runtime for QemuRuntime {
                 layer
             }
         };
+        let backing = self.admitted_disk(&backing)?;
         let disk = dir.join("disk.qcow2");
         match (snapshot, src.kind) {
             // Every fork of a fork source starts with the same empty overlay
@@ -3757,7 +3866,9 @@ impl Runtime for QemuRuntime {
                 std::fs::create_dir_all(&dir)?;
                 std::fs::copy(&template, &disk)?;
             }
-            _ => img::create_overlay(&backing, &disk).await?,
+            _ => {
+                img::create_overlay(&backing, &disk).await?;
+            }
         }
         // A checkpoint's key may go with it; the fork keeps its own copy.
         let ssh = match &src.ssh {
@@ -3817,6 +3928,9 @@ impl Runtime for QemuRuntime {
         validate_name(checkpoint)?;
         let _owner = self.own(name).await;
         let _g = self.lock.lock().await;
+        // The disk may be layered on a golden snapshot, and the checkpoint's
+        // will be too.
+        let _hold = self.hold_goldens().await?;
         let mut st = self.load(name)?;
         if Self::is_running(&st) {
             refuse_tpm(&st, "a live checkpoint")?;
@@ -4139,8 +4253,7 @@ impl Runtime for QemuRuntime {
             if Self::is_running(&st) {
                 self.qmp(vm).await?.delvm(snap).await?;
             } else {
-                let d = st.disk.display().to_string();
-                host::run(img::qemu_img()?, &["snapshot", "-d", snap, &d]).await?;
+                img::delete_snapshot(&self.admitted_disk(&st.disk)?, snap).await?;
             }
             st.snapshots.retain(|s| s != snap);
             return self.save(&st);
@@ -4542,7 +4655,7 @@ mod tests {
             let layer = r.layers_dir().join(format!("l{i}.qcow2"));
             std::fs::write(&layer, b"x").unwrap();
             tasks.push(tokio::spawn(async move {
-                r.collect_layers().await.unwrap();
+                r.collect_layers().await;
                 assert!(
                     !layer.exists(),
                     "layer {i} still there after its delete returned"
@@ -5828,7 +5941,13 @@ mod tests {
         std::fs::write(&backing, b"not really a disk").unwrap();
         let spec = StartSpec::new("o1", ImageSource::disk(&backing));
         let overlay = r
-            .create_instance("o1", Some(&backing), None, &spec, None)
+            .create_instance(
+                "o1",
+                Some(&AdmittedDisk::admit(&backing).unwrap()),
+                None,
+                &spec,
+                None,
+            )
             .await
             .err();
         let blank = r.create_instance("b1", None, None, &spec, None).await.err();

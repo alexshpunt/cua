@@ -25,7 +25,7 @@ const MAPPING_GUARD: Duration = Duration::from_millis(900);
 // This observation owns no input lane. Its budget starts at the prior event.
 const HANDOFF_GRACE: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-pub const VALIDATE_LIMIT: Duration = Duration::from_millis(50);
+const VALIDATE_LIMIT: Duration = Duration::from_millis(50);
 
 /// What a protected action did with the user's focus. Direct foreground
 /// actions never need a loan.
@@ -472,20 +472,6 @@ impl Dispatch {
     /// across calls. This observation never substitutes for validation.
     pub fn focus_guard(&self) -> Option<(Mode, Window)> {
         self.on_loan(|loan| (loan.mode, loan.target))
-    }
-
-    /// True when an enclosing worker in this dispatch is actively holding a
-    /// validated foreground guard on `target_id` (e.g. an element-focus click
-    /// fallback running inside an already-guarded foreground keyboard call).
-    pub fn has_active_foreground_worker(&self, target_id: u64) -> bool {
-        let holds = |loan: &mut Loan| {
-            loan.busy
-                && loan.phase == Phase::Holding
-                && loan.mode != Mode::Background
-                && loan.target.id == target_id
-        };
-        let owner = self.owner.as_ref();
-        owner.and_then(|owner| owner.with_loan(holds)) == Some(true)
     }
 
     /// Check cancellation without extending the native input idle deadline.

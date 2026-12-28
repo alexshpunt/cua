@@ -39,6 +39,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod signals;
+#[cfg(test)]
+pub(crate) use signals::AxSignals;
+pub(crate) use signals::{note_displays, AxNotices, AxSignal, AxWait};
+
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
 const AX_SUBSCRIBE_TIMEOUT_SECONDS: f32 = 0.25;
 const AX_TEARDOWN_TIMEOUT_SECONDS: f32 = 0.25;
@@ -63,6 +68,10 @@ const NOTIFICATIONS: &[&str] = &[
     "AXUIElementDestroyed",
     "AXMenuOpened",
     "AXMenuClosed",
+    "AXValueChanged",
+    "AXSelectedChildrenChanged",
+    "AXSelectedRowsChanged",
+    "AXTitleChanged",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,24 +488,16 @@ fn invalidate_cache_for_ax_notification(name: &str, window_id: u64, is_non_windo
             if is_non_window_role {
                 return;
             }
-            let invalidates_parent = matches!(name, "AXUIElementDestroyed" | "AXWindowCreated");
             if let Ok(wid) = u32::try_from(window_id) {
                 if wid != 0 {
                     crate::windows::invalidate_window_description(wid);
-                    if invalidates_parent {
-                        crate::capture::invalidate_window_parent(wid);
-                    }
                 } else {
                     crate::windows::invalidate_window_description_cache();
-                    if invalidates_parent {
-                        crate::capture::invalidate_window_parent_cache();
-                    }
                 }
             }
         }
         "AXSheetCreated" => {
             crate::windows::invalidate_window_description_cache();
-            crate::capture::invalidate_window_parent_cache();
         }
         _ => {}
     }
@@ -564,40 +565,42 @@ unsafe extern "C" fn changed(
 
 /// Apply synchronous, non-IPC invalidations on `CFRunLoopGetMain()` so focus
 /// changes and primed-window invalidations do not wait behind queued blocking
-/// events on `cua-ax-dispatch`. Returns `true` when the notification is fully
-/// handled here and should not be enqueued (`AXFocusedUIElementChanged`).
+/// events on `cua-ax-dispatch`, and wake the [`AxWait`]s armed for it. Returns
+/// `true` when the notification is fully handled here and should not be
+/// enqueued: focused-element, value, selection and title changes.
 fn note_ax_notification_in_callback(pid: u32, name: &str) -> bool {
-    let own = pid == std::process::id();
-    if name == "AXFocusedUIElementChanged" {
-        if !own {
-            invalidate_focused_ui_element_epoch();
-        }
-        return true;
+    // Changes inside a window: no structure moves, so nothing is dispatched.
+    let content = matches!(
+        name,
+        "AXValueChanged" | "AXSelectedChildrenChanged" | "AXSelectedRowsChanged" | "AXTitleChanged"
+    );
+    let handled = content || name == "AXFocusedUIElementChanged";
+    if pid == std::process::id() {
+        return handled;
     }
-    if !own {
-        if !matches!(name, "AXMoved" | "AXResized") {
-            invalidate_focused_ui_element_epoch();
-        }
-        if matches!(
-            name,
-            "AXApplicationDeactivated"
-                | "AXFocusedWindowChanged"
-                | "AXMainWindowChanged"
-                | "AXWindowMiniaturized"
-                | "AXWindowDeminiaturized"
-                | "AXSheetCreated"
-                | "AXMenuOpened"
-                | "AXMenuClosed"
-        ) {
-            crate::input::skylight::invalidate_primed_key_windows();
-        }
+    if !content && !matches!(name, "AXMoved" | "AXResized") {
+        invalidate_focused_ui_element_epoch();
     }
-    false
+    if matches!(
+        name,
+        "AXApplicationDeactivated"
+            | "AXFocusedWindowChanged"
+            | "AXMainWindowChanged"
+            | "AXWindowMiniaturized"
+            | "AXWindowDeminiaturized"
+            | "AXSheetCreated"
+            | "AXMenuOpened"
+            | "AXMenuClosed"
+    ) {
+        crate::input::skylight::invalidate_primed_key_windows();
+    }
+    // Last, so a woken waiter never reads a cache this notice retires.
+    signals::note(pid, name);
+    handled
 }
 
 /// Ignore AX events for `cua-driver`'s own process or registered cursor-overlay
-/// windows so ordering/updating the overlay never bumps `DesktopState` epochs
-/// or flushes `WindowDescriptionCache`.
+/// windows so ordering/updating the overlay never bumps `DesktopState` epochs.
 fn should_ignore_overlay_ax_event(
     pid: u32,
     window_id: u64,
@@ -843,8 +846,7 @@ fn resolve_id_less_destroy(
     }
 }
 
-/// Invalidate only the cached descriptions of windows that are gone, and
-/// hand each close to `publish`.
+/// Hand each close to `publish`.
 fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Window)) {
     match outcome {
         IdLessDestroy::Churn => {}
@@ -865,23 +867,33 @@ fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Wind
     }
 }
 
+/// Tell `target_desktop` what the target's app has open.
+fn seed_open_windows(
+    target_desktop: &cua_driver_core::desktop_state::DesktopState,
+    target: Window,
+    on_screen: &[crate::windows::WindowDescription],
+) {
+    let own = on_screen
+        .iter()
+        .filter(|w| w.layer == 0 && w.pid as u32 == target.pid);
+    target_desktop.seed(own.map(|w| {
+        let window = Window {
+            pid: target.pid,
+            id: w.window_id.into(),
+        };
+        (window, Some(rounded(&w.bounds)))
+    }));
+}
+
 fn seed_and_adopt_from_cache(
     target_desktop: &cua_driver_core::desktop_state::DesktopState,
     target: Window,
 ) {
-    let pid = target.pid as i32;
-    target_desktop.seed(
-        crate::windows::cached_descriptions_for_pid(pid)
-            .into_iter()
-            .filter(|w| w.layer == 0 && w.is_on_screen)
-            .map(|w| {
-                let window = Window {
-                    pid: target.pid,
-                    id: w.window_id.into(),
-                };
-                (window, Some(rounded(&w.bounds)))
-            }),
-    );
+    let on_screen: Vec<_> = crate::windows::cached_descriptions_for_pid(target.pid as i32)
+        .into_iter()
+        .filter(|w| w.is_on_screen)
+        .collect();
+    seed_open_windows(target_desktop, target, &on_screen);
     if target.id != 0 {
         let cached = crate::windows::cached_window_description(target.id as u32)
             .as_ref()
@@ -890,6 +902,9 @@ fn seed_and_adopt_from_cache(
     }
 }
 
+/// Attach `AXObserver` for `target.pid` and seed/adopt strictly from the
+/// process-local window description cache with zero WindowServer IPC on both
+/// the caller thread and `cua-ax-events`.
 fn watch_on_desktop(
     target_desktop: &'static cua_driver_core::desktop_state::DesktopState,
     target: Window,
@@ -901,7 +916,6 @@ fn watch_on_desktop(
         if !has_main_queue() {
             return;
         }
-        crate::window_change_detector::invalidate_known_windows();
         crate::input::skylight::invalidate_primed_key_windows();
         seed_and_adopt_from_cache(target_desktop, target);
         run_subscribe(pid, ready);
@@ -1274,10 +1288,10 @@ mod tests {
         assert_eq!(outcome, IdLessDestroy::Vanished(vec![11]));
     }
 
-    /// Content churn leaves the window description cache alone, every
-    /// candidate is checked in one lookup, and a failed lookup fails closed.
+    /// Content churn closes nothing, every candidate is checked in one lookup,
+    /// and a failed lookup fails closed.
     #[test]
-    fn id_less_destroy_churn_keeps_cache_and_checks_all_windows_in_one_lookup() {
+    fn id_less_destroy_checks_all_windows_in_one_lookup() {
         let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1521,16 +1535,10 @@ mod tests {
         assert_eq!(reporter.record(2, t0 + OVERFLOW_WARN_INTERVAL), Some(12));
     }
 
-    #[test]
-    fn watch_seeds_from_cache_without_windowserver_ipc_or_blocking_on_stalled_prior() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::windows::invalidate_window_description_cache();
-        crate::windows::record_window_description_for_test(crate::windows::WindowDescription {
-            window_id: 0x7FFF_0201,
-            pid: 55,
+    fn described(window_id: u32, pid: i32) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id,
+            pid,
             app_name: "Demo".into(),
             title: "Main".into(),
             bounds: crate::windows::WindowBounds {
@@ -1542,22 +1550,66 @@ mod tests {
             layer: 0,
             is_on_screen: true,
             alpha: 1.0,
-        });
-        crate::windows::record_window_description_for_test(crate::windows::WindowDescription {
-            window_id: 0x7FFF_0202,
-            pid: 99,
-            app_name: "Other".into(),
-            title: "Other".into(),
-            bounds: crate::windows::WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 200.0,
-                height: 200.0,
-            },
-            layer: 0,
-            is_on_screen: true,
-            alpha: 1.0,
-        });
+        }
+    }
+
+    #[test]
+    fn a_watch_opens_only_the_apps_own_windows_with_their_bounds() {
+        let desktop = DesktopState::default();
+        let own = Window { pid: 55, id: 201 };
+        seed_open_windows(&desktop, own, &[described(201, 55), described(202, 99)]);
+        assert!(desktop.is_open(201));
+        assert!(!desktop.is_open(202));
+        let seeded = desktop.snapshot().epoch;
+        desktop.notice(Event::Configure(own), Some((12, 34, 640, 480)));
+        assert_eq!(desktop.snapshot().epoch, seeded, "nothing moved");
+        desktop.notice(Event::Configure(own), Some((13, 34, 640, 480)));
+        assert!(desktop.snapshot().epoch > seeded);
+    }
+
+    #[test]
+    fn a_watch_adopts_its_window_and_does_not_wait_for_a_stalled_setup() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
+        let desktop: &'static DesktopState = Box::leak(Box::default());
+        let watch = |target| {
+            watch_on_desktop(
+                desktop,
+                target,
+                || false,
+                |_, _| panic!("nothing is observed without a main queue"),
+            )
+        };
+        crate::windows::reset_thread_ipc_counters_for_test();
+        watch(Window { pid: 56, id: 299 });
+        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
+        assert!(desktop.is_open(299));
+
+        let (release, released) = mpsc::sync_channel::<()>(1);
+        assert!(
+            !desktop.feed("stalled", 70, Duration::from_millis(20), move |ready| {
+                let _ = released.recv_timeout(Duration::from_secs(2));
+                let _ = ready.up(true, || {});
+            })
+        );
+        let started = Instant::now();
+        watch(Window { pid: 70, id: 0 });
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let _ = release.send(());
+    }
+
+    #[test]
+    fn watch_seeds_from_cache_without_windowserver_ipc_or_blocking_on_stalled_prior() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
+        crate::windows::record_window_description_for_test(described(0x7FFF_0201, 55));
+        crate::windows::record_window_description_for_test(described(0x7FFF_0202, 99));
 
         static WORKER_COUNTERS: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
         static SUB_ENTERED: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
@@ -1600,17 +1652,16 @@ mod tests {
         assert_eq!(
             crate::windows::thread_ipc_counters_for_test(),
             (0, 0),
-            "watch caller thread must not invoke CGWindowListCopyWindowInfo or describe_window"
+            "watch caller thread must not invoke WindowServer IPC"
         );
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
             *WORKER_COUNTERS.get().unwrap().lock().unwrap(),
             Some((0, 0)),
-            "cua-ax-events thread must not invoke CGWindowListCopyWindowInfo or describe_window"
+            "cua-ax-events thread must not invoke WindowServer IPC"
         );
         assert!(machine.is_open(0x7FFF_0201));
         assert!(!machine.is_open(0x7FFF_0202));
-        // Matching Configure is suppressed when exact rounded bounds were seeded.
         let epoch_before = machine.snapshot().epoch;
         machine.notice(
             Event::Configure(Window {
@@ -1630,40 +1681,6 @@ mod tests {
         assert!(machine.snapshot().epoch > epoch_before);
         release_tx.send(()).unwrap();
         let _ = machine.feed("drain", 0, Duration::from_secs(2), |_| {});
-
-        // Uncached window id is adopted open without invoking describe_window.
-        crate::windows::reset_thread_ipc_counters_for_test();
-        watch_on_desktop(
-            machine,
-            Window {
-                pid: 56,
-                id: 0x7FFF_0299,
-            },
-            || false,
-            |_, _| panic!("must not subscribe without main queue"),
-        );
-        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
-        assert!(machine.is_open(0x7FFF_0299));
-
-        // Even with a stalled prior setup thread (no `stop` callback), watch_on_desktop returns immediately.
-        let (stalled_tx, stalled_rx) = mpsc::sync_channel::<()>(1);
-        let (unstall_tx, unstall_rx) = mpsc::sync_channel::<()>(1);
-        assert!(
-            !machine.feed("stalled", 70, Duration::from_millis(20), move |ready| {
-                let _ = stalled_tx.send(());
-                let _ = unstall_rx.recv_timeout(Duration::from_secs(2));
-                let _ = ready.up(true, || {});
-            })
-        );
-        stalled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let started = Instant::now();
-        watch_on_desktop(machine, Window { pid: 70, id: 0 }, || false, |_, _| {});
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "watch must not block on stalled prior setup thread: {:?}",
-            started.elapsed()
-        );
-        let _ = unstall_tx.send(());
     }
 
     #[test]
@@ -1672,24 +1689,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let seed = |id: u32| {
-            crate::windows::record_window_description_for_test(crate::windows::WindowDescription {
-                window_id: id,
-                pid: 123,
-                app_name: "Demo".into(),
-                title: "Win".into(),
-                bounds: crate::windows::WindowBounds {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 300.0,
-                    height: 200.0,
-                },
-                layer: 0,
-                is_on_screen: true,
-                alpha: 1.0,
-            });
+            crate::windows::record_window_description_for_test(described(id, 123));
         };
 
-        // Non-window child destroy leaves the window entry intact.
         seed(0x7FFF_0301);
         invalidate_cache_for_ax_notification("AXUIElementDestroyed", 0x7FFF_0301, true);
         assert!(crate::windows::cached_window_description(0x7FFF_0301).is_some());
@@ -1697,6 +1699,8 @@ mod tests {
         for name in [
             "AXMoved",
             "AXResized",
+            "AXWindowMiniaturized",
+            "AXWindowDeminiaturized",
             "AXUIElementDestroyed",
             "AXWindowCreated",
         ] {
@@ -1713,7 +1717,6 @@ mod tests {
             );
         }
 
-        // AXSheetCreated clears the cache.
         seed(0x7FFF_0302);
         invalidate_cache_for_ax_notification("AXSheetCreated", 0x7FFF_0302, false);
         assert!(crate::windows::cached_window_description(0x7FFF_0302).is_none());
@@ -1795,7 +1798,6 @@ mod tests {
         });
         mark_active_observer_attached(1, generation);
         assert_eq!(active_primed_observer_generation(42), None);
-        assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 
         // Subscribed + mark_active_observer_attached activates all helpers.
@@ -1841,10 +1843,8 @@ mod tests {
         ] {
             *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(missing);
             assert_eq!(active_primed_observer_generation(42), None);
-            assert_eq!(active_geometry_observer_generation(42), Some(generation));
         }
 
-        // Clearing geometry or focused_element flags disables only their respective helper.
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
             geometry_registered: false,
             ..full
@@ -1952,6 +1952,59 @@ mod tests {
                 before + 1,
                 "{note} must invalidate PrimedKeyWindows immediately in callback"
             );
+        }
+
+        // Content notices are handled here: no cache, no dispatch, and no
+        // desktop change, but the wait armed for them ends.
+        for (note, signals) in [
+            ("AXValueChanged", &[AxSignal::ValueChanged]),
+            ("AXSelectedChildrenChanged", &[AxSignal::Selection]),
+            ("AXSelectedRowsChanged", &[AxSignal::Selection]),
+        ] {
+            let caches = crate::input::skylight::thread_primed_invalidations_for_test;
+            let before = caches();
+            let wait = AxWait::arm(foreign_pid as i32, signals);
+            assert!(
+                note_ax_notification_in_callback(foreign_pid, note),
+                "{note}"
+            );
+            assert!(wait.arrived(Duration::ZERO), "{note} wakes its waiter");
+            assert_eq!(caches(), before, "{note}");
+            // Tests on other threads move this process-wide epoch too, so one
+            // undisturbed try is the proof; a bump of its own fails them all.
+            let epoch = || FOCUSED_UI_ELEMENT_EPOCH.load(Ordering::SeqCst);
+            assert!(
+                (0..50).any(|_| {
+                    let before = epoch();
+                    note_ax_notification_in_callback(foreign_pid, note);
+                    epoch() == before
+                }),
+                "{note} must not retire the focused element"
+            );
+            assert!(note_ax_notification_in_callback(std::process::id(), note));
+        }
+
+        // Focus and activation notices wake theirs, after the caches are gone.
+        for (note, signal, handled) in [
+            (
+                "AXFocusedUIElementChanged",
+                &[AxSignal::FocusedElement],
+                true,
+            ),
+            ("AXApplicationActivated", &[AxSignal::Activated], false),
+            ("AXApplicationDeactivated", &[AxSignal::Deactivated], false),
+            ("AXMainWindowChanged", &[AxSignal::KeyWindow], false),
+        ] {
+            let wait = AxWait::arm(foreign_pid as i32, signal);
+            assert_eq!(note_ax_notification_in_callback(foreign_pid, note), handled);
+            assert!(wait.arrived(Duration::ZERO), "{note} wakes its waiter");
+            // The driver's own windows never answer for another app.
+            let own = AxWait::arm(std::process::id() as i32, signal);
+            assert_eq!(
+                note_ax_notification_in_callback(std::process::id(), note),
+                handled
+            );
+            assert!(!own.arrived(Duration::ZERO), "{note}");
         }
 
         // Geometry notifications do not invalidate PrimedKeyWindows or focused element epoch.

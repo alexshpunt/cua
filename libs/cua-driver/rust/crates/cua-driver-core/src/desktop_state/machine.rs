@@ -7,11 +7,11 @@
 //!
 //! A notice is a reason to re-read the native fact, never proof of input
 //! delivery. No platform call, client callback or I/O runs under the lock.
-//! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
+//! See cua-driver-live/models/desktop_state.tla for the admission/cleanup boundary.
 
 use super::loan::Loan;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -90,6 +90,9 @@ pub(super) struct State {
     /// The thread that expires and restores loans runs.
     pub(super) timer: bool,
     filter: Filter,
+    /// Every normal window on screen, kept current from the last full list by
+    /// the notices since. `None` once a notice did not say which window.
+    listed: Option<HashSet<u64>>,
     /// Starts the native feed for a target.
     feeder: Option<fn(Window)>,
     /// The source whose end is the desktop's. Zero is none.
@@ -132,6 +135,18 @@ impl State {
             _ => view.epoch += 1,
         }
         let epoch = view.epoch;
+        match (event, &mut self.listed) {
+            (Event::Open(w) | Event::Modal(w), Some(listed)) if w.id != 0 => {
+                listed.insert(w.id);
+            }
+            (Event::Close(w), Some(listed)) => {
+                listed.remove(&w.id);
+            }
+            (Event::Open(_) | Event::Modal(_) | Event::WindowList | Event::Disconnected, _) => {
+                self.listed = None;
+            }
+            _ => {}
+        }
         match event {
             Event::Focus(window) => {
                 view.focus = (window != Window::default()).then_some(window);
@@ -269,7 +284,7 @@ impl DesktopState {
     fn wait<T>(
         &self,
         deadline: Instant,
-        tick: Duration,
+        tick: impl Fn(&DesktopSnapshot) -> Duration,
         mark: fn(&DesktopSnapshot) -> u64,
         mut read: impl FnMut(DesktopSnapshot) -> Option<T>,
     ) -> Option<T> {
@@ -282,7 +297,8 @@ impl DesktopState {
             if expired {
                 return None;
             }
-            let left = deadline.saturating_duration_since(Instant::now()).min(tick);
+            let left = deadline.saturating_duration_since(Instant::now());
+            let left = left.min(tick(&before));
             let unmoved = |s: &mut State| mark(&s.view) == mark(&before);
             drop(unpoisoned(self.changed.wait_timeout_while(
                 self.lock(),
@@ -298,7 +314,7 @@ impl DesktopState {
         deadline: Instant,
         read: impl FnMut(DesktopSnapshot) -> Option<T>,
     ) -> Option<T> {
-        self.wait(deadline, Duration::MAX, |s| s.sequence, read)
+        self.wait(deadline, |_| Duration::MAX, |s| s.sequence, read)
     }
 
     /// Read again on every structural change, and at least each `tick`, for a
@@ -309,6 +325,21 @@ impl DesktopState {
         tick: Duration,
         mut read: impl FnMut() -> Option<T>,
     ) -> Option<T> {
+        self.wait(deadline, |_| tick, |s| s.epoch, |_| read())
+    }
+
+    /// [`Self::poll`] for a native fact that the feed usually announces. A
+    /// connected feed re-reads on its notices, and each `missed` in case the
+    /// target sent none. Without a feed nothing announces the fact, so it is
+    /// re-read each `unfed`.
+    pub fn await_fact<T>(
+        &self,
+        deadline: Instant,
+        unfed: Duration,
+        missed: Duration,
+        mut read: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        let tick = |s: &DesktopSnapshot| if s.connected { missed } else { unfed };
         self.wait(deadline, tick, |s| s.epoch, |_| read())
     }
 
@@ -335,7 +366,7 @@ impl DesktopState {
             noticed || Instant::now() >= deadline
         };
         let read = |now| (due(now) && read()).then_some(());
-        self.wait(deadline, Duration::MAX, |s| s.epoch, read)
+        self.wait(deadline, |_| Duration::MAX, |s| s.epoch, read)
             .is_some()
     }
 
@@ -343,7 +374,7 @@ impl DesktopState {
     /// passes: one turn of a loop that read the epoch before its own facts.
     pub fn changed_after(&self, epoch: u64, deadline: Instant) {
         let changed = |s: DesktopSnapshot| (s.epoch != epoch).then_some(());
-        self.wait(deadline, Duration::MAX, |s| s.epoch, changed);
+        self.wait(deadline, |_| Duration::MAX, |s| s.epoch, changed);
     }
 
     /// Async equivalent for a caller that has already sampled its predicate.
@@ -1358,7 +1389,26 @@ impl DesktopState {
         for (window, bounds) in windows {
             filter.adopt(window, bounds);
         }
-        self.lock().filter = filter;
+        let mut state = self.lock();
+        (state.filter, state.listed) = (filter, None);
+    }
+
+    /// Keep a full list of the normal windows on screen, read while the view
+    /// was at `windows_epoch`.
+    pub fn list(&self, windows_epoch: u64, windows: impl IntoIterator<Item = u64>) {
+        let mut state = self.lock();
+        if state.view.connected && state.view.windows_epoch == windows_epoch {
+            state.listed = Some(windows.into_iter().collect());
+        }
+    }
+
+    /// That list, while the view still is at `windows_epoch`.
+    pub fn listed(&self, windows_epoch: u64) -> Option<HashSet<u64>> {
+        let state = self.lock();
+        let listed = state.listed.as_ref();
+        listed
+            .filter(|_| state.view.connected && state.view.windows_epoch == windows_epoch)
+            .cloned()
     }
 
     /// A window the caller already works with opens no more.
@@ -1622,6 +1672,63 @@ mod tests {
         });
         thread.join().unwrap();
         assert!(held.is_some() && started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_awaited_fact_is_read_on_a_notice_and_never_on_a_stale_one() {
+        let hour = Duration::from_secs(3600);
+        let desktop = Arc::new(DesktopState::default());
+        desktop.publish(Event::Connected);
+        // Known before the wait began: no reason to read twice.
+        desktop.publish(Event::WindowList);
+        let (reads, read) = std::sync::mpsc::channel();
+        let restored = Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let (desktop, restored) = (desktop.clone(), restored.clone());
+            thread::spawn(move || {
+                desktop.await_fact(Instant::now() + hour, Duration::ZERO, hour, || {
+                    let seen = restored.load(Ordering::Acquire);
+                    reads.send(seen).unwrap();
+                    seen.then_some(())
+                })
+            })
+        };
+        let next = || read.recv_timeout(Duration::from_secs(10));
+        assert_eq!(next(), Ok(false));
+        // Neither the older notices nor a repaint ask for another read.
+        desktop.publish(Event::Paint(7));
+        assert!(read.recv_timeout(Duration::from_millis(50)).is_err());
+        restored.store(true, Ordering::Release);
+        desktop.publish(Event::Configure(Window { pid: 42, id: 7 }));
+        assert_eq!(next(), Ok(true));
+        assert_eq!(waiting.join().unwrap(), Some(()));
+    }
+
+    #[test]
+    fn an_awaited_fact_falls_back_to_the_tick_of_its_feed_and_to_the_deadline() {
+        let hour = Duration::from_secs(3600);
+        let soon = Duration::from_millis(1);
+        for connected in [false, true] {
+            let desktop = DesktopState::default();
+            desktop.set_connected(&mut desktop.lock(), connected);
+            let (unfed, missed) = if connected {
+                (hour, soon)
+            } else {
+                (soon, hour)
+            };
+            let third = |mut reads: u32| {
+                move || {
+                    reads += 1;
+                    (reads == 3).then_some(reads)
+                }
+            };
+            let end = Instant::now() + hour;
+            assert_eq!(desktop.await_fact(end, unfed, missed, third(0)), Some(3));
+            // The last read is made at the deadline, not before it.
+            let end = Instant::now() + Duration::from_millis(20);
+            let late = || (Instant::now() >= end).then_some(());
+            assert_eq!(desktop.await_fact(end, hour, hour, late), Some(()));
+        }
     }
 
     #[test]

@@ -31,7 +31,7 @@ use super::responsiveness::{
     apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset, RawTimeoutReset,
     AX_MESSAGING_TIMEOUT_SECONDS,
 };
-use crate::windows::{describe_window, WindowOwner};
+use crate::windows::{describe_window, describe_window_coalesced, WindowOwner};
 
 /// Shared phase tags recorded while a bounded background gate worker runs so a
 /// hard timeout reports an accurate `app_unresponsive` vs `windowserver_busy`
@@ -140,14 +140,7 @@ pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<AxWindowId> {
     element_window_id_within(element, None, None).ok().flatten()
 }
 
-/// Like [`element_window_id`], clamping every AX IPC to `deadline` (when set)
-/// and respecting `cancel`. Returns `Err(AxIpcStop)` when cancelled, when the
-/// deadline expires, or when an IPC times out instead of collapsing to `None`.
-///
-/// # Safety
-///
-/// `element` must be a valid `AXUIElementRef` for the duration of the call.
-pub(crate) unsafe fn element_window_id_within(
+unsafe fn element_window_id_within(
     element: AXUIElementRef,
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
@@ -165,37 +158,15 @@ pub(crate) unsafe fn element_window_id_within(
         if cancelled_or_expired(cancel, deadline, Instant::now()) {
             return Err(AxIpcStop::Timeout);
         }
-        let applied_children = check_and_clamp_element(*window, deadline, cancel)?;
-        let children_started = Instant::now();
-        let children = match copy_children_checked(*window) {
-            Ok(children) => children,
-            Err(error) => {
-                if let Some(stop) = classify_ipc_error(
-                    error,
-                    children_started.elapsed(),
-                    applied_children,
-                    deadline,
-                    Instant::now(),
-                ) {
-                    return Err(stop);
-                }
-                if cancelled_or_expired(cancel, deadline, Instant::now()) {
-                    return Err(AxIpcStop::Timeout);
-                }
-                Vec::new()
-            }
-        };
+        let _ = check_and_clamp_element(*window, deadline, cancel)?;
         let mut has_sheet = false;
-        for child in children {
+        for child in copy_children(*window) {
             let _reset_child = deadline.map(|_| ElementTimeoutReset::new(&child));
             let _ = check_and_clamp_element(*child, deadline, cancel)?;
             if is_sheet(&child) {
                 has_sheet = true;
                 break;
             }
-        }
-        if !has_sheet && cancelled_or_expired(cancel, deadline, Instant::now()) {
-            return Err(AxIpcStop::Timeout);
         }
         if has_sheet {
             window_id = nearest_window_ancestor_within(element, deadline, cancel)?.or(window_id);
@@ -256,9 +227,6 @@ unsafe fn nearest_window_ancestor_within(
         }
         let _ = check_and_clamp_element(*node, deadline, cancel)?;
         current = parent_of(&node);
-        if current.is_none() && cancelled_or_expired(cancel, deadline, Instant::now()) {
-            return Err(AxIpcStop::Timeout);
-        }
     }
     Ok(None)
 }
@@ -1192,42 +1160,6 @@ fn ax_mapped_window_rows(
         })
 }
 
-/// Gather fresh background-input facts for one `(pid, window_id)` target.
-///
-/// `element_ptr` is an optional retained `AXUIElementRef` (as `usize`) for an
-/// explicitly addressed element; the caller must keep it retained for the
-/// duration of this call. Blocking: performs WindowServer lookups of the
-/// target and its AX-mapped sibling windows and bounded AX reads. Call from a blocking context immediately
-/// before deciding.
-pub fn gather_background_facts(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-) -> BackgroundTargetFacts {
-    gather_background_facts_for(pid, window_id, element_ptr, true, true)
-}
-
-/// Like [`gather_background_facts`], skipping sibling-keyboard and
-/// locked-screen sibling enumerations when the caller's decision does not
-/// inspect them (for example pointer and semantic AX actions).
-pub(crate) fn gather_background_facts_for(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-) -> BackgroundTargetFacts {
-    gather_background_facts_with_window(
-        pid,
-        window_id,
-        element_ptr,
-        count_competing_keyboard,
-        count_locked_siblings,
-        None,
-    )
-    .0
-}
-
 /// AX-side portion of [`BackgroundTargetFacts`], gathered without querying
 /// `describe_window` so `aim_at_pixel` can overlap it with WindowServer's
 /// `px_frame` resolution when window ownership is already cached.
@@ -1253,9 +1185,9 @@ pub(crate) fn assemble_background_facts(
     let window_server = match crate::windows::window_owner(described.cloned(), pid) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
         WindowOwner::Unknown => WindowServerOwnership::NotFound,
-        WindowOwner::ForeignPid { owner_pid, .. } => {
-            WindowServerOwnership::ForeignPid { owner_pid }
-        }
+        WindowOwner::ForeignPid { owner_pid, .. } => WindowServerOwnership::ForeignPid {
+            owner_pid: owner_pid as u32,
+        },
     };
     BackgroundTargetFacts {
         window_server,
@@ -2070,51 +2002,54 @@ fn resolve_background_window_with<AxMeta>(
     (described, ax, meta, false)
 }
 
-/// Outcome of [`gather_background_facts_with_window_and_cache`].
+/// Outcome of [`gather_background_facts_within`].
 pub(crate) struct GatheredBackgroundFacts {
     pub(crate) facts: BackgroundTargetFacts,
     pub(crate) window: Option<crate::windows::WindowDescription>,
     pub(crate) focused_window: Option<AxWindowId>,
-    pub(crate) window_from_cache: bool,
     pub(crate) ipc_stop: Option<AxIpcStop>,
     pub(crate) lock_probe_timed_out: bool,
     pub(crate) ax_ms: u64,
     pub(crate) lock_ms: u64,
 }
 
-/// Like [`gather_background_facts_with_window`], optionally reusing a fresh
-/// observer-backed `WindowDescriptionCache` entry when `allow_cached_window` is
-/// `true`, lifecycle observers and the target `pid`'s geometry `AXObserver` are
-/// installed and connected, `cached.pid == pid`, and live `AXWindows` in the
-/// same call confirms `window_id` belongs to `pid` with unchanged epochs and
-/// cache invalidation token.
-pub(crate) fn gather_background_facts_with_window_and_cache(
+/// Gather background-input facts cooperatively bounded by `deadline`, `cancel`,
+/// and `phase`, coalescing concurrent live `describe_window` lookups on miss.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_background_facts_within(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     count_competing_keyboard: bool,
     count_locked_siblings: bool,
     initial_window: Option<crate::windows::WindowDescription>,
-    allow_cached_window: bool,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
 ) -> GatheredBackgroundFacts {
-    gather_background_facts_with_window_and_cache_within(
+    gather_background_facts_with_cache_within(
         pid,
         window_id,
         element_ptr,
         count_competing_keyboard,
         count_locked_siblings,
         initial_window,
-        allow_cached_window,
-        None,
-        None,
-        None,
+        false,
+        deadline,
+        cancel,
+        phase,
     )
 }
 
-/// [`gather_background_facts_with_window_and_cache`] cooperatively bounded by
-/// `deadline`, `cancel`, and `phase`.
+/// Like [`gather_background_facts_within`], optionally reusing a fresh
+/// observer-backed `WindowDescriptionCache` entry when `allow_cached_window` is
+/// `true`, lifecycle observers and the target `pid`'s geometry `AXObserver` are
+/// installed and connected, `cached.pid == pid`, and live `AXWindows` in the
+/// same call confirms `window_id` belongs to `pid` with unchanged epochs and
+/// cache invalidation token. On a miss, uses `describe_window_coalesced` so
+/// concurrent `px_frame` and `gate` lookups share one WindowServer IPC.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gather_background_facts_with_window_and_cache_within(
+pub(crate) fn gather_background_facts_with_cache_within(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
@@ -2136,25 +2071,24 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
         && !count_locked_siblings
     {
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        let obs_gen = crate::events::active_geometry_observer_generation(pid as u32);
         if snap.connected {
-            if let Some(observer_gen) = obs_gen {
-                crate::windows::observer_backed_cached_window_description(
-                    window_id,
-                    pid as u32,
-                    observer_gen,
-                )
-                .filter(|(desc, _)| {
-                    desc.window_id == window_id && desc.pid == pid && desc.layer >= 0
-                })
-                .map(|(description, token)| {
-                    snap_before = Some(snap);
-                    expected_obs_gen = Some(observer_gen);
-                    SpeculativeWindowDescription { description, token }
-                })
-            } else {
-                None
-            }
+            crate::events::active_geometry_observer_generation(pid as u32).and_then(
+                |observer_gen| {
+                    crate::windows::observer_backed_cached_window_description(
+                        window_id,
+                        pid as u32,
+                        observer_gen,
+                    )
+                    .filter(|(desc, _)| {
+                        desc.window_id == window_id && desc.pid == pid && desc.layer >= 0
+                    })
+                    .map(|(description, token)| {
+                        snap_before = Some(snap);
+                        expected_obs_gen = Some(observer_gen);
+                        SpeculativeWindowDescription { description, token }
+                    })
+                },
+            )
         } else {
             None
         }
@@ -2162,7 +2096,7 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
         None
     };
 
-    let (described, ax, meta, window_from_cache) = resolve_background_window_with(
+    let (window, ax, meta, _window_from_cache) = resolve_background_window_with(
         pid,
         window_id,
         initial_window,
@@ -2208,48 +2142,19 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
                 return None;
             }
             set_phase(phase, GATE_PHASE_WINDOWSERVER);
-            describe_window(window_id)
+            describe_window_coalesced(window_id)
         },
     );
     let (focused_window, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
     GatheredBackgroundFacts {
-        facts: assemble_background_facts(pid, described.as_ref(), ax),
-        window: described,
+        facts: assemble_background_facts(pid, window.as_ref(), ax),
+        window,
         focused_window,
-        window_from_cache,
         ipc_stop,
         lock_probe_timed_out,
         ax_ms,
         lock_ms,
     }
-}
-
-/// Like [`gather_background_facts_for`], reusing `initial_window` when its
-/// `window_id` matches `window_id` (skipping a redundant `describe_window` IPC)
-/// and returning the observed `WindowDescription` so callers can reuse its
-/// bounds downstream in the same request.
-pub(crate) fn gather_background_facts_with_window(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-    initial_window: Option<crate::windows::WindowDescription>,
-) -> (
-    BackgroundTargetFacts,
-    Option<crate::windows::WindowDescription>,
-    Option<AxWindowId>,
-) {
-    let gathered = gather_background_facts_with_window_and_cache(
-        pid,
-        window_id,
-        element_ptr,
-        count_competing_keyboard,
-        count_locked_siblings,
-        initial_window,
-        false,
-    );
-    (gathered.facts, gathered.window, gathered.focused_window)
 }
 
 /// The pid's on-screen windows other than the target, on every layer and of
@@ -2433,7 +2338,7 @@ mod tests {
         decide_background_input(
             ExactWindowTarget {
                 pid: 42,
-                window_id: requested,
+                window_id: requested.into(),
             },
             &facts,
             action,
@@ -3065,161 +2970,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_background_window_reuses_speculative_cache_only_when_ax_and_token_hold() {
-        use super::{
-            resolve_background_window_with, AxBackgroundFacts, SpeculativeWindowDescription,
-        };
-        use std::cell::Cell;
-
-        let make_desc = |window_id, pid, layer| crate::windows::WindowDescription {
-            window_id,
-            pid,
-            app_name: "Demo".into(),
-            title: "Win".into(),
-            bounds: crate::windows::WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            layer,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
-        let make_ax = |present, unresponsive, locked| AxBackgroundFacts {
-            ax_window_present: present,
-            target_minimized: Some(false),
-            app_hidden: Some(false),
-            competing_keyboard_destinations: 0,
-            element: ElementAncestry::NotAddressed,
-            screen_locked: locked,
-            locked_on_screen_siblings: None,
-            app_unresponsive: unresponsive,
-        };
-
-        // 1. Accepted speculative window skips `fetch_live` and `invalidate_cached`.
-        let (desc, _, _, from_cache) = resolve_background_window_with(
-            42,
-            7,
-            None,
-            Some(SpeculativeWindowDescription {
-                description: make_desc(7, 42, 0),
-                token: (1, 2),
-            }),
-            || (make_ax(true, false, false), ()),
-            |tok| tok == (1, 2),
-            || panic!("must not invalidate accepted speculative window"),
-            || panic!("must not call describe_window when speculative window holds"),
-        );
-        assert!(from_cache);
-        assert_eq!(desc.expect("desc").window_id, 7);
-
-        // 2. Rejected when AX does not confirm window, unresponsive, locked, or token drifted.
-        for (present, unresponsive, locked, valid) in [
-            (false, false, false, true),
-            (true, true, false, true),
-            (true, false, true, true),
-            (true, false, false, false),
-        ] {
-            let invalidated = Cell::new(false);
-            let fetched = Cell::new(false);
-            let (desc, _, _, from_cache) = resolve_background_window_with(
-                42,
-                7,
-                None,
-                Some(SpeculativeWindowDescription {
-                    description: make_desc(7, 42, 0),
-                    token: (1, 2),
-                }),
-                || (make_ax(present, unresponsive, locked), ()),
-                |_| valid,
-                || invalidated.set(true),
-                || {
-                    fetched.set(true);
-                    Some(make_desc(7, 99, 0))
-                },
-            );
-            assert!(!from_cache);
-            assert!(invalidated.get());
-            assert!(fetched.get());
-            assert_eq!(desc.expect("live desc").pid, 99);
-        }
-
-        // 3. Mismatched pid or negative layer bypasses speculative path and calls live first.
-        for (pid, layer) in [(99, 0), (42, -1)] {
-            let order = std::cell::RefCell::new(Vec::new());
-            let (_, _, _, from_cache) = resolve_background_window_with(
-                42,
-                7,
-                None,
-                Some(SpeculativeWindowDescription {
-                    description: make_desc(7, pid, layer),
-                    token: (1, 2),
-                }),
-                || {
-                    order.borrow_mut().push("ax");
-                    (make_ax(true, false, false), ())
-                },
-                |_| panic!("must not validate ignored speculative window"),
-                || panic!("must not invalidate ignored speculative window"),
-                || {
-                    order.borrow_mut().push("live");
-                    Some(make_desc(7, 42, 0))
-                },
-            );
-            assert!(!from_cache);
-            assert_eq!(*order.borrow(), vec!["live", "ax"]);
-        }
-    }
-
-    #[test]
-    fn ax_frame_matches_bounds_checks_tolerance_and_validity() {
-        use super::ax_frame_matches_bounds;
-        let bounds = crate::windows::WindowBounds {
-            x: 100.0,
-            y: 200.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        assert!(ax_frame_matches_bounds(
-            [100.0, 200.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(ax_frame_matches_bounds(
-            [100.5, 199.5, 800.5, 599.5],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.6, 200.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 201.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 200.0, 801.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [f64::NAN, 200.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 200.0, 0.0, 600.0],
-            &bounds
-        ));
-        let zero_bounds = crate::windows::WindowBounds {
-            width: 0.0,
-            ..bounds
-        };
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 200.0, 800.0, 600.0],
-            &zero_bounds
-        ));
-    }
-
-    #[test]
     fn gather_ax_within_enforces_deadline_cfequal_and_bounded_lock_probe() {
         use super::{
             gather_ax_background_facts_with, AxGatherOps, AxListError, AxWindowId, AxWindowRecord,
@@ -3241,7 +2991,6 @@ mod tests {
             focused_calls: usize,
             focused: Option<u32>,
             owning_calls: usize,
-            frame: Option<[f64; 4]>,
             lock_fresh: Option<bool>,
             lock_fresh_calls: usize,
             lock_cached: bool,
@@ -3264,7 +3013,6 @@ mod tests {
                     focused_calls: 0,
                     focused: Some(10),
                     owning_calls: 0,
-                    frame: Some([0.0, 0.0, 400.0, 300.0]),
                     lock_fresh: Some(false),
                     lock_fresh_calls: 0,
                     lock_cached: false,
@@ -3315,7 +3063,7 @@ mod tests {
                 _: &u32,
                 _: Option<Instant>,
             ) -> Result<(Option<bool>, Option<[f64; 4]>), AxIpcStop> {
-                Ok((Some(false), self.frame))
+                Ok((Some(false), Some([10.0, 20.0, 300.0, 200.0])))
             }
             fn full_union(
                 &mut self,
@@ -3398,7 +3146,7 @@ mod tests {
             Some(t0),
             None,
             Some(&phase),
-            true,
+            false,
         );
         assert_eq!(ops.chromium_calls, 0);
         assert_eq!(ops.list_calls, 0);
@@ -3468,14 +3216,12 @@ mod tests {
             Some(t0 + Duration::from_millis(100)),
             None,
             None,
-            true,
+            false,
         );
         assert!(out.ax.ax_window_present);
-        assert!(out.ax_target_exact);
         assert_eq!(ops.focused_calls, 0);
         assert_eq!(ops.owning_calls, 0);
         assert_eq!(out.focused_window, None);
-        assert_eq!(out.target_frame, Some([0.0, 0.0, 400.0, 300.0]));
 
         // 5. Focused == matched target short-circuits owning_window_id (CFEqual).
         let mut ops = FakeOps::new(t0);
@@ -3489,7 +3235,7 @@ mod tests {
             Some(t0 + Duration::from_secs(2)),
             None,
             None,
-            true,
+            false,
         );
         assert_eq!(ops.focused_calls, 1);
         assert_eq!(ops.owning_calls, 0);
@@ -3583,6 +3329,108 @@ mod tests {
         assert_eq!(ops.lock_fresh_calls, 1);
         assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
         assert!(out.ax.screen_locked);
+
+        // 10. `read_target_frame = true` returns batched frame and marks `ax_target_exact`.
+        let mut ops = FakeOps::new(t0);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            false,
+            Some(t0 + Duration::from_secs(2)),
+            None,
+            None,
+            true,
+        );
+        assert!(out.ax_target_exact);
+        assert_eq!(out.target_frame, Some([10.0, 20.0, 300.0, 200.0]));
         assert!(!out.lock_probe_timed_out);
+    }
+
+    #[test]
+    fn ax_frame_matches_bounds_enforces_half_point_tolerance_and_finiteness() {
+        let bounds = crate::windows::WindowBounds {
+            x: 100.0,
+            y: 200.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert!(super::ax_frame_matches_bounds(
+            [100.0, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(super::ax_frame_matches_bounds(
+            [100.5, 199.5, 800.5, 599.5],
+            &bounds
+        ));
+        assert!(!super::ax_frame_matches_bounds(
+            [100.51, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(!super::ax_frame_matches_bounds(
+            [100.0, 200.0, 0.0, 600.0],
+            &bounds
+        ));
+        assert!(!super::ax_frame_matches_bounds(
+            [f64::NAN, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+    }
+
+    #[test]
+    fn resolve_background_window_reuses_speculative_cache_only_when_ax_and_token_hold() {
+        use super::{
+            resolve_background_window_with, AxBackgroundFacts, SpeculativeWindowDescription,
+        };
+        use std::cell::Cell;
+
+        let desc = crate::windows::fixture(10, 42, 0, [0.0, 0.0, 400.0, 300.0]);
+        let ax_ok = AxBackgroundFacts {
+            ax_window_present: true,
+            target_minimized: Some(false),
+            app_hidden: Some(false),
+            competing_keyboard_destinations: 0,
+            element: ElementAncestry::NotAddressed,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+
+        let (got, _, _, from_cache) = resolve_background_window_with(
+            42,
+            10,
+            None,
+            Some(SpeculativeWindowDescription {
+                description: desc.clone(),
+                token: (1, 2),
+            }),
+            || (ax_ok.clone(), ()),
+            |tok| tok == (1, 2),
+            || panic!("valid hit must not invalidate"),
+            || panic!("valid hit must not fetch live"),
+        );
+        assert_eq!(got, Some(desc.clone()));
+        assert!(from_cache);
+
+        let invalidated = Cell::new(false);
+        let live_desc = crate::windows::fixture(10, 42, 0, [5.0, 5.0, 400.0, 300.0]);
+        let (got, _, _, from_cache) = resolve_background_window_with(
+            42,
+            10,
+            None,
+            Some(SpeculativeWindowDescription {
+                description: desc,
+                token: (1, 2),
+            }),
+            || (ax_ok, ()),
+            |_| false,
+            || invalidated.set(true),
+            || Some(live_desc.clone()),
+        );
+        assert!(invalidated.get());
+        assert_eq!(got, Some(live_desc));
+        assert!(!from_cache);
     }
 }

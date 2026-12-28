@@ -233,7 +233,6 @@ pub fn element_at_screen_position(pid: i32, x: f64, y: f64) -> Option<Ax> {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXValueCreate(the_type: AXValueType, value_ptr: *const c_void) -> AXValueRef;
-    pub fn AXValueGetType(value: AXValueRef) -> AXValueType;
     pub fn AXValueGetTypeID() -> CFTypeID;
     pub fn AXValueGetValue(
         value: AXValueRef,
@@ -477,7 +476,7 @@ pub(super) fn stringish_of(value: &CFType) -> Option<StringishAttrValue> {
 /// Copy an attribute that may be a `CFString`, `CFNumber`, or `CFBoolean`.
 ///
 /// The returned pair lets the tree walker preserve its historical CFString-only
-/// markdown while using the same single AX read for structured control state.
+/// text while using the same single AX read for structured control state.
 /// Numbers render without a trailing `.0` when integral (`8`, not `8.0`), and
 /// booleans render as `1`/`0` to match AppKit's two-state controls.
 ///
@@ -636,6 +635,17 @@ pub fn focused_element_of_pid(pid: i32) -> Option<Ax> {
 pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindowId> {
     let app = Ax::app(pid)?;
     unsafe { super::exact_target::owning_window_id(*copy_element_attr(*app, "AXFocusedWindow")?) }
+}
+
+/// Wait, for at most `within`, until `pid`'s main thread has turned its run
+/// loop: it answers accessibility requests there, between other work, so what
+/// it was handling when asked is done once it answers. This orders the caller
+/// after work the app already started, such as an activation it announced or an
+/// action it performed; input still on its way to the app is not covered.
+pub(crate) fn main_thread_turn(pid: i32, within: std::time::Duration) {
+    if let Some(app) = Ax::app_within(pid, within.as_secs_f32()) {
+        let _ = unsafe { copy_bool_attr(*app, "AXFrontmost") };
+    }
 }
 
 /// Put `pid`'s focused window (else its main window) back on top of the
@@ -801,24 +811,21 @@ unsafe fn read_minimized(window: AXUIElementRef) -> Result<Option<bool>, AXError
     Ok(read_optional_attr(window, "AXMinimized")?.and_then(|value| bool_of(&value)))
 }
 
-/// A window its application reports as minimized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MinimizedWindow {
-    /// `None` when the window did not give its id, so it cannot be addressed.
-    pub(crate) window_id: Option<u32>,
-    /// The application's `AXMainWindow`.
-    pub(crate) main: bool,
-    /// An `AXStandardWindow`, not a dialog or a panel.
-    pub(crate) standard: bool,
+/// What a window in the Dock is to its app, the one to restore first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DockRank {
+    Main,
+    Standard,
+    /// A dialog or a panel.
+    Other,
 }
 
-/// The windows an application lists, by whether they sit in the Dock.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The windows an app lists, by whether they sit in the Dock.
+#[derive(Debug, Default)]
 pub(crate) struct DockScan {
-    /// The minimized windows, in `AXWindows` order.
-    pub(crate) minimized: Vec<MinimizedWindow>,
-    /// The ids of the windows that are not minimized.
-    pub(crate) open: Vec<u32>,
+    /// In the order the app lists them. One without an id can't be addressed.
+    pub(crate) minimized: Vec<(Option<u64>, DockRank)>,
+    pub(crate) open: Vec<u64>,
     /// The list and the state of every window in it could be read.
     pub(crate) complete: bool,
 }
@@ -847,17 +854,20 @@ pub(crate) fn scan_dock_windows(pid: i32) -> DockScan {
                         Err(kAXErrorInvalidUIElement) => return None,
                         answer => answer.ok().flatten(),
                     };
-                    Some(MinimizedWindow {
-                        window_id,
-                        main: main.as_ref() == Some(window),
-                        standard: copy_string_attr(**window, "AXSubrole").as_deref()
-                            == Some("AXStandardWindow"),
-                    })
+                    let subrole = copy_string_attr(**window, "AXSubrole");
+                    let rank = if main.as_ref() == Some(window) {
+                        DockRank::Main
+                    } else if subrole.as_deref() == Some("AXStandardWindow") {
+                        DockRank::Standard
+                    } else {
+                        DockRank::Other
+                    };
+                    Some((window_id.map(u64::from), rank))
                 })
                 .collect(),
             open: open
                 .iter()
-                .filter_map(|window| ax_get_window_id(**window))
+                .filter_map(|window| ax_get_window_id(**window).map(u64::from))
                 .collect(),
             complete,
         }
@@ -929,99 +939,31 @@ pub fn focused_element_window_id_of_pid(pid: i32) -> Option<u32> {
 /// Finder's rename field is one: its AX parent is the application (it has no
 /// `AXWindow`), so only WindowServer's parent record ties it to the window.
 pub fn inline_editor_open(pid: i32, target: u32) -> bool {
-    inline_editor_open_within(pid, target, None).unwrap_or(false)
-}
-
-/// Like [`inline_editor_open`], clamping every AX IPC to `deadline` (when set)
-/// and returning `Err(AxIpcStop)` when the deadline expires or an IPC times
-/// out instead of collapsing to `false`.
-pub(crate) fn inline_editor_open_within(
-    pid: i32,
-    target: u32,
-    deadline: Option<std::time::Instant>,
-) -> Result<bool, super::responsiveness::AxIpcStop> {
-    let (role, window) = focused_role_and_window_within(pid, deadline)?;
-    Ok(is_inline_editor(
+    let (role, window) = focused_role_and_window(pid);
+    is_inline_editor(
         role.as_deref(),
         window,
         target,
         crate::input::skylight::window_parent_id,
-    ))
+    )
 }
 
-/// The role and own WindowServer window of `pid`'s focused element, bounded by
-/// `deadline` when provided.
-fn focused_role_and_window_within(
-    pid: i32,
-    deadline: Option<std::time::Instant>,
-) -> Result<(Option<String>, Option<u32>), super::responsiveness::AxIpcStop> {
-    use super::responsiveness::{
-        apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset,
-    };
-    use std::time::Instant;
-
+/// The role and own WindowServer window of `pid`'s focused element.
+fn focused_role_and_window(pid: i32) -> (Option<String>, Option<u32>) {
     // Short reads: a busy app must not stretch foreground delivery.
     const READ_TIMEOUT_SECONDS: f32 = 0.2;
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(AxIpcStop::Timeout);
-    }
-    let Some(app) = Ax::app(pid) else {
-        return Ok((None, None));
-    };
-    let applied = unsafe { apply_messaging_timeout(*app, deadline, READ_TIMEOUT_SECONDS) }
-        .ok_or(AxIpcStop::Timeout)?;
-    let _app_reset = ElementTimeoutReset::new(&app);
-    let started = Instant::now();
-    let focused = match unsafe { read_optional_attr(*app, "AXFocusedUIElement") } {
-        Ok(value) => value.and_then(|v| unsafe { element_of(&v) }),
-        Err(error) => {
-            if let Some(stop) =
-                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
-            {
-                return Err(stop);
-            }
-            return Ok((None, None));
-        }
-    };
+    let focused = Ax::app_within(pid, READ_TIMEOUT_SECONDS)
+        .and_then(|app| unsafe { copy_element_attr(*app, "AXFocusedUIElement") });
     let Some(element) = focused else {
-        return Ok((None, None));
+        return (None, None);
     };
-    let applied = unsafe { apply_messaging_timeout(*element, deadline, READ_TIMEOUT_SECONDS) }
-        .ok_or(AxIpcStop::Timeout)?;
-    let _element_reset = ElementTimeoutReset::new(&element);
-    let started = Instant::now();
-    let role = match unsafe { read_optional_attr(*element, "AXRole") } {
-        Ok(value) => value.and_then(|v| string_of(&v)),
-        Err(error) => {
-            if let Some(stop) =
-                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
-            {
-                return Err(stop);
-            }
-            return Ok((None, None));
-        }
-    };
-    if role.as_deref() != Some("AXTextField") {
-        return Ok((role, None));
+    element.set_timeout(READ_TIMEOUT_SECONDS);
+    unsafe {
+        (
+            copy_string_attr(*element, "AXRole"),
+            ax_get_window_id(*element),
+        )
     }
-    let applied = unsafe { apply_messaging_timeout(*element, deadline, READ_TIMEOUT_SECONDS) }
-        .ok_or(AxIpcStop::Timeout)?;
-    let started = Instant::now();
-    let window = match unsafe { ax_get_window_id_checked(*element) } {
-        Ok(id) => id,
-        Err(error) => {
-            if let Some(stop) =
-                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
-            {
-                return Err(stop);
-            }
-            None
-        }
-    };
-    if window.is_none() && deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(AxIpcStop::Timeout);
-    }
-    Ok((role, window))
 }
 
 /// [`inline_editor_open`]'s decision, with an injectable WindowServer parent
@@ -1088,7 +1030,7 @@ pub(crate) unsafe fn elements_of(value: &CFType) -> Option<Vec<Ax>> {
 }
 
 /// A new reference to `value` when it is an AX element.
-pub(crate) unsafe fn element_of(value: &CFType) -> Option<Ax> {
+pub(super) unsafe fn element_of(value: &CFType) -> Option<Ax> {
     (value.type_of() == AXUIElementGetTypeID())
         .then(|| Ax::retain(value.as_CFTypeRef() as AXUIElementRef))
         .flatten()
@@ -1303,32 +1245,6 @@ pub enum AccessibilityOptIn {
     /// The app rejected both attributes.
     Refused,
     NotAccepted,
-}
-
-/// Signal to a Chromium/Electron application root that a real assistive client
-/// is present so it materializes its full web-content accessibility tree.
-///
-/// Checks `is_chromium_family` before issuing any AX IPC so native AppKit,
-/// Catalyst, and WebKit applications never pay an opt-in round trip (or a full
-/// messaging timeout when busy) and never receive `AXEnhancedUserInterface`.
-///
-/// `AXManualAccessibility` is the modern opt-in with no screen-reader side
-/// effects; `AXEnhancedUserInterface` is the legacy fallback some Electron
-/// builds expose instead (the modern attribute returns
-/// `kAXErrorAttributeUnsupported` on those builds).
-///
-/// # Safety
-///
-/// `app_element` must be a valid, live application `AXUIElementRef`.
-pub unsafe fn enable_chromium_accessibility(
-    app_element: AXUIElementRef,
-    is_chromium_family: impl FnOnce() -> bool,
-) -> AccessibilityOptIn {
-    choose_accessibility_opt_in(
-        |attr| set_bool_attr_true(app_element, attr),
-        is_chromium_family,
-        |attr| copy_bool_attr(app_element, attr) == Some(true),
-    )
 }
 
 /// [`enable_chromium_accessibility`] with every AX IPC clamped to `deadline`.

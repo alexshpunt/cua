@@ -29,10 +29,10 @@
 
 use crate::error::status_with_reason;
 use cua_proto::env::v1::{
-    self as pb, accessibility_service_server::*, computer_service_server::*,
-    filesystem_service_server::*, presence_service_server::*, process_service_server::*,
-    stream_service_server::*, system_service_server::*, teleport_service_server::*,
-    tunnel_service_server::*, windows_service_server::*,
+    self as pb, accessibility_service_server::*, agent_runs_service_server::*,
+    computer_service_server::*, filesystem_service_server::*, presence_service_server::*,
+    process_service_server::*, stream_service_server::*, system_service_server::*,
+    teleport_service_server::*, tunnel_service_server::*, windows_service_server::*,
 };
 use futures_util::StreamExt;
 use http::{Request, Response};
@@ -129,6 +129,8 @@ pub struct Observed {
     /// `(call, path, run_as)` of every `Stat`, `ListDir`, `MakeDir`, `Move`
     /// (the source), `Remove` and `ReadFile`, in order.
     pub fs_run_as: Mutex<Vec<(String, String, String)>>,
+    /// `SystemService.Init` requests received, in order.
+    pub inits: Mutex<Vec<pb::InitRequest>>,
 }
 
 impl Observed {
@@ -289,6 +291,14 @@ impl Proc {
     }
 }
 
+/// A page of agent runs for a request's `after_run_id`.
+pub type AgentRunsPage = fn(&str) -> pb::ListAgentRunsResponse;
+
+/// What a test answers for a `sh -c` line: exit code, stdout and stderr, or
+/// `None` to leave the line to the mock.
+pub type ScriptHandler =
+    Arc<dyn Fn(&MockState, &str) -> Option<(i32, Vec<u8>, Vec<u8>)> + Send + Sync>;
+
 /// Shared mock state.
 #[derive(Default)]
 pub struct MockState {
@@ -316,6 +326,15 @@ pub struct MockState {
     auth: MockAuth,
     /// Answer `GetCapabilities` with UNIMPLEMENTED (not a spacesd).
     pub refuse_capabilities: AtomicBool,
+    /// Value reported for `GetCapabilitiesResponse::initialized` (default
+    /// `false`).
+    pub initialized: AtomicBool,
+    /// When true, `SystemService.Init` sets [`Self::initialized`] to `true`.
+    pub track_initialized: AtomicBool,
+    /// Optional one-shot gate for the next `SystemService.Init`: signals the
+    /// sender on entry and waits on the receiver before replying (for
+    /// deterministic concurrency tests).
+    pub init_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Leave `fs.run_as` and `fs.xattr` out of `GetCapabilities`, like a
     /// spacesd that predates acting as another user and file metadata. The
     /// mock still honours the fields, as such a server would not.
@@ -374,6 +393,18 @@ pub struct MockState {
     /// Report `Diagnose` / `DiagnoseOnce` answer with (FAILED_PRECONDITION
     /// until set).
     diagnose_report: Mutex<Option<pb::DiagnoseReport>>,
+    /// What `AgentRunsService.ListAgentRuns` serves, one run a page (none:
+    /// UNIMPLEMENTED, like a spacesd that predates it).
+    pub agent_runs: Mutex<Option<Vec<pb::AgentRunRecord>>>,
+    /// Answers `AgentRunsService.ListAgentRuns` instead of `agent_runs`, from
+    /// the request's `after_run_id` (a server that misbehaves).
+    pub agent_runs_page: Mutex<Option<AgentRunsPage>>,
+    /// `(text, stdout)`: a process whose arguments contain `text` prints
+    /// `stdout` and exits 0, for scripts the mock does not simulate.
+    pub canned_output: Mutex<Vec<(String, String)>>,
+    /// Answers a `sh -c LINE` process before the simulated programs do, for
+    /// tests that need a script's real effect ([`ScriptHandler`]).
+    pub script_handler: Mutex<Option<ScriptHandler>>,
 }
 
 #[derive(Clone)]
@@ -788,9 +819,10 @@ impl MockState {
         *self.version.lock().unwrap() = Some(version.to_string());
     }
 
-    /// Report `key` as this mock guest's sealed-delivery public key (S1).
-    pub fn set_machine_seal_public_key(&self, key: [u8; 32]) {
-        *self.machine_seal_public_key.lock().unwrap() = key.to_vec();
+    /// Report `key` as this mock guest's sealed-delivery public key (S1);
+    /// a real one is 32 bytes.
+    pub fn set_machine_seal_public_key(&self, key: impl Into<Vec<u8>>) {
+        *self.machine_seal_public_key.lock().unwrap() = key.into();
     }
 }
 
@@ -921,6 +953,7 @@ impl MockServer {
                         .max_decoding_message_size(64 << 20)
                         .max_encoding_message_size(64 << 20),
                 )
+                .add_service(AgentRunsServiceServer::new(svc.clone()))
                 .add_service(ComputerServiceServer::new(svc.clone()))
                 .add_service(WindowsServiceServer::new(svc.clone()))
                 .add_service(AccessibilityServiceServer::new(svc.clone()))
@@ -1186,6 +1219,7 @@ impl SystemService for Svc {
             )
             .collect(),
             hostname: "mock".into(),
+            initialized: self.0.initialized.load(Ordering::Acquire),
             limits: Some(pb::Limits {
                 max_chunk_bytes: 4 << 20,
                 max_message_bytes: 8 << 20,
@@ -1205,9 +1239,22 @@ impl SystemService for Svc {
 
     async fn init(
         &self,
-        _: tonic::Request<pb::InitRequest>,
+        req: tonic::Request<pb::InitRequest>,
     ) -> Result<tonic::Response<pb::InitResponse>, Status> {
-        Ok(tonic::Response::new(pb::InitResponse::default()))
+        let body = req.into_inner();
+        self.0.observed.inits.lock().unwrap().push(body.clone());
+        let gate = self.0.init_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        if self.0.track_initialized.load(Ordering::Acquire) {
+            self.0.initialized.store(true, Ordering::Release);
+        }
+        Ok(tonic::Response::new(pb::InitResponse {
+            new_machine: body.new_machine,
+            ..Default::default()
+        }))
     }
 
     async fn health(
@@ -1371,6 +1418,8 @@ enum Script {
     Test(String),
     /// `mkdir -p DIR...` (after an optional `umask NNN;`): the folders.
     Mkdir(Vec<String>),
+    /// What the test's [`ScriptHandler`] said.
+    Answered(i32, Vec<u8>, Vec<u8>),
     Unknown(String),
 }
 
@@ -1657,7 +1706,22 @@ impl ProcessService for Svc {
             )));
         }
         let (user, run) = self.0.effective_user(&cfg)?;
-        let script = parse_script(&run, &user);
+        let canned = {
+            let canned = self.0.canned_output.lock().unwrap();
+            canned
+                .iter()
+                .find(|(text, _)| run.args.iter().any(|a| a.contains(text)))
+                .map(|(_, stdout)| Script::Printf(stdout.clone()))
+        };
+        let handler = self.0.script_handler.lock().unwrap().clone();
+        let handled = handler.and_then(|answer| {
+            let line = run.args.iter().find(|a| !a.starts_with('-'))?;
+            let (code, stdout, stderr) = answer(&self.0, line)?;
+            Some(Script::Answered(code, stdout, stderr))
+        });
+        let script = handled
+            .or(canned)
+            .unwrap_or_else(|| parse_script(&run, &user));
         let pid = self.0.next_pid.fetch_add(1, Ordering::Relaxed);
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         {
@@ -1752,6 +1816,11 @@ impl ProcessService for Svc {
                             dirs.insert(p.trim_end_matches('/').to_string());
                         }
                         (Some(0), String::new())
+                    }
+                    Script::Answered(code, stdout, stderr) => {
+                        svc.emit(pid, out_kind, stdout);
+                        svc.emit(pid, if pty { 2 } else { 1 }, stderr);
+                        (Some(code), String::new())
                     }
                     Script::Unknown(p) => (None, format!("executable not found: {p}")),
                 }
@@ -2008,6 +2077,33 @@ impl ProcessService for Svc {
 }
 
 // --------------------------------------------------------------- filesystem
+
+#[tonic::async_trait]
+impl AgentRunsService for Svc {
+    async fn list_agent_runs(
+        &self,
+        req: tonic::Request<pb::ListAgentRunsRequest>,
+    ) -> Result<tonic::Response<pb::ListAgentRunsResponse>, Status> {
+        let after = req.into_inner().after_run_id;
+        if let Some(page) = *self.0.agent_runs_page.lock().unwrap() {
+            return Ok(tonic::Response::new(page(&after)));
+        }
+        let runs = self.0.agent_runs.lock().unwrap();
+        let Some(runs) = runs.as_ref() else {
+            return Err(Status::unimplemented(""));
+        };
+        let mut rest = runs.iter().filter(|r| r.run_id > after);
+        let runs: Vec<_> = rest.next().cloned().into_iter().collect();
+        let next_run_id = match rest.next() {
+            Some(_) => runs[0].run_id.clone(),
+            None => String::new(),
+        };
+        Ok(tonic::Response::new(pb::ListAgentRunsResponse {
+            runs,
+            next_run_id,
+        }))
+    }
+}
 
 #[tonic::async_trait]
 impl FilesystemService for Svc {

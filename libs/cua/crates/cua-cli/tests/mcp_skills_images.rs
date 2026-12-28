@@ -242,6 +242,38 @@ async fn mcp_serves_sandbox_computer_and_skills_tools() {
     assert_eq!(denied["error"]["code"], -32601);
     m.close().await;
 
+    // Read-only grants never write to this computer or end a run.
+    let mut m = Mcp::start(
+        &h,
+        &[
+            "--embedded",
+            "mcp",
+            "--permissions",
+            "spaces:readonly,runs:readonly",
+        ],
+    );
+    let tools = m.call("tools/list", json!({})).await["result"]["tools"].to_string();
+    assert!(tools.contains("\"list_spaces\"") && tools.contains("\"space_runs\""));
+    assert!(!tools.contains("\"name\":\"download\""), "{tools}");
+    let dest = tempfile::tempdir().unwrap();
+    let denied = m
+        .call(
+            "tools/call",
+            json!({"name": "download", "arguments":
+                {"space": "dev", "path": "/etc/hosts", "dest": dest.path()}}),
+        )
+        .await;
+    assert_eq!(denied["error"]["code"], -32601, "{denied}");
+    assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    let denied = m
+        .tool("space_runs", json!({"run": "l-1", "cancel": true}))
+        .await;
+    assert_eq!(
+        denied["structuredContent"]["error"]["kind"], "permission_denied",
+        "{denied}"
+    );
+    m.close().await;
+
     // `cua daemon mcp` serves the same tools.
     let mut m = Mcp::start(&h, &["--embedded", "daemon", "mcp"]);
     let tools = m.call("tools/list", json!({})).await;
@@ -445,7 +477,7 @@ async fn skills_record_receives_captions_and_writes_a_skill() {
     ]);
     let stdout = child.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
-    let mut port = None;
+    let mut record_url = None;
     for _ in 0..10 {
         let Ok(Ok(Some(l))) =
             tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await
@@ -454,24 +486,39 @@ async fn skills_record_receives_captions_and_writes_a_skill() {
         };
         if let Some(u) = l.strip_prefix("Viewer: ") {
             let u = url::Url::parse(u).unwrap();
-            let rec = u
-                .query_pairs()
-                .find(|(k, _)| k == "record_url")
-                .unwrap()
-                .1
-                .to_string();
-            assert!(
-                u.query_pairs()
-                    .any(|(k, v)| k == "autorecord" && v == "true")
-            );
-            port = Some(rec.rsplit(':').next().unwrap().to_string());
+            // In the fragment, so the token never reaches the viewer's server.
+            assert_eq!(u.query(), None);
+            let options: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(u.fragment().unwrap().as_bytes())
+                    .into_owned()
+                    .collect();
+            assert_eq!(options["ticket"], "abc");
+            assert_eq!(options["autorecord"], "true");
+            record_url = Some(options["record_url"].clone());
             break;
         }
     }
-    let port = port.expect("viewer URL printed");
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
-        .await
-        .unwrap();
+    let record_url = record_url.expect("viewer URL printed");
+    let connect = |url: &str, origin: &'static str| {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    // Another local client or page is refused and does not end the session.
+    let (without_token, _) = record_url.split_once('?').unwrap();
+    for (url, origin, status) in [
+        (without_token, "https://viewer.test", 401),
+        (record_url.as_str(), "https://evil.test", 403),
+    ] {
+        match connect(url, origin).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), status),
+            other => panic!("{origin} was not refused: {other:?}"),
+        }
+    }
+    let (mut ws, _) = connect(&record_url, "https://viewer.test").await.unwrap();
     let rec = json!({"events": [{"type": "click", "timestamp": 300, "data": {"x": 1}}, {"type": "key", "timestamp": 600}], "metadata": {"width": 64, "height": 64, "duration": 1}});
     let js = rec.to_string().into_bytes();
     let mut data = (js.len() as u32).to_be_bytes().to_vec();

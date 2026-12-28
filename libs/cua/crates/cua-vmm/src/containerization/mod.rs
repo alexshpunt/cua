@@ -452,14 +452,16 @@ impl ContainerizationRuntime {
             .map_or_else(|| id.to_string(), |(k, _)| k.clone())
     }
 
-    /// One container (by Space name), or [`VmmError::NotFound`].
+    /// One container cua created (by Space name), or [`VmmError::NotFound`]:
+    /// one the user put in this application root is no Space, so nothing
+    /// starts, stops or deletes it.
     pub async fn inspect(&self, name: &str) -> Result<ContainerInfo> {
         let id = self.id_of(name);
         let args = vec!["inspect".to_string(), id.clone()];
         match self.cli(&args, QUICK).await {
             Ok(out) => cli::parse_containers(&out)?
                 .into_iter()
-                .find(|c| c.id == id)
+                .find(|c| c.id == id && c.ours())
                 .ok_or_else(|| VmmError::NotFound(name.into())),
             Err(VmmError::Command { stderr, .. }) if cli::not_found(&stderr) => {
                 Err(VmmError::NotFound(name.into()))
@@ -662,7 +664,7 @@ impl ContainerizationRuntime {
         budget: Duration,
     ) -> Result<()> {
         let arch = spec.effective_arch();
-        let creds = spec.registry_auth.as_ref();
+        let creds = spec.bound_registry_auth();
         // A digest names one image for good: if the store has it, the
         // registry need not be asked (three requests, 0.7 s on every start).
         if image.contains("@sha256:") && self.image_present(image).await {
@@ -671,7 +673,7 @@ impl ContainerizationRuntime {
         // The layers go to the shared cache; the digest says which variant
         // the registry serves now.
         let t = std::time::Instant::now();
-        let layers = resolver.resolve_rootfs(image, arch, creds).await?;
+        let layers = resolver.resolve_rootfs(image, arch, creds.as_ref()).await?;
         let pulled = t.elapsed();
         if self.image_has(image, &layers.digest).await {
             return Ok(());
@@ -682,7 +684,7 @@ impl ContainerizationRuntime {
         let t = std::time::Instant::now();
         let loaded: Result<String> = async {
             let digest = resolver
-                .pull_oci_archive(image, arch, creds, &archive)
+                .pull_oci_archive(image, arch, creds.as_ref(), &archive)
                 .await?;
             let args: Vec<String> = vec![
                 "image".into(),
@@ -803,20 +805,12 @@ impl ContainerizationRuntime {
                 other => other,
             };
             // A half-made container would hold the name, unless another create owns it.
-            if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty()) {
-                if let Ok(c) = self.inspect(&spec.name).await
-                    && c.labels.get(LABEL_CREATE) == Some(want)
-                {
-                    let _ = self
-                        .cli(&["delete".into(), "--force".into(), c.id], QUICK)
-                        .await;
-                }
-            } else {
+            let want = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty());
+            if let Ok(c) = self.inspect(&spec.name).await
+                && want.is_none_or(|w| c.labels.get(LABEL_CREATE) == Some(w))
+            {
                 let _ = self
-                    .cli(
-                        &["delete".into(), "--force".into(), spec.name.clone()],
-                        QUICK,
-                    )
+                    .cli(&["delete".into(), "--force".into(), c.id], QUICK)
                     .await;
             }
             return Err(e);
@@ -838,7 +832,8 @@ fn sign_in_hint(image: &str, through_cua: Option<VmmError>) -> VmmError {
         None => format!(
             "{image} is private or needs a registry sign-in. Cua pulls with the credentials \
              it holds (CUA_REGISTRY_USERNAME and CUA_REGISTRY_PASSWORD in the daemon's \
-             environment, `docker login`, or GITHUB_TOKEN for ghcr.io)"
+             environment, with CUA_REGISTRY_HOST for a registry other than ghcr.io, \
+             `docker login`, or GITHUB_TOKEN for ghcr.io)"
         ),
     })
 }
@@ -914,7 +909,7 @@ impl Runtime for ContainerizationRuntime {
                 if !self.ready.load(Ordering::SeqCst) =>
             {
                 let (resolver, reference) = (resolver.clone(), reference.clone());
-                let (arch, creds) = (spec.effective_arch(), spec.registry_auth.clone());
+                let (arch, creds) = (spec.effective_arch(), spec.bound_registry_auth());
                 // One download of an image at a time (the same lock as
                 // [`Self::ensure_image`]): two starts of the same image must
                 // not write one blob file together.

@@ -33,6 +33,7 @@ pub mod container;
 pub mod containerization;
 pub mod density;
 pub mod disk;
+pub mod disk_image;
 pub mod egress;
 pub mod elf;
 pub mod error;
@@ -64,9 +65,12 @@ pub mod probe;
 pub mod progress;
 #[cfg(feature = "qemu")]
 pub mod qemu;
+pub mod registry_auth;
 pub mod resolver;
 pub mod runtime;
 pub mod screen;
+#[cfg(any(feature = "qemu", feature = "microvm"))]
+mod shm;
 pub mod stack;
 pub mod storage;
 pub mod tree;
@@ -76,6 +80,7 @@ pub mod vnc;
 
 pub use error::{Result, VmmError};
 pub use exec::{ExecChunk, ExecOutput, ExecRequest, GuestExec, PrefixExec, SshExec};
+pub use registry_auth::{normalize_registry, registry_of};
 pub use runtime::{
     CheckpointExport, DiskResolver, ExportFile, GuestIdentity, OciRunConfig, RootfsLayers,
     RootfsResolver, Runtime,
