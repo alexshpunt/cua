@@ -21,7 +21,7 @@
 //! - **Origin.** Only agent input draws an agent cursor. Input a trusted host
 //!   relays for a human (a Cua Spaces viewer clicking through a media
 //!   stream) is marked [`InputOrigin::Human`] with the private
-//!   [`INPUT_ORIGIN_ARG`]; its session never draws the overlay, because the
+//!   [`InputOrigin`]; its session never draws the overlay, because the
 //!   viewer already sees its own cursor and a second, agent-styled one on
 //!   the guest desktop would misattribute the human's action. Every platform
 //!   overlay checks [`overlay_suppressed`] at its single command entry point,
@@ -31,12 +31,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-/// Private (underscore-prefixed, so never caller-forgeable) tool argument a
-/// trusted adapter sets to say who originated the input: `"human"` or
-/// `"agent"`. Public callers' reserved arguments are stripped at every
-/// ingress, so an agent cannot hide its cursor by claiming to be a human.
-pub const INPUT_ORIGIN_ARG: &str = "_input_origin";
 
 /// Who originated a driver session's input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,7 +50,7 @@ impl InputOrigin {
         }
     }
 
-    /// Parse the [`INPUT_ORIGIN_ARG`] value; anything else is `None`.
+    /// Parse the [`InputOrigin`] value; anything else is `None`.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "agent" => Some(Self::Agent),
@@ -123,15 +117,10 @@ pub fn set_explicit_cursor(session: &str, enabled: bool) {
 }
 
 pub fn cursor_session(args: &serde_json::Value) -> Option<&str> {
-    ["session", "_session_id"]
-        .into_iter()
-        .find_map(|k| args.get(k)?.as_str().filter(|s| !s.is_empty()))
+    args.get("session")?.as_str().filter(|s| !s.is_empty())
 }
 
-pub(crate) fn explicit_cursor(args: &serde_json::Value) -> bool {
-    let Some(key) = cursor_session(args) else {
-        return false;
-    };
+pub(crate) fn explicit_for(key: &str) -> bool {
     origins()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -261,7 +250,7 @@ pub enum OverlayUnavailableReason {
 }
 
 impl OverlayUnavailableReason {
-    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os_backend::Refusal {
+    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os::Refusal {
         use cua_driver_contract::Platform::{Linux, Macos, Windows};
         use OverlayUnavailableReason::*;
         let (facility, system) = match platform {
@@ -299,8 +288,8 @@ impl OverlayUnavailableReason {
             (InitializationFailed,Windows)=>"the Windows overlay thread could not initialize its layered window or render timer",
             (InitializationFailed | UnsupportedCompositor,Macos)=>"the macOS overlay renderer failed to initialize",
         };
-        crate::os_backend::Refusal::new(
-            crate::os_backend::RefusalCode::FacilityUnavailable,
+        crate::os::Refusal::new(
+            crate::os::RefusalCode::FacilityUnavailable,
             format!("{system} agent cursor overlay is unavailable ({facility}): {detail}"),
         )
         .reason(self.as_str())

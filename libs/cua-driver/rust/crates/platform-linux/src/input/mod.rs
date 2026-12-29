@@ -2709,9 +2709,13 @@ pub fn send_virtual_pointer_drag(
         let probe = probe_after_sync(display)?;
         let retargeted_to = check_point(&probe, drag.target_window, start.0, start.1)?;
         let (ids, device) = pool.pointer_for(req, display, cursor_id)?;
-        let path = Polyline::new(&drag.path)?;
-        let steps = drag.steps.max(1);
-        let step_delay = Duration::from_millis(drag.duration_ms / steps as u64);
+        let exact: Vec<(f64, f64)> = drag
+            .path
+            .iter()
+            .map(|&(x, y)| (f64::from(x), f64::from(y)))
+            .collect();
+        let path = DragPath::through(exact, drag.steps);
+        let step_delay = path.pause(Duration::from_millis(drag.duration_ms));
         thaw_device(display, ids.pointer_id);
         warp_master_pointer(req, display, ids, start.0, start.1)?;
         let before = PointerObservation::read(display, &probe, Some(drag.target_window), end);
@@ -2721,9 +2725,8 @@ pub fn send_virtual_pointer_drag(
             // before the first motion.
             req.pause(Duration::from_millis(40));
             let (mut last_x, mut last_y) = start;
-            for step in 1..=steps {
-                let t = step as f64 / steps as f64;
-                let (ix, iy) = path.pixel(t);
+            for (x, y) in path.points() {
+                let (ix, iy) = (x.round() as i32, y.round() as i32);
                 let (dx, dy) = (ix - last_x, iy - last_y);
                 if dx != 0 || dy != 0 {
                     emit_relative_motion(req, device, dx, dy)?;
@@ -2737,7 +2740,9 @@ pub fn send_virtual_pointer_drag(
                 }
                 last_x = ix;
                 last_y = iy;
-                req.pause(step_delay);
+                if !step_delay.is_zero() {
+                    req.pause(step_delay);
+                }
             }
             // Relative motion accumulates libinput rounding; pin the release
             // to the exact end point before letting go.
@@ -3480,6 +3485,64 @@ pub fn send_click_with_modifiers(
     posted.confirmed();
     Ok(())
 }
+pub(crate) fn button_target(
+    target: cua_driver_core::os::WindowTarget,
+    x: i32,
+    y: i32,
+    name: String,
+) -> Result<cua_driver_core::os::Button> {
+    let (conn, _) = connect_x11_for_input(Request::default())?;
+    let hit = resolve_click_event_target(&conn, target.window.0, x, y)?;
+    Ok(cua_driver_core::os::Button::new(
+        target,
+        hit.window.into(),
+        name,
+        (hit.root_x.into(), hit.root_y.into()),
+        (hit.local_x.into(), hit.local_y.into()),
+    ))
+}
+
+pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> Result<()> {
+    let req = Request::default();
+    let (conn, _) = connect_x11_for_input(req)?;
+    let root = button.target.window.0 as u32;
+    let window = button.receiver as u32;
+    if targeted::window_pid(&conn, root) != Some(button.target.pid.0)
+        || window != root && !targeted::is_ancestor(&conn, root, window)
+    {
+        bail!("The pointer target changed owners")
+    }
+    let receiver = EventTarget {
+        window,
+        root_x: button.screen.0 as i16,
+        root_y: button.screen.1 as i16,
+        local_x: button.local.0 as i16,
+        local_y: button.local.1 as i16,
+    };
+    let name = crate::os::element::parse_mouse_button(&button.name);
+    let event = receiver.button(
+        conn.setup().roots[0].root,
+        name,
+        KeyButMask::default(),
+        down,
+    );
+    if down {
+        cua_driver_core::desktop_state::Dispatch::current().admit()?;
+    }
+    // As in send_click_with_modifiers, even the release payload must go
+    // to the client that selected ButtonPress on this exact window.
+    let request = conn.send_event(false, receiver.window, EventMask::BUTTON_PRESS, event)?;
+    match request.check() {
+        // The server might have delivered the event before the connection
+        // closed. Only an X11 error confirms that the request failed.
+        Err(x11rb::errors::ReplyError::ConnectionError(e)) => {
+            Err(cua_driver_core::os::Refusal::uncertain(e.to_string()).into())
+        }
+        Err(e) => Err(e.into()),
+        Ok(()) => Ok(()),
+    }
+}
+
 pub fn send_button_down(req: Request<'_>, xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
     let (conn, _) = connect_x11_for_input(req)?;
     let root = conn.setup().roots[0].root;
@@ -4219,9 +4282,21 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     steps: usize,
     modifiers: &[&str],
 ) -> Result<()> {
-    use x11rb::protocol::xtest::ConnectionExt as _;
     let end = (f64::from(to_x), f64::from(to_y));
     let path = DragPath::new((f64::from(from_x), f64::from(from_y)), end, steps);
+    send_drag_path_xtest_desktop_with_modifiers(req, &path, button, duration_ms, modifiers)
+}
+
+pub fn send_drag_path_xtest_desktop_with_modifiers(
+    req: Request<'_>,
+    path: &DragPath,
+    button: u8,
+    duration_ms: u64,
+    modifiers: &[&str],
+) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let (from_x, from_y) = (path.start().0.round() as i32, path.start().1.round() as i32);
+    let (to_x, to_y) = (path.end().0.round() as i32, path.end().1.round() as i32);
     let delay = path.pause(Duration::from_millis(duration_ms));
     xtest_gesture(req, modifiers, (from_x, from_y), |delivered, root| {
         let conn = delivered.conn;

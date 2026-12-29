@@ -773,6 +773,34 @@ async fn a_machine_that_keeps_no_copy_reads_through_its_peers() {
     sim.shutdown().await;
 }
 
+/// One answer carries a few MiB at most. A larger file still reads whole on
+/// a machine that keeps no copy.
+#[tokio::test]
+async fn a_machine_that_keeps_no_copy_reads_large_files_too() {
+    let sim = Sim::new(&[("studio", 9000), ("mini", 7000), ("laptop", 2000)]).await;
+    group_ready(&sim, "studio").await;
+    let big: Vec<u8> = (0..9u32 << 20).map(|i| (i % 251) as u8).collect();
+    let studio = &sim.get("studio").backend;
+    let put = studio.put("public/big.bin", big.clone(), Condition::None);
+    let put = put.await.unwrap();
+    let laptop = &sim.get("laptop").backend;
+    for version in [None, Some(put.version.as_str())] {
+        let (bytes, meta) = laptop.get("public/big.bin", version).await.unwrap();
+        assert!(bytes == big, "{} bytes", bytes.len());
+        assert_eq!(meta.etag, put.etag);
+    }
+    let end = big.len() as u64;
+    for (offset, len, want) in [
+        (0, end, &big[..]),
+        (5, u64::MAX, &big[5..]),
+        (end, 9, &big[..0]),
+    ] {
+        let got = laptop.get_range("public/big.bin", &put.version, offset, len);
+        assert!(got.await.unwrap() == want, "{offset} {len}");
+    }
+    sim.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_restart_keeps_the_log_and_the_outbox() {
     let mut sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;
@@ -1891,5 +1919,28 @@ async fn offline_put_then_delete_before_takeover_converges_to_deleted() {
     assert_eq!(studio.store.head("f.md").await.unwrap(), None);
     assert_eq!(laptop.store.head("f.md").await.unwrap(), None);
     assert!(converged(&sim, &["studio", "laptop"]).await);
+    sim.shutdown().await;
+}
+
+/// A machine that does not own the volume saves a large file again: the new
+/// content takes its place, as a small file's does, with no conflict copy.
+#[tokio::test]
+async fn a_big_file_saved_again_on_the_laptop_replaces_the_old_one() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
+    group_ready(&sim, "studio").await;
+    let laptop = sim.get("laptop");
+    let key = "agents/ada/big.bin";
+    for seed in [1, 2, 2] {
+        let body = sample(sim.cfg.push_max + 4096, seed);
+        laptop
+            .backend
+            .put(key, body.clone(), Condition::None)
+            .await
+            .unwrap();
+        let studio = &sim.get("studio").store;
+        assert_eq!(studio.get(key, None).await.unwrap().0, body);
+        let there = studio.list("agents/ada/").await.unwrap();
+        assert_eq!(there.len(), 1, "no conflict copy: {there:?}");
+    }
     sim.shutdown().await;
 }

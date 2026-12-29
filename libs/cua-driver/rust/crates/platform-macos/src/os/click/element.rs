@@ -24,11 +24,10 @@ use crate::{
     input::mouse::{click_desktop, click_pid, Aim, PidClick},
     key_focus_guard::{stacked, KEY_FOCUS},
     os::{
+        event_transport,
         foreground::Guard,
         gate::{self, Asked},
-        menu,
-        native::event_transport,
-        px_frame,
+        menu, px_frame,
         refuse::input_failed,
         text,
     },
@@ -38,11 +37,11 @@ use crate::{
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
     background_input::BackgroundAction,
-    delivery::DeliveryMode,
+    command::DeliveryMode,
     desktop_state::{desktop, Dispatch},
     element_token::STALE_TOKEN_ERROR,
     interactive_input::PointerButton,
-    os_backend::{notes, DeliveryOutcome, Refusal, RefusalCode},
+    os::{notes, DeliveryOutcome, Refusal, RefusalCode},
     security_prompt::PromptInput,
 };
 use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
@@ -536,7 +535,7 @@ impl ElementClick {
 
     /// A pixel route needs fresh capture geometry and stricter admission.
     /// Never run either on the advertised AXPress path.
-    fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
+    pub(super) fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
         let frame = px_frame::resolve_window_px_frame(self.wid).ok()?;
         if !self.mode.is_foreground() {
             let action = BackgroundAction::WindowPointer;
@@ -583,6 +582,7 @@ impl AdmittedClick {
         let mut windows = self.windows.clone();
         let snapshot = WindowChangeDetector::snapshot_with_windows(prior, &mut windows);
         let stack = windows.as_deref().map(stacked);
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let guard = KEY_FOCUS.guard(click.pid, prior, "click.AXPress", stack.as_ref());
         let read_at = self.window.as_ref().map(|(_, epoch)| *epoch);
         let pressed = Dispatch::current().check().and_then(|()| {
@@ -597,6 +597,7 @@ impl AdmittedClick {
         let suspicion = pressed.as_ref().ok().and_then(Clicked::noop_suspicion);
         guard.finish();
         apps::invalidate_frontmost_pid_cache();
+        crate::windows::invalidate_window_description_cache();
         let acted_at = Instant::now();
         let changes = snapshot.detect();
         apps::invalidate_frontmost_pid_cache();
@@ -608,6 +609,7 @@ impl AdmittedClick {
 
     /// The pointer click of a window that stays behind. Blocks.
     pub(super) fn click_behind(&self) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (click, center) = (&self.click, self.pointer_center()?);
         let bounds = self.window.as_ref().map(|(window, _)| &window.bounds);
         let sent = click

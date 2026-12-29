@@ -47,6 +47,7 @@ use crate::auth_log::{self, Reason, Route};
 use crate::devices::{DevicePolicy, DeviceStore, DEVICE_SESSION_HEADER};
 use crate::directory::{Directory, DirectoryError, MachineRecord, MACHINE_TOKEN_PREFIX};
 use crate::erasure::SyncHold;
+use crate::join_limit::{Share, Throttled};
 use crate::meter::{Meter, MeterStream};
 use crate::mux::{self, Counted, Counters, MuxHandle};
 use crate::oidc::{Identity, OidcValidator};
@@ -161,7 +162,9 @@ pub struct RelayConfig {
     /// Maximum machines connected per registration token.
     pub max_machines_per_token: usize,
     /// Machine joins admitted per second once the burst is used; the rest are
-    /// refused with 503 and a `Retry-After`. 0: no limit. See [`crate::join_limit`].
+    /// refused with 503 and a `Retry-After`. Each account and static token is
+    /// also held to a share of it, sized to the machines it may have.
+    /// 0: no limit. See [`crate::join_limit`].
     pub join_rate_per_sec: f64,
     /// Machine joins admitted at once.
     pub join_burst: u32,
@@ -216,9 +219,9 @@ pub struct RelayConfig {
     /// one user's worth of machines and slow readers cannot, by itself,
     /// exhaust the pod and drop every other machine's connection with it.
     pub max_global_streams: u64,
-    /// yamux's own per-machine-connection stream cap (a hard ceiling under
-    /// `max_streams_per_machine`, which is the friendlier, app-level check
-    /// in `proxy()`). Must satisfy `machine_window_bytes >= machine_max_streams * 256 KiB`.
+    /// yamux's own per-machine-connection stream cap, the machine's own
+    /// streams included: clients get at most [`mux::max_outbound`] of them,
+    /// whatever `max_streams_per_machine` says. Must satisfy `machine_window_bytes >= machine_max_streams * 256 KiB`.
     pub machine_max_streams: usize,
     /// yamux's per-machine connection receive window: the most one
     /// machine's connection buffers across all of its streams (S7).
@@ -284,8 +287,8 @@ impl Default for RelayConfig {
             join_burst: crate::join_limit::DEFAULT_JOIN_BURST,
             // Down from an earlier 1000 (S7): yamux's own per-connection
             // cap (machine_max_streams) is now the smaller crate::mux::
-            // MAX_STREAMS, so this app-level check (which answers with a
-            // friendlier error) should not be looser than it.
+            // MAX_STREAMS, so this app-level check should not be looser than
+            // it. `mux::max_outbound` refuses a little earlier.
             max_streams_per_machine: crate::mux::MAX_STREAMS as u32,
             machine_idle_timeout: Duration::from_secs(90),
             host_domain: None,
@@ -331,7 +334,7 @@ impl Default for RelayConfig {
 }
 
 /// Who registered a connected machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Registrant {
     /// A static relay token (its index).
     Static(usize),
@@ -601,7 +604,7 @@ pub struct Relay {
     /// Connection outcome counters (`cua_relay_connections_total`).
     pub(crate) conns: Arc<crate::conn_metrics::ConnMetrics>,
     /// Admission control for machine joins (a reconnect storm after a restart).
-    join_limiter: Arc<Mutex<crate::join_limit::JoinLimiter>>,
+    join_admission: Arc<Mutex<crate::join_limit::JoinAdmission<Registrant>>>,
     /// When this relay started (the reconnect grace counts from it).
     started: Instant,
     /// Set on SIGTERM: no new machine tunnels or mesh connections.
@@ -791,7 +794,7 @@ impl Relay {
             )?)),
             None => None,
         };
-        let join_limiter = Arc::new(Mutex::new(crate::join_limit::JoinLimiter::new(
+        let join_admission = Arc::new(Mutex::new(crate::join_limit::JoinAdmission::new(
             config.join_rate_per_sec,
             config.join_burst,
             Instant::now(),
@@ -819,7 +822,7 @@ impl Relay {
             storage,
             meter,
             conns: Arc::default(),
-            join_limiter,
+            join_admission,
             started: Instant::now(),
             draining: Arc::default(),
             share: Arc::default(),
@@ -1127,6 +1130,37 @@ impl Relay {
         crate::grants::ticket_allowed(ticket, Some(&s), mark, now)
     }
 
+    /// Whether a file link signed for `link`'s account may still be used:
+    /// [`Self::ticket_allowed`], and the relay must know the account on this
+    /// machine. One it never let in (it may have come over the mesh) has no
+    /// revoke mark to find, so only a role it has by its id alone counts.
+    fn link_allowed(
+        &self,
+        id: &str,
+        record: &crate::directory::MachineRecord,
+        link: &crate::grants::TicketInfo,
+    ) -> bool {
+        if !self.ticket_allowed(id, record, link) {
+            return false;
+        }
+        if link.user.is_empty() || self.grants.lookup(id, &link.user).0.is_some() {
+            return true;
+        }
+        let who = Identity {
+            user: link.user.clone(),
+            account: link.user.clone(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        self.machine_role(record, &who)
+            .is_some_and(|(role, _)| role != crate::directory::Role::Viewer)
+    }
+
     /// The public base URL for a request (config, else `Host`).
     pub(crate) fn public_url(&self, headers: &HeaderMap) -> String {
         if let Some(url) = &self.config.public_url {
@@ -1340,6 +1374,15 @@ impl Relay {
                     "computer id is connected with a relay token".into(),
                 ));
             }
+            // A machine on a static token has no record, so the directory
+            // cannot see that it uses the label this id would get.
+            if self.directory.get(id).is_none() {
+                if let Some(label) = crate::share_web::derived_label(id) {
+                    if !static_ids_with_label(&machines, &label).is_empty() {
+                        return Err(crate::directory::share_label_conflict());
+                    }
+                }
+            }
             self.directory
                 .begin_register(who, id, name, allow, confirmed)?
         };
@@ -1399,6 +1442,16 @@ impl Relay {
         self.mesh.drop_devices(account, |id| {
             self.devices.get(id).is_none_or(|d| d.revoked_at.is_some())
         });
+    }
+
+    /// The machine connected with a static relay token whose id derives
+    /// share label `label`, when exactly one does.
+    pub(crate) fn static_id_for_share_label(&self, label: &str) -> Option<String> {
+        let machines = self.machines.lock().expect("machines");
+        match static_ids_with_label(&machines, label)[..] {
+            [id] => Some(id.to_owned()),
+            _ => None,
+        }
     }
 
     /// Connected machine ids.
@@ -2063,22 +2116,37 @@ async fn machine_connect_inner(
     // (removed, rotated) is refused with a 401 that holds no state and takes no
     // slot, so a crowd of stale tokens cannot starve real machines of joins.
     // A reconnect storm (every machine back at once after a restart) is let
-    // in at a steady rate; the rest are told when to come back.
-    let admitted = relay
-        .join_limiter
-        .lock()
-        .expect("join limiter")
-        .admit(Instant::now());
-    if let Err(wait) = admitted {
+    // in at a steady rate; the rest are told when to come back. The
+    // registrant's own share comes first, so one that reconnects in a loop is
+    // refused without spending what the others need.
+    let (rate, burst) = (relay.config.join_rate_per_sec, relay.config.join_burst);
+    let share = match &credential.registrant {
+        Registrant::Account(_) => {
+            Share::account(relay.config.max_machines_per_account, rate, burst)
+        }
+        Registrant::Static(_) => {
+            Share::static_token(relay.config.max_machines_per_token, rate, burst)
+        }
+    };
+    let admitted = relay.join_admission.lock().expect("join admission").admit(
+        &credential.registrant,
+        share,
+        Instant::now(),
+    );
+    if let Err(throttled) = admitted {
+        let (wait, message) = match throttled {
+            Throttled::Registrant(wait) => (
+                wait,
+                "too many joins for this account or token; try again shortly",
+            ),
+            Throttled::Relay(wait) => (wait, "the relay is busy; try again shortly"),
+        };
         let unit = {
             use rand::Rng as _;
             rand::thread_rng().gen::<f64>()
         };
         let secs = crate::join_limit::retry_after_secs(wait, Duration::from_secs(5), unit);
-        let mut response = text(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the relay is busy; try again shortly",
-        );
+        let mut response = text(StatusCode::SERVICE_UNAVAILABLE, message);
         if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
             response.headers_mut().insert(header::RETRY_AFTER, v);
         }
@@ -2113,7 +2181,8 @@ async fn machine_connect_inner(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(relay.key.jwks().to_string())
     });
     let mut response = upgrade
-        .max_message_size(64 * 1024 * 1024)
+        .max_message_size(mux::MAX_MESSAGE_BYTES)
+        .max_frame_size(mux::MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             // Joins, registrations, removals and a drain can all happen while
             // the upgrade completes, so the join is checked again under the
@@ -2494,7 +2563,7 @@ fn route_ex(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Option<Routed> {
 /// Where a browser that opened a path-mode share link
 /// (`<relay>/m/<id>/share/<key>/…`, `…/share/pub/<token>/…`) on a relay that
 /// now has a host domain and keeps path mode should go instead: the same
-/// path on the share's own origin, `<s|p><key>-<id prefix>.<domain>`.
+/// path on the share's own origin, `<s|p><key>-<share label>.<domain>`.
 ///
 /// Only requests without an account credential header are redirected (a
 /// browser never sends one; a tool that does keeps getting path mode), and
@@ -2515,8 +2584,11 @@ fn legacy_share_redirect(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Optio
         crate::share_web::ShareKind::Public => ('p', format!("/share/pub/{sid}")),
         crate::share_web::ShareKind::Private => ('s', format!("/share/{sid}")),
     };
-    let id_prefix: String = id.chars().take(16).collect();
-    let label = format!("{letter}{sid}-{id_prefix}");
+    let machine = match relay.directory.get(id) {
+        Some(record) => record.share_label,
+        None => crate::share_web::derived_label(id)?,
+    };
+    let label = format!("{letter}{sid}-{machine}");
     crate::share_web::parse_label(&label)?;
     let path = tail.strip_prefix(&base)?;
     let path = if path.is_empty() { "/" } else { path };
@@ -3047,6 +3119,9 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// With phone support on: the most a request's headers may take (hyper's buffer for them).
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 
+/// The refusal of a client stream past what a computer's tunnel carries.
+const TOO_MANY_STREAMS: &str = "too many concurrent streams for this computer";
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -3102,6 +3177,22 @@ pub(crate) struct Authorized {
     pub(crate) ticket_user: Option<String>,
     /// When the request was authorized.
     pub(crate) at: crate::grants::Stamp,
+}
+
+/// Ids of the `machines` connected with a static relay token that derive
+/// share label `label`.
+fn static_ids_with_label<'a>(
+    machines: &'a HashMap<String, Arc<Machine>>,
+    label: &str,
+) -> Vec<&'a str> {
+    machines
+        .iter()
+        .filter(|(id, m)| {
+            matches!(m.registrant, Registrant::Static(_))
+                && crate::share_web::derived_label(id).as_deref() == Some(label)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect()
 }
 
 /// A machine nobody owns or shares, standing in for an id that does not exist
@@ -3246,6 +3337,30 @@ async fn authorize_account_client(
     let mut ticket_phone = false;
     let mut gate = None;
     let mut ticket_user = None;
+    // A signed file link names the account it was signed for: refused when
+    // that account's access changed since, whoever presents it.
+    let link = match crate::grants::parse_link(forwarded) {
+        Ok(link) => link,
+        Err(why) => {
+            return Err(refuse(
+                headers,
+                StatusCode::BAD_REQUEST,
+                GrpcCode::InvalidArgument,
+                why,
+            ))
+        }
+    };
+    if let Some(link) = &link {
+        if !relay.link_allowed(id, &record, link) {
+            auth_log::rejected(headers, Route::Proxy, Reason::TicketRevoked, None);
+            return Err(refuse(
+                headers,
+                StatusCode::FORBIDDEN,
+                GrpcCode::PermissionDenied,
+                crate::grants::LINK_REVOKED,
+            ));
+        }
+    }
     let assertion = match &identity {
         Some(who) => {
             use crate::org_access::{OrgDecision, TeamsSource};
@@ -3506,7 +3621,7 @@ async fn authorize_account_client(
         ) || (relay.config.push.is_none() && viewer_page(request.method(), forwarded)) =>
         {
             let tickets = crate::grants::tickets_in(request.uri(), headers);
-            if tickets.len() > 1 {
+            if tickets.len() + usize::from(link.is_some()) > 1 {
                 return Err(refuse(
                     headers,
                     StatusCode::BAD_REQUEST,
@@ -3537,6 +3652,10 @@ async fn authorize_account_client(
                 if !ticket.user.is_empty() {
                     ticket_user = Some(ticket.user);
                 }
+            }
+            // A transfer over a link is its account's: a revoke cuts it.
+            if let Some(link) = link.filter(|l| !l.user.is_empty()) {
+                ticket_user = Some(link.user);
             }
             None
         }
@@ -3919,16 +4038,11 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         && !public_share
         && account_token(request.headers()).is_none()
         // A ticket in a header, the query (`ticket=`, `sig=`) or a WebSocket
-        // subprotocol: one account of failures per client and machine, so
-        // one client's forged tickets for one machine cannot lock out anyone
-        // else, or the same client's other machines.
+        // subprotocol: one account of failures per client and machine.
         && (!crate::grants::tickets_in(request.uri(), request.headers()).is_empty()
             || request.uri().query().is_some_and(|q| q.split('&').any(|p| p.starts_with("sig=")))))
     .then(|| {
-        format!(
-            "{}|{id}",
-            client_ip(&relay.config.trusted_proxies, &request)
-        )
+        crate::viewer::ticket_client(&client_ip(&relay.config.trusted_proxies, &request), &id)
     });
     if let Some(client) = &ticket_client {
         if let Some(wait) = relay.viewer_limits().ticket_blocked(client) {
@@ -4035,7 +4149,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             request.headers(),
             StatusCode::SERVICE_UNAVAILABLE,
             GrpcCode::ResourceExhausted,
-            "too many concurrent streams for this computer",
+            TOO_MANY_STREAMS,
         );
     }
     // The global memory budget (S7): checked in addition to the per-machine
@@ -4158,6 +4272,15 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     }
     let stream = match machine.handle.open().await {
         Ok(s) => s,
+        // The tunnel is full: as past `max_streams_per_machine`.
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return refuse(
+                request.headers(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                GrpcCode::ResourceExhausted,
+                TOO_MANY_STREAMS,
+            )
+        }
         Err(e) => {
             return refuse(
                 request.headers(),
@@ -4343,6 +4466,53 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
 /// navigate to.
 const KNOWN_VIEWER_PATH: &str = "/viewer";
 
+/// The policy of every machine response outside the viewer, whatever the
+/// machine sent: no script, no subresource, no frame, and an opaque origin.
+const MACHINE_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
+
+/// Whether a browser could run script from a response with these headers by
+/// opening it: HTML, any XML (XHTML and SVG included, and XML may name an
+/// XSLT stylesheet), or a multipart stream whose parts may be either.
+///
+/// Every `Content-Type` value counts, comma-joined ones too, since browsers
+/// differ in which one they take. One that is not readable text counts as
+/// active.
+fn is_active_document(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CONTENT_TYPE).iter().any(|value| {
+        let Ok(value) = value.to_str() else {
+            return true;
+        };
+        value.split(',').any(|one| {
+            // Browsers end the type at a space or `(` as well as at `;`.
+            let essence = one
+                .trim()
+                .split([';', ' ', '\t', '('])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            matches!(
+                essence.as_str(),
+                "text/html" | "text/xsl" | "multipart/x-mixed-replace"
+            ) || essence.ends_with("/xml")
+                || essence.ends_with("+xml")
+        })
+    })
+}
+
+/// Whether the machine already sent exactly one `Content-Disposition`, an
+/// `attachment` (which may name the file).
+fn is_attachment(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+}
+
 /// Hardens a machine's response before it reaches the client (S6). Every
 /// account machine shares the relay's own origin (path mode) and, in host
 /// mode, its parent registrable domain (until machines move to a separate
@@ -4438,44 +4608,50 @@ fn harden_machine_response(headers: &mut HeaderMap, forwarded_path: &str, phone:
             .to_owned();
         // Whatever the machine wrote about `sandbox` is dropped (a word in a
         // report-uri or a lax `sandbox allow-same-origin` must not count): the
-        // relay's own directive is the only one.
-        let mut directives: Vec<&str> = csp
-            .split(';')
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .filter(|d| {
-                !d.split_ascii_whitespace()
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+        // relay's own directive is the only one. A comma starts another policy
+        // in the same header, so each is read on its own; otherwise a
+        // `sandbox` after a comma would be missed, and would win as the first
+        // of its policy.
+        let policies: Vec<String> = csp
+            .split(',')
+            .map(|policy| {
+                let mut directives: Vec<&str> = policy
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .filter(|d| {
+                        !d.split_ascii_whitespace()
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+                    })
+                    .collect();
+                directives.push("sandbox allow-scripts");
+                directives.join("; ")
             })
             .collect();
-        directives.push("sandbox allow-scripts");
-        if let Ok(v) = HeaderValue::from_str(&directives.join("; ")) {
+        if let Ok(v) = HeaderValue::from_str(&policies.join(", ")) {
             headers.insert(header::CONTENT_SECURITY_POLICY, v);
         }
     } else {
-        let is_html = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
-        if is_html {
+        if is_active_document(headers) {
             // Never let a browser render an arbitrary machine response as a
             // page outside the one path meant to serve one.
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
             );
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment"),
-            );
+            if !is_attachment(headers) {
+                headers.insert(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment"),
+                );
+            }
         }
-        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-            headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-            );
-        }
+        // Replaces every policy the machine sent: it has no say in this one.
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(MACHINE_CSP),
+        );
     }
     // Belt and suspenders against MIME-sniffing a crafted response into
     // something a browser executes or renders. The known viewer already
@@ -4744,6 +4920,31 @@ mod tests {
                 &h
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_non_hex_machine_redirects_to_its_issued_share_label() {
+        const ID: &str = "space-0123456789abcdef";
+        let r = kept("m.share.example");
+        let h = HeaderMap::new();
+        let token = "a".repeat(40);
+        let go = |path: &str| legacy_share_redirect(&r, &path.parse().unwrap(), &h);
+        assert_eq!(crate::share_web::derived_label(ID), None);
+        assert_eq!(go(&format!("/m/{ID}/share/aaaa1111bbbb2222/")), None);
+        let (record, _) = r
+            .register_machine(&person("ada"), ID, None, None, true)
+            .await
+            .unwrap();
+        let label = &record.share_label;
+        assert!(crate::share_web::is_machine_label(label));
+        assert_eq!(
+            go(&format!("/m/{ID}/share/aaaa1111bbbb2222/app?v=1")).as_deref(),
+            Some(format!("https://saaaa1111bbbb2222-{label}.m.share.example/app?v=1").as_str())
+        );
+        assert_eq!(
+            go(&format!("/m/{ID}/share/pub/{token}")).as_deref(),
+            Some(format!("https://p{token}-{label}.m.share.example/").as_str())
         );
     }
 
@@ -5102,7 +5303,11 @@ mod tests {
     }
 
     /// Connects a computer of `owner`, and returns the streams that reach it.
-    fn connect(relay: &Relay, id: &str, owner: &str) -> tokio::sync::mpsc::Receiver<yamux::Stream> {
+    fn connect(
+        relay: &Relay,
+        id: &str,
+        owner: &str,
+    ) -> tokio::sync::mpsc::Receiver<mux::MuxStream> {
         use tokio_util::compat::TokioAsyncReadCompatExt as _;
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         let (tx, reached) = tokio::sync::mpsc::channel(16);
@@ -5239,7 +5444,7 @@ mod tests {
     /// (which never answers).
     async fn refusal(
         relay: &Relay,
-        reached: &mut tokio::sync::mpsc::Receiver<yamux::Stream>,
+        reached: &mut tokio::sync::mpsc::Receiver<mux::MuxStream>,
         request: http::request::Builder,
     ) -> Option<StatusCode> {
         use tower::ServiceExt as _;
@@ -5460,6 +5665,76 @@ mod tests {
         assert_eq!(join(), Ok(()));
     }
 
+    /// A machine on a static token has no directory record, yet its share
+    /// links keep naming it.
+    #[tokio::test]
+    async fn a_static_machine_keeps_the_share_label_it_uses() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        const LABEL: &str = "0123456789abcdef";
+        let relay = relay(Some("m.share.example"));
+        let id = format!("{LABEL}0000");
+        let (a, _b) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        relay.machines.lock().unwrap().insert(
+            id.clone(),
+            Arc::new(Machine {
+                id: id.clone(),
+                registrant: Registrant::Static(0),
+                token_sha256: None,
+                version: "0.0.0".into(),
+                phone_support: false,
+                connected_at: SystemTime::now(),
+                generation: 1,
+                handle,
+                counters: Arc::default(),
+                active: AtomicU32::new(0),
+                last_heartbeat: Mutex::new(Instant::now()),
+                abort: driver.abort_handle(),
+                clients_cut: Mutex::default(),
+                user_cuts: Mutex::default(),
+                clients: Mutex::default(),
+            }),
+        );
+        let ada = Identity {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        let other = format!("{LABEL}ffff");
+        let host = format!("saaaa1111bbbb2222-{LABEL}.m.share.example");
+        let serves = || relay.share_origin(&host).map(|(_, id)| id);
+        assert_eq!(serves().as_ref(), Some(&id));
+        assert!(matches!(
+            relay.register_machine(&ada, &other, None, None, true).await,
+            Err(DirectoryError::Conflict(_))
+        ));
+        assert_eq!(serves().as_ref(), Some(&id));
+
+        // Once it is gone the label can be registered, and the record wins
+        // over a static machine that derives the same one.
+        let machine = relay.machines.lock().unwrap().remove(&id).unwrap();
+        assert_eq!(serves(), None);
+        relay
+            .register_machine(&ada, &other, None, None, true)
+            .await
+            .unwrap();
+        relay.machines.lock().unwrap().insert(id, machine);
+        assert_eq!(serves(), Some(other));
+    }
+
     /// A static join that lands after the registration route's early check:
     /// the registration itself must refuse, and leave no record.
     #[tokio::test]
@@ -5616,6 +5891,77 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_cannot_replace_the_relays_policy() {
+        for path in ["/files/a.json", "/cua.env.v1.X/Y", "/viewership"] {
+            for phone in [false, true] {
+                let mut h = HeaderMap::new();
+                h.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                for lax in ["default-src * 'unsafe-inline'", "script-src *"] {
+                    h.append(header::CONTENT_SECURITY_POLICY, lax.parse().unwrap());
+                }
+                harden_machine_response(&mut h, path, phone);
+                let sent: Vec<_> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().collect();
+                assert_eq!(sent, [MACHINE_CSP]);
+                // Data keeps its type and is not turned into a download.
+                assert_eq!(h[header::CONTENT_TYPE], "application/json");
+                assert!(!h.contains_key(header::CONTENT_DISPOSITION));
+            }
+        }
+    }
+
+    #[test]
+    fn documents_that_can_run_script_become_downloads() {
+        let harden = |types: &[&str], disposition: Option<&str>| {
+            let mut h = HeaderMap::new();
+            for t in types {
+                h.append(header::CONTENT_TYPE, t.parse().unwrap());
+            }
+            if let Some(d) = disposition {
+                h.insert(header::CONTENT_DISPOSITION, d.parse().unwrap());
+            }
+            harden_machine_response(&mut h, "/files/x", false);
+            h
+        };
+        for active in [
+            &["text/html"][..],
+            &["TEXT/HTML ; charset=utf-8"],
+            &["text/html (comment)"],
+            &["application/xhtml+xml"],
+            &["image/svg+xml; charset=utf-8"],
+            &["text/xml"],
+            &["Application/XML"],
+            &["application/xslt+xml"],
+            &["text/xsl"],
+            &["multipart/x-mixed-replace; boundary=b"],
+            &["application/json, text/html"],
+            &["application/json", "image/svg+xml"],
+        ] {
+            let h = harden(active, Some("inline"));
+            let types: Vec<_> = h.get_all(header::CONTENT_TYPE).iter().collect();
+            assert_eq!(types, ["application/octet-stream"], "{active:?}");
+            assert_eq!(h[header::CONTENT_DISPOSITION], "attachment", "{active:?}");
+            assert_eq!(h[header::CONTENT_SECURITY_POLICY], MACHINE_CSP);
+            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+        // A download keeps the file name the machine gave it.
+        let named = "attachment; filename*=UTF-8''logo.svg";
+        let h = harden(&["image/svg+xml"], Some(named));
+        assert_eq!(h[header::CONTENT_DISPOSITION], named);
+        for data in [
+            "application/json",
+            "application/grpc-web+proto",
+            "application/octet-stream",
+            "image/png",
+            "text/plain; charset=utf-8",
+            "video/mp4",
+        ] {
+            let h = harden(&[data], None);
+            assert_eq!(h[header::CONTENT_TYPE], data);
+            assert!(!h.contains_key(header::CONTENT_DISPOSITION), "{data}");
+        }
+    }
+
+    #[test]
     fn only_the_known_viewer_may_answer_with_html() {
         let mut h = HeaderMap::new();
         h.insert(
@@ -5661,6 +6007,8 @@ mod tests {
             "default-src 'self'; sandbox allow-same-origin allow-scripts allow-top-navigation",
             "Sandbox allow-same-origin; script-src 'self'",
             "sandbox",
+            "default-src 'self', sandbox allow-same-origin allow-scripts",
+            "img-src *,sandbox allow-same-origin; script-src *, Sandbox allow-popups",
         ] {
             let mut h = HeaderMap::new();
             h.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
@@ -5671,12 +6019,14 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap();
-            let sandboxes: Vec<&str> = csp
-                .split(';')
-                .map(str::trim)
-                .filter(|d| d.to_ascii_lowercase().starts_with("sandbox"))
-                .collect();
-            assert_eq!(sandboxes, ["sandbox allow-scripts"], "{hostile} -> {csp}");
+            for policy in csp.split(',') {
+                let sandboxes: Vec<&str> = policy
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|d| d.to_ascii_lowercase().starts_with("sandbox"))
+                    .collect();
+                assert_eq!(sandboxes, ["sandbox allow-scripts"], "{hostile} -> {csp}");
+            }
         }
         assert_eq!(
             phone_viewer.get(header::CONTENT_SECURITY_POLICY).unwrap(),

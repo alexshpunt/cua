@@ -16,6 +16,7 @@ pub use cua_image::{
     sidecar::Sidecar,
     spec::ImageLayer,
 };
+use cua_spacesd_client::accept::{Listener, accept};
 use cua_spacesd_client::{ConnectOptions, SpacesdClient};
 
 use crate::placement::{self, Kind, On, Runtime};
@@ -2459,7 +2460,8 @@ impl Sandboxes {
         if ep.ports.is_empty() && ep.vnc.is_none() && ep.qmp.is_none() {
             return Ok(());
         }
-        if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
+        self.inner.state.modify(name, |s| {
+            let SandboxState::Local(l) = s;
             if !ep.host.is_empty() {
                 l.host = ep.host.clone();
             }
@@ -2495,9 +2497,8 @@ impl Sandboxes {
                 l.extra
                     .insert("container_id".into(), Value::String(c.clone()));
             }
-            self.inner.state.save(&SandboxState::Local(l))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Persists a confirmed live power state when it disagrees with the state
@@ -2668,15 +2669,16 @@ impl Sandboxes {
                 let rt = self.local()?;
                 let inst = rt.resize(name, shape).await?;
                 self.record_or_fetch_endpoints(rt, name, &inst).await?;
-                if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
+                self.inner.state.modify(name, |s| {
+                    let SandboxState::Local(l) = s;
                     if let Some(c) = shape.cpus {
                         l.cpu_count = Some(c);
                     }
                     if let Some(m) = shape.memory_mb {
                         l.memory_mb = Some(m);
                     }
-                    self.inner.state.save(&SandboxState::Local(l))?;
-                }
+                    Ok(())
+                })?;
                 self.inner.state.set_status(name, "running")?;
                 self.wait_recorded_probes(name).await
             }
@@ -2877,7 +2879,8 @@ impl Sandboxes {
     /// Sets a local sandbox's lifetime to `duration` from now, replacing
     /// any earlier one (shorter or longer). `on_expire`: what the daemon
     /// does then, `delete` (default) or `suspend`; `None` keeps the
-    /// sandbox's current choice.
+    /// sandbox's current choice. A lifetime that ends after the year 9999 is
+    /// refused: no reader could show it.
     pub fn set_local_expiry(
         &self,
         name: &str,
@@ -2889,7 +2892,12 @@ impl Sandboxes {
             .state
             .load_raw(name)
             .ok_or_else(|| Error::NotFound(name.into()))?;
-        let until = unix_now().saturating_add(duration.as_secs_f64().ceil() as u64);
+        let until = unix_now()
+            .checked_add(duration.as_secs_f64().ceil() as u64)
+            .filter(|at| *at <= MAX_EXPIRES_AT)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("a lifetime of {duration:?} is too long"))
+            })?;
         let mut fields = Map::new();
         fields.insert(EXPIRES_AT_FIELD.into(), Value::from(until));
         let action = on_expire
@@ -2904,10 +2912,13 @@ impl Sandboxes {
     }
 
     /// When a local sandbox expires ([`Self::set_local_expiry`]), if it has
-    /// a lifetime.
+    /// a lifetime. One recorded past the year 9999 never ends: none.
     pub fn local_expiry(&self, name: &str) -> Option<(std::time::SystemTime, LocalExpiry)> {
         let raw = self.inner.state.load_raw(name)?;
-        let at = raw.get(EXPIRES_AT_FIELD)?.as_u64()?;
+        let at = raw
+            .get(EXPIRES_AT_FIELD)?
+            .as_u64()
+            .filter(|at| *at <= MAX_EXPIRES_AT)?;
         let action = raw
             .get(ON_EXPIRE_FIELD)
             .and_then(Value::as_str)
@@ -2936,18 +2947,28 @@ impl Sandboxes {
     /// Clears a local sandbox's lifetime (after a `suspend` expiry was
     /// resumed, for example).
     pub fn clear_local_expiry(&self, name: &str) -> Result<()> {
-        let Some(mut raw) = self.inner.state.load_raw(name) else {
-            return Ok(());
-        };
-        raw.remove(EXPIRES_AT_FIELD);
-        raw.remove(ON_EXPIRE_FIELD);
-        let state: SandboxState = serde_json::from_value(Value::Object(raw))?;
-        self.inner.state.save(&state)
+        self.inner.state.modify(name, |s| {
+            let SandboxState::Local(l) = s;
+            l.extra.remove(EXPIRES_AT_FIELD);
+            l.extra.remove(ON_EXPIRE_FIELD);
+            Ok(())
+        })
     }
+}
+
+/// `timeout` from now. One too long for the clock (a caller's "no limit") is
+/// a very long wait.
+fn deadline_after(timeout: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now + FAR)
 }
 
 /// State-file field: when a local sandbox's lifetime ends (Unix seconds).
 const EXPIRES_AT_FIELD: &str = "expires_at_unix";
+/// The latest [`EXPIRES_AT_FIELD`]: 9999-12-31T23:59:59Z, the last second RFC
+/// 3339 can write and one every system clock can hold.
+const MAX_EXPIRES_AT: u64 = 253_402_300_799;
 /// State-file field: what happens then (`delete` or `suspend`).
 const ON_EXPIRE_FIELD: &str = "on_expire";
 
@@ -3732,7 +3753,7 @@ impl Sandbox {
     /// (any status: the desktop may still be starting), for at most
     /// `timeout`. Fails fast when the instance exits.
     pub async fn wait_spacesd(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let mut last: String;
         // A token written into the guest just now (a microVM restored from
         // a snapshot, a claim's token file) takes the driver a moment to
@@ -3872,7 +3893,7 @@ impl Sandbox {
 
     /// Waits until every probe passes or `timeout` elapses.
     pub async fn wait_ready(&self, probes: &[Probe], timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         for probe in probes {
             let mut unreachable = cua_vmm::probe::UnreachableGate::default();
             loop {
@@ -3958,14 +3979,14 @@ impl Sandbox {
                 .mgr
                 .inner
                 .http
-                .request("GET", &ep.url_for(path), &ep.headers, None, per_try)
+                .get_status(&ep.url_for(path), &ep.headers, per_try)
                 .await;
             let passed = match (resp, want) {
                 // Through the provider's proxy a TCP probe means the port's
                 // server answers (the proxy's own errors are 5xx).
-                (Ok(r), None) => r.status < 500,
-                (Ok(r), Some(Some(s))) => r.status == s,
-                (Ok(r), Some(None)) => (200..300).contains(&r.status),
+                (Ok(got), None) => got < 500,
+                (Ok(got), Some(Some(s))) => got == s,
+                (Ok(got), Some(None)) => (200..300).contains(&got),
                 (Err(_), _) => false,
             };
             return passed.into();
@@ -3977,19 +3998,19 @@ impl Sandbox {
                     .unwrap_or(ProbeTry::NotYet);
             }
             (Probe::Tcp(_), Ok(PortTarget::Url(url))) => self
-                .http_get(&url, per_try)
+                .http_status(&url, per_try)
                 .await
-                .is_ok_and(|r| r.status < 500),
+                .is_ok_and(|got| got < 500),
             (Probe::Http { path, status, .. }, Ok(target)) => {
                 let base = match target {
                     PortTarget::Addr { host, port } => format!("http://{}", host_port(&host, port)),
                     PortTarget::Url(u) => u,
                 };
                 let url = format!("{}{}", base.trim_end_matches('/'), path);
-                match self.http_get(&url, per_try).await {
-                    Ok(r) => match status {
-                        Some(s) => r.status == *s,
-                        None => (200..300).contains(&r.status),
+                match self.http_status(&url, per_try).await {
+                    Ok(got) => match status {
+                        Some(s) => got == *s,
+                        None => (200..300).contains(&got),
                     },
                     Err(_) => false,
                 }
@@ -3999,12 +4020,8 @@ impl Sandbox {
         passed.into()
     }
 
-    async fn http_get(&self, url: &str, timeout: Duration) -> Result<HttpResponse> {
-        self.mgr
-            .inner
-            .http
-            .request("GET", url, &[], None, timeout)
-            .await
+    async fn http_status(&self, url: &str, timeout: Duration) -> Result<u16> {
+        self.mgr.inner.http.get_status(url, &[], timeout).await
     }
 
     /// Status from the provider.
@@ -4459,18 +4476,10 @@ impl Tunnel {
     }
 
     /// A loopback HTTP proxy to a provider's URL for a guest port, adding
-    /// its access headers to every request.
+    /// its access headers to every request it lets through
+    /// ([`crate::proxy::Callers::Local`]).
     async fn forward_proxy(&self, port: u16, ep: ServiceEndpoint) -> Result<Forward> {
-        let router = move |pq: &str| -> crate::proxy::RouteFuture {
-            let route = crate::proxy::ProxyRoute {
-                url: crate::proxy::join_url(&ep.url, pq),
-                headers: ep.headers.clone(),
-            };
-            Box::pin(async move { crate::proxy::RouteDecision::Forward(route) })
-        };
-        let proxy =
-            crate::proxy::HttpProxy::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::new(router))
-                .await?;
+        let proxy = crate::proxy::forward_to(ep.url, ep.headers).await?;
         let local = proxy.local_addr();
         Ok(Forward {
             guest_port: port,
@@ -4523,17 +4532,7 @@ impl Tunnel {
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let local = listener.local_addr()?;
                 let target = host_port(&host, target_port);
-                let task = tokio::spawn(async move {
-                    while let Ok((mut inbound, _)) = listener.accept().await {
-                        let target = target.clone();
-                        tokio::spawn(async move {
-                            if let Ok(mut outbound) = TcpStream::connect(&target).await {
-                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
-                                    .await;
-                            }
-                        });
-                    }
-                });
+                let task = tokio::spawn(relay_tcp(listener, target));
                 Ok(Forward {
                     guest_port: port,
                     local_addr: Some(local),
@@ -4545,6 +4544,20 @@ impl Tunnel {
                 })
             }
         }
+    }
+}
+
+/// Splices each connection of `listener` to `target` until the task is
+/// aborted.
+async fn relay_tcp<L: Listener<Conn = TcpStream> + Sync>(listener: L, target: String) {
+    loop {
+        let mut inbound = accept(&listener, "local port forward").await;
+        let target = target.clone();
+        tokio::spawn(async move {
+            if let Ok(mut outbound) = TcpStream::connect(&target).await {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            }
+        });
     }
 }
 
@@ -4692,6 +4705,40 @@ fn local_env_token(o: &CreateOptions) -> Option<String> {
         .filter(|t| !t.is_empty())
         .cloned();
     given.or_else(|| (!o.os.eq_ignore_ascii_case("windows")).then(mint_env_token))
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use cua_spacesd_client::accept::FailFirst;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn failed_accepts_do_not_stop_a_port_forward() {
+        let guest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = guest.local_addr().unwrap().to_string();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local.local_addr().unwrap();
+        let errors = [
+            std::io::ErrorKind::ConnectionAborted.into(),
+            std::io::Error::other("too many open files"),
+        ];
+        let forward = tokio::spawn(relay_tcp(FailFirst::new(local, errors), target));
+        for _ in 0..2 {
+            let exchange = async {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let (mut served, _) = guest.accept().await.unwrap();
+                let mut got = [0u8; 4];
+                served.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"ping");
+            };
+            tokio::time::timeout(Duration::from_secs(5), exchange)
+                .await
+                .unwrap();
+        }
+        forward.abort();
+    }
 }
 
 #[cfg(test)]

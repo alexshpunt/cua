@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
+import re
 import stat
 import subprocess
 import urllib.error
@@ -14,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from cua_sandbox._atomic import atomic_file, staging_dir
-from cua_sandbox.builder import build, overlay, windows_unattend
+from cua_sandbox.builder import build, build_guest, cache, overlay, windows_unattend
 from cua_sandbox.image import Image
 from cua_sandbox.registry import qemu_builder
 
@@ -63,9 +65,26 @@ def test_an_interrupted_download_is_not_cached(tmp_path, monkeypatch):
         assert not dest.exists()
         raise urllib.error.ContentTooShortError("retrieval incomplete", None)
 
-    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    monkeypatch.setattr(windows_unattend, "_retrieve", retrieve)
     with pytest.raises(urllib.error.ContentTooShortError):
-        windows_unattend.download_file("https://example.com/w.iso", dest)
+        windows_unattend.download_file("https://example.com/w.iso", dest, sha256="0" * 64)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_stalled_or_shortened_download_fails(tmp_path, monkeypatch):
+    class Response(io.BytesIO):
+        headers = {"Content-Length": "100"}
+
+    timeouts = []
+
+    def urlopen(url, data=None, timeout=None, **kwargs):
+        timeouts.append(timeout)
+        return Response(b"half")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(Exception, match="ended after 4 of 100 bytes"):
+        windows_unattend.download_file("https://example.com/w.iso", tmp_path / "w", sha256="0" * 64)
+    assert all(timeouts)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -76,7 +95,7 @@ def test_the_virtio_iso_is_checked_before_it_is_cached(tmp_path, monkeypatch, go
     (tmp_path / "virtio-win.iso").write_bytes(b"an older release")
     content = b"virtio" if good else b"other"
     monkeypatch.setattr(
-        urllib.request, "urlretrieve", lambda url, path: Path(path).write_bytes(content)
+        windows_unattend, "_retrieve", lambda url, path: Path(path).write_bytes(content)
     )
     if good:
         assert qemu_builder.download_virtio_iso(tmp_path).read_bytes() == b"virtio"
@@ -100,7 +119,7 @@ def test_download_file_verifies_existing_sha256_and_redownloads_atomically(tmp_p
         target.write_bytes(payload[0])
 
     payload = [good]
-    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    monkeypatch.setattr(windows_unattend, "_retrieve", retrieve)
     assert windows_unattend.download_file("https://example.com/a", dest, sha256=digest) == dest
     assert calls == []
 
@@ -114,6 +133,58 @@ def test_download_file_verifies_existing_sha256_and_redownloads_atomically(tmp_p
     with pytest.raises(RuntimeError, match="pinned release"):
         windows_unattend.download_file("https://example.com/a", dest, sha256=digest)
     assert list(tmp_path.iterdir()) == [dest]
+
+
+def test_every_windows_iso_is_pinned_to_one_build():
+    assert set(windows_unattend.WINDOWS_ISOS) == {
+        "11",
+        "10",
+        "server-2025",
+        "server-2022",
+        "server-2019",
+    }
+    digests = [sha256 for _, sha256 in windows_unattend.WINDOWS_ISOS.values()]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests)
+    assert len(set(digests)) == len(digests)
+    assert all(path.endswith("_en-us.iso") for path, _ in windows_unattend.WINDOWS_ISOS.values())
+
+
+@pytest.mark.parametrize("version", ["server-2022", "2022"])
+def test_a_windows_iso_is_checked_before_it_is_used(tmp_path, monkeypatch, version):
+    pin = ("dbazure/w.iso", hashlib.sha256(b"windows").hexdigest())
+    monkeypatch.setitem(windows_unattend.WINDOWS_ISOS, "server-2022", pin)
+    iso = tmp_path / "windows-server-2022.iso"
+    content = [b"tampered"]
+    urls = []
+
+    def retrieve(url, path):
+        urls.append(url)
+        Path(path).write_bytes(content[0])
+
+    monkeypatch.setattr(windows_unattend, "_retrieve", retrieve)
+    with pytest.raises(RuntimeError, match="pinned release"):
+        windows_unattend.download_windows_iso(version, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+    # One that an earlier version cached without a check is no exception.
+    iso.write_bytes(b"unchecked")
+    content[0] = b"windows"
+    assert windows_unattend.download_windows_iso(version, tmp_path) == iso
+    assert iso.read_bytes() == b"windows"
+    assert set(urls) == {"https://software-static.download.prss.microsoft.com/dbazure/w.iso"}
+
+    # The checked one is used again, without the network.
+    assert windows_unattend.download_windows_iso(version, tmp_path) == iso
+    assert len(urls) == 2
+
+
+def test_an_unpinned_windows_is_not_downloaded(tmp_path, monkeypatch):
+    monkeypatch.setattr(windows_unattend, "_retrieve", lambda *a: pytest.fail("downloaded"))
+    with pytest.raises(ValueError, match="Cannot auto-download Windows 7"):
+        windows_unattend.download_windows_iso("7", tmp_path)
+    own = tmp_path / "own.iso"
+    own.write_bytes(b"mine")
+    assert windows_unattend.download_windows_iso("7", iso_path=str(own)) == own
 
 
 # -- base image ----------------------------------------------------------------
@@ -149,7 +220,7 @@ async def test_a_rebuild_replaces_the_base_only_when_it_worked(monkeypatch, fail
 
 
 @pytest.fixture
-def user_build(monkeypatch):
+def user_build(monkeypatch, tmp_path):
     """A build VM whose layers can fail. Returns what it saw."""
     from cua_sandbox.builder import executor
     from cua_sandbox.runtime import qemu
@@ -208,6 +279,10 @@ def user_build(monkeypatch):
         async def run_command(self, command):
             if seen.clean_shutdown:
                 seen.alive = False
+            return {"success": True, "return_code": 0}
+
+    async def connect(url, access, *, ready_timeout):
+        return object()
 
     async def no_sleep(_seconds):
         pass
@@ -217,70 +292,76 @@ def user_build(monkeypatch):
     monkeypatch.setattr(build.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(qemu, "QEMUBaremetalRuntime", Runtime)
     monkeypatch.setattr(executor, "LayerExecutor", Executor)
+    monkeypatch.setattr(build_guest, "connect", connect)
+    seen.base = tmp_path / "base.qcow2"
+    seen.base.write_bytes(b"base")
     return seen
 
 
-async def test_a_failed_user_image_is_not_cached(user_build, tmp_path):
+def _user_disk(image, base):
+    inputs = build._cache_inputs(image, base)
+    return overlay.user_image_path("windows", "11", cache.cache_key(inputs))
+
+
+async def test_a_failed_user_image_is_not_cached(user_build):
     image = Image.windows("11").run("setup.exe")
-    user_disk = overlay.user_image_path("windows", "11", build.build_hash(image))
+    user_disk = _user_disk(image, user_build.base)
 
     user_build.error = RuntimeError("layer failed")
     with pytest.raises(RuntimeError, match="layer failed"):
-        await build.build_user_image(image, tmp_path / "base.qcow2")
+        await build.build_user_image(image, user_build.base)
     assert user_build.stopped == 1 and list(overlay.images_dir().iterdir()) == []
 
     user_build.error = None
-    assert await build.build_user_image(image, tmp_path / "base.qcow2") == user_disk
+    assert await build.build_user_image(image, user_build.base) == user_disk
     assert user_disk.read_bytes() == b"baked"
-    assert json.loads(user_disk.with_suffix(".json").read_text())["os_type"] == "windows"
+    assert json.loads(user_disk.with_suffix(".json").read_text())["inputs"]["os_type"] == "windows"
     assert list(overlay.images_dir().iterdir()) == [user_disk.parent]
-    await build.build_user_image(image, tmp_path / "base.qcow2")
+    await build.build_user_image(image, user_build.base)
     assert len(user_build.disks) == 2
 
     user_build.error = RuntimeError("layer failed")
     with pytest.raises(RuntimeError, match="layer failed"):
-        await build.build_user_image(image, tmp_path / "base.qcow2", force=True)
+        await build.build_user_image(image, user_build.base, force=True)
     assert user_disk.read_bytes() == b"baked"
 
 
-async def test_a_user_image_without_its_metadata_is_built_again(user_build, tmp_path):
+async def test_a_user_image_without_its_metadata_is_built_again(user_build):
     """What an older version left when it was interrupted."""
     image = Image.windows("11").run("setup.exe")
-    user_disk = overlay.user_image_path("windows", "11", build.build_hash(image))
+    user_disk = _user_disk(image, user_build.base)
     user_disk.parent.mkdir(parents=True)
     user_disk.write_bytes(b"half")
-    await build.create_session_disk(image, "box", base_disk=tmp_path / "base.qcow2")
+    await build.create_session_disk(image, "box", base_disk=user_build.base)
     assert user_disk.read_bytes() == b"baked"
 
 
-async def test_a_user_image_that_does_not_shut_down_cleanly_is_not_cached(
-    user_build, tmp_path, monkeypatch
-):
+async def test_a_user_image_that_does_not_shut_down_cleanly_is_not_cached(user_build, monkeypatch):
     image = Image.windows("11").run("setup.exe")
     clock = iter(range(0, 10_000, 60))
     monkeypatch.setattr(build.time, "monotonic", lambda: next(clock))
     user_build.clean_shutdown = False
     with pytest.raises(RuntimeError, match="did not shut down cleanly"):
-        await build.build_user_image(image, tmp_path / "base.qcow2")
+        await build.build_user_image(image, user_build.base)
     assert user_build.stopped == 1
     assert user_build.checked == []
     assert list(overlay.images_dir().iterdir()) == []
 
 
-async def test_a_user_image_with_nonzero_vm_exit_is_not_cached(user_build, tmp_path):
+async def test_a_user_image_with_nonzero_vm_exit_is_not_cached(user_build):
     image = Image.windows("11").run("setup.exe")
     user_build.proc = SimpleNamespace(returncode=139, poll=lambda: 139)
     with pytest.raises(RuntimeError, match="exited with code 139"):
-        await build.build_user_image(image, tmp_path / "base.qcow2")
+        await build.build_user_image(image, user_build.base)
     assert user_build.stopped == 1
     assert user_build.checked == []
     assert list(overlay.images_dir().iterdir()) == []
 
 
-async def test_a_user_image_waits_for_delayed_clean_shutdown(user_build, tmp_path):
+async def test_a_user_image_waits_for_delayed_clean_shutdown(user_build):
     image = Image.windows("11").run("setup.exe")
     user_build.polls_before_exit = 2
-    user_disk = await build.build_user_image(image, tmp_path / "base.qcow2")
+    user_disk = await build.build_user_image(image, user_build.base)
     assert user_disk.read_bytes() == b"baked"
     assert len(user_build.checked) == 1 and user_build.checked[0].parent.name.endswith(".partial")
 
@@ -291,7 +372,7 @@ async def test_a_user_image_runs_qemu_img_check_before_publish(user_build, monke
     base = overlay.base_image_path("windows", "11")
     base.parent.mkdir(parents=True)
     base.write_bytes(qcow2())
-    user_disk = overlay.user_image_path("windows", "11", build.build_hash(image))
+    user_disk = _user_disk(image, base)
     user_build.baked_bytes = overlay_of(base.resolve())
     seen_cmds: list[list[str]] = []
 

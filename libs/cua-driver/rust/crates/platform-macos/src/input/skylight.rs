@@ -20,7 +20,7 @@ use crate::key_focus_guard::KEY_FOCUS;
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::{
     desktop_state::{desktop, Dispatch, Mode, Window, Worker},
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use libc::pid_t;
 use std::cell::RefCell;
@@ -87,6 +87,7 @@ symbols! {
     fn set_front_process_fn(*const Psn, u32, u32) -> i32 = c"SLPSSetFrontProcessWithOptions";
     fn window_owner_fn(u32, u32, *mut u32) -> i32 = c"SLSGetWindowOwner";
     fn connection_psn_fn(u32, *mut Psn) -> i32 = c"SLSGetConnectionPSN";
+    fn connection_pid_fn(u32, *mut pid_t) -> i32 = c"SLSConnectionGetPID" | c"CGSConnectionGetPID";
     /// WindowServer's mouse hit-test, behind
     /// `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]`: `(cid,
     /// filter window, order op, 0, screen point, out window point, out window,
@@ -1163,15 +1164,22 @@ fn find_window_order_op(below_window: u32) -> i32 {
     }
 }
 
-/// Frontmost mouse-receiving window at CoreGraphics global point `(x, y)`
-/// strictly below `below_window` (or from the front when `below_window == 0`),
-/// skipping click-through windows.
+/// Frontmost mouse-receiving `(window_id, owner_connection_id)` at
+/// CoreGraphics global point `(x, y)` strictly below `below_window` (or from
+/// the front when `below_window == 0`), skipping click-through windows.
 ///
 /// Used when AppKit's public `windowNumberAtPoint:belowWindowWithWindowNumber:`
 /// cannot run (for example `--no-overlay`, direct MCP, or SDK
 /// embedders without `NSApp` or a pumped main queue). Returns `None` on
 /// non-finite coordinates, missing SPI/connection, error status, or no hit.
-pub(crate) fn window_at_point_below(x: f64, y: f64, below_window: u32) -> Option<u32> {
+/// `owner_connection_id` may be `0` when WindowServer omits an owner
+/// connection; callers must fail closed when resolving it via
+/// [`connection_pid`].
+pub(crate) fn window_at_point_and_owner_below(
+    x: f64,
+    y: f64,
+    below_window: u32,
+) -> Option<(u32, u32)> {
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
@@ -1195,7 +1203,28 @@ pub(crate) fn window_at_point_below(x: f64, y: f64, below_window: u32) -> Option
             &mut out_owner,
         )
     };
-    (status == 0 && out_window != 0).then_some(out_window)
+    (status == 0 && out_window != 0).then_some((out_window, out_owner))
+}
+
+/// Frontmost mouse-receiving window id at CoreGraphics global point `(x, y)`
+/// strictly below `below_window` (or from the front when `below_window == 0`).
+pub(crate) fn window_at_point_below(x: f64, y: f64, below_window: u32) -> Option<u32> {
+    window_at_point_and_owner_below(x, y, below_window).map(|(window_id, _)| window_id)
+}
+
+/// Resolve a WindowServer connection id to its owning POSIX pid via
+/// `SLSConnectionGetPID`. Returns `None` when `cid == 0`, the SPI is
+/// unavailable, the lookup fails, or the returned pid is not positive.
+pub(crate) fn connection_pid(cid: u32) -> Option<i32> {
+    if cid == 0 {
+        return None;
+    }
+    let lookup = connection_pid_fn()?;
+    let mut pid: pid_t = 0;
+    // SAFETY: `pid` is a valid initialized stack local matching SkyLight's
+    // `SLSConnectionGetPID(CGSConnectionID, pid_t *)` ABI.
+    let status = unsafe { lookup(cid, &mut pid) };
+    (status == 0 && pid > 0).then_some(pid)
 }
 
 /// WindowServer's parent window of `window_id`, when it has one.
@@ -1269,12 +1298,23 @@ impl ManagedDisplaySpaces {
 
 /// Safety TTL for cached managed-display Space metadata while workspace Space,
 /// session-activation, and display-reconfiguration observers are installed.
-const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn managed_space_cache_ttl() -> Duration {
+    crate::event_cache::jittered_observer_ttl(MANAGED_SPACE_CACHE_TTL)
+}
 
 /// The active Space and the Space map of the displays.
 type ManagedSpaces = (Option<u64>, Arc<ManagedDisplaySpaces>);
 
 static MANAGED_SPACES: EventCache<ManagedSpaces> = EventCache::new();
+
+/// Monotonic counter bumped whenever the managed-display Space cache is
+/// invalidated (Space change, display reconfiguration, session activation, or
+/// observer installation).
+pub(crate) fn space_cache_generation() -> u64 {
+    MANAGED_SPACES.generation()
+}
 
 /// Invalidate the cached managed-display Space map immediately (called on
 /// `NSWorkspaceActiveSpaceDidChangeNotification`, display reconfiguration, and
@@ -1283,6 +1323,8 @@ pub(crate) fn invalidate_space_cache() {
     MANAGED_SPACES.invalidate();
     invalidate_primed_key_windows();
     crate::windows::invalidate_window_description_cache();
+    crate::capture::invalidate_window_parent_cache();
+    crate::capture::invalidate_visible_frame_cache();
 }
 
 pub(crate) fn ensure_active_space_observer() -> bool {
@@ -1333,7 +1375,7 @@ fn managed_spaces(
     fetch: impl FnOnce() -> (Option<u64>, ManagedDisplaySpaces),
 ) -> ManagedSpaces {
     let mut unmapped = ManagedSpaces::default();
-    let mapped = cache.get(MANAGED_SPACE_CACHE_TTL, || {
+    let mapped = cache.get(managed_space_cache_ttl(), || {
         let (current, managed) = fetch();
         let read = (current, Arc::new(managed));
         if read.1.display_current_space.is_empty() {
@@ -1556,7 +1598,7 @@ impl SpaceQuery {
     /// cache with zero IPC (`false` when cold or expired).
     pub(crate) fn cached_all_displays_single_space() -> bool {
         MANAGED_SPACES
-            .peek(MANAGED_SPACE_CACHE_TTL)
+            .peek(managed_space_cache_ttl())
             .is_some_and(|(_, managed)| managed.all_displays_single_space)
     }
 
@@ -2906,6 +2948,17 @@ mod tests {
             super::window_at_point_below(f64::NEG_INFINITY, 0.0, 42),
             None
         );
+        assert_eq!(
+            super::window_at_point_and_owner_below(f64::NAN, 0.0, 0),
+            None
+        );
+        assert_eq!(super::connection_pid(0), None);
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = super::space_cache_generation();
+        super::invalidate_space_cache();
+        assert_ne!(super::space_cache_generation(), before);
     }
 
     #[test]
@@ -3343,9 +3396,17 @@ mod key_prime_tests {
 
     #[test]
     fn a_space_map_is_kept_unless_it_names_no_display() {
-        use super::{managed_spaces, ManagedDisplaySpaces, MANAGED_SPACES};
+        use super::{
+            managed_space_cache_ttl, managed_spaces, ManagedDisplaySpaces, MANAGED_SPACES,
+            MANAGED_SPACE_CACHE_TTL,
+        };
         use crate::event_cache::EventCache;
         use std::collections::HashMap;
+        use std::time::Duration;
+
+        assert_eq!(MANAGED_SPACE_CACHE_TTL, Duration::from_secs(300));
+        let jittered = managed_space_cache_ttl();
+        assert!(jittered >= Duration::from_secs(255) && jittered <= Duration::from_secs(345));
 
         let single = ManagedDisplaySpaces {
             space_to_display_current_space: HashMap::from([(1, 1)]),

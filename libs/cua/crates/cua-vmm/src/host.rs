@@ -123,6 +123,26 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
+/// `n` bytes from the operating system's cryptographic generator (`getrandom`,
+/// `ProcessPrng` on Windows): for tokens, keys and guest entropy. An error, never
+/// a weaker source, when the system has none to give.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
+    use rand::TryRngCore as _;
+    let mut b = vec![0u8; n];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut b)
+        .map_err(|e| VmmError::other(format!("no randomness from the operating system: {e}")))?;
+    Ok(b)
+}
+
+/// `n` [`random_bytes`] as lowercase hex (`2 * n` characters).
+pub fn random_hex(n: usize) -> Result<String> {
+    Ok(random_bytes(n)?
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect())
+}
+
 /// A per-call unique ASCII suffix (`<pid>.<seq>.<nanos>`) safe for file names.
 pub(crate) fn unique_suffix() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -193,8 +213,8 @@ fn write_atomic_with_mode(
 
 /// Makes a rename to `path` durable by syncing its directory. A file system
 /// that cannot sync a directory is no error; Windows has no such call.
-#[cfg(all(feature = "lume", unix))]
-fn sync_parent(path: &Path) -> std::io::Result<()> {
+#[cfg(all(any(feature = "lume", feature = "microvm", feature = "qemu"), unix))]
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -212,9 +232,33 @@ fn sync_parent(path: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(feature = "lume", not(unix)))]
-fn sync_parent(_path: &Path) -> std::io::Result<()> {
+#[cfg(all(
+    any(feature = "lume", feature = "microvm", feature = "qemu"),
+    not(unix)
+))]
+pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Puts file `path`'s contents and size on disk.
+#[cfg(any(feature = "microvm", feature = "qemu"))]
+pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
+    // Windows flushes only a handle that may write.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
+}
+
+/// Moves the finished file `tmp` to `path` so that it survives a power loss:
+/// its contents are on disk before the rename makes them visible, and the
+/// rename before this returns. For files too large for [`write_durable`].
+#[cfg(feature = "microvm")]
+pub(crate) fn publish_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    sync_file(tmp)?;
+    std::fs::rename(tmp, path)?;
+    sync_parent(path)
 }
 
 /// Writes `data` to `path` via a unique sibling temp file and atomic rename.
@@ -226,7 +270,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// are on disk before the rename makes them visible, and the rename before
 /// this returns. `path` holds its old contents or the new ones, never an
 /// empty or cut-off file.
-#[cfg(feature = "lume")]
+#[cfg(any(feature = "lume", feature = "microvm"))]
 pub(crate) fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic_with_mode(path, data, false, true)?;
     sync_parent(path)
@@ -378,7 +422,7 @@ fn reserve(kind: PortKind, port: u16) -> bool {
     true
 }
 
-/// Windows: start a console helper (`qemu --version`, `taskkill`, PowerShell)
+/// Windows: start a console helper (`qemu --version`, PowerShell)
 /// without a console window. The Spaces app and the daemon have no console of
 /// their own, so Windows would otherwise open one per call (#7641).
 pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
@@ -401,6 +445,7 @@ pub fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Run a host command to completion and return stdout; errors carry stderr.
+/// A caller that gives up (a timeout, a cancelled create) ends the command.
 pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<String> {
     let program = program.as_ref();
     let out = no_window_async(&mut tokio::process::Command::new(program))
@@ -408,6 +453,7 @@ pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| {
@@ -558,7 +604,8 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether a process with this pid is alive.
+/// Whether some process has this pid now. Not whether it is the one a file
+/// recorded: that is [`crate::process::ProcId::running`].
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -635,33 +682,40 @@ pub fn pid_command(pid: u32) -> Option<String> {
     }
 }
 
-/// Send a signal (`TERM`, `KILL`, ...) to a pid. Refuses PID 0 (the caller's
-/// process group), PID 1 (init), and any value outside `i32` (which would wrap
-/// negative as `pid_t`).
-pub fn signal(pid: u32, sig: &str) {
-    if pid <= 1 || i32::try_from(pid).is_err() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        // No `kill` on Windows: a TERM or KILL ends the process (and its children).
-        let _ = sig;
-        let _ = no_window(&mut std::process::Command::new("taskkill"))
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("kill")
-        .args([&format!("-{sig}"), &pid.to_string()])
-        .stderr(Stdio::null())
-        .status();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_ends_with_the_caller_that_gave_up_on_it() {
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let args = ["-c", script.as_str()];
+        let pid = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let pid = tokio::select! {
+            r = run("/bin/sh", &args) => panic!("ended by itself: {r:?}"),
+            pid = pid => pid,
+        };
+        for _ in 0..250 {
+            if !pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the command outlived its caller");
+    }
 
     /// A write that cannot finish keeps the old contents and leaves no
     /// temporary file; one that can replaces them whole.
@@ -938,10 +992,27 @@ mod tests {
         assert!(which("definitely-not-a-binary-cua").is_none());
     }
 
+    /// Tokens, keys and guest entropy come from the OS's generator on every
+    /// host: long reads do not repeat, use every byte value and differ.
     #[test]
-    fn signal_ignores_invalid_and_system_pids() {
-        signal(0, "KILL");
-        signal(1, "KILL");
-        signal(u32::MAX, "KILL");
+    fn random_bytes_are_unique_and_spread() {
+        let long = random_bytes(1 << 16).unwrap();
+        assert_eq!(long.len(), 1 << 16);
+        let mut counts = [0u32; 256];
+        for b in &long {
+            counts[usize::from(*b)] += 1;
+        }
+        // 256 expected of each; 16 standard deviations of 16 on either side.
+        assert!(counts.iter().all(|c| (1..512).contains(c)), "{counts:?}");
+        let blocks: std::collections::HashSet<&[u8]> = long.chunks(32).collect();
+        assert_eq!(blocks.len(), long.len() / 32, "a block repeats");
+
+        let tokens: std::collections::HashSet<String> =
+            (0..4096).map(|_| random_hex(16).unwrap()).collect();
+        assert_eq!(tokens.len(), 4096);
+        assert!(tokens.iter().all(|t| {
+            t.len() == 32 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }));
+        assert!(random_bytes(0).unwrap().is_empty());
     }
 }

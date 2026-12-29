@@ -9,12 +9,12 @@ use super::{
     cursor::{pointer_location, resolve_cursor_key},
     foreground::{self, Front, Guard},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
-    native::Native,
     pixel_route::{self, PointerGesture},
     px_frame,
     refuse::{bad_argument, needs_window},
     screen::desktop_screenshot_point,
     window_target::native_window_id,
+    Native,
 };
 use crate::{
     apps,
@@ -29,41 +29,51 @@ use crate::{
     window_change_detector::WindowChangeDetector,
     windows::OnScreenWindows,
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
-    delivery::brief_foreground_allowed,
+    command::brief_foreground_allowed,
     desktop_state::{desktop, spawn_blocking, UndoWatch},
-    drag_path::DragPath,
     interactive_input::PointerButton,
-    os_backend::{Aimed, DeliveryOutcome, Drag, Drags, Effect, Input, Perform, Refusal},
+    os::{Aimed, DeliveryOutcome, Drag, Effect, Input, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::sync::Arc;
 
-/// Both ends of the drag, in one exact window unless it is on the desktop.
+/// Ordered waypoints of the drag, in one exact window unless it is on the desktop.
 #[derive(Clone)]
 pub(crate) struct DragAim {
     window: u32,
-    from: Aim,
-    to: Aim,
+    waypoints: Vec<Aim>,
     button: PointerButton,
     windows: OnScreenWindows,
+}
+
+impl DragAim {
+    fn from(&self) -> Aim {
+        self.waypoints[0]
+    }
+
+    fn to(&self) -> Aim {
+        *self
+            .waypoints
+            .last()
+            .expect("DragAim always holds at least two waypoints")
+    }
 }
 
 /// Post the gesture with `send` while the agent cursor goes along, pressed.
 fn posted<T>(
     os: &Native,
-    Aimed { input, aim }: &Aimed<Native, Drag>,
+    Aimed { input, aim }: &Act,
     send: impl FnOnce(mouse::Drag<'_>, &mut dyn FnMut(f64, f64)) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let (drag, key) = (&input.action, resolve_cursor_key(&input.call));
     let modifiers: Vec<&str> = drag.modifiers.iter().map(String::as_str).collect();
     let gesture = mouse::Drag {
-        from: aim.from,
-        to: aim.to,
+        waypoints: aim.waypoints.clone(),
         duration_ms: drag.duration_ms,
-        steps: drag.steps,
+        steps: drag.path.step_count(),
         modifiers: &modifiers,
         button: aim.button,
     };
@@ -80,19 +90,33 @@ fn button(drag: &Drag) -> Result<PointerButton, Refusal> {
         .ok_or_else(|| bad_argument(format!("\"{}\" is not left, right or middle", drag.button)))
 }
 
-#[async_trait]
-impl Perform<Drag> for Native {
-    type Aim = DragAim;
+type Act = Aimed<Native, Drag, DragAim>;
 
-    async fn on_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_drag(&self, input: Input<Self, Drag>) -> Sent {
+        if input.desktop {
+            return self.drag_screen(input).await;
+        }
+        let act = Aimed::prepare(self, input, Self::drag_aim, Self::drag_show).await?;
+        act.deliver(self, Self::drag_front, Self::bg_drag, Self::fg_drag)
+            .await
+    }
+
+    async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let button = button(&input.action)?;
-        let [from, to] = input.ends(1.0).map(|(x, y)| desktop_screenshot_point(x, y));
-        cover::check("drag", &input.call, vec![from, to]).await?;
+        let points: Vec<(f64, f64)> = input
+            .waypoints(1.0)
+            .map(|(x, y)| desktop_screenshot_point(&input.call, x, y))
+            .collect();
+        let to = *points.last().expect("drag has at least two waypoints");
+        cover::check("drag", &input.call, points.clone()).await?;
         let aim = DragAim {
             window: 0,
-            from: Aim::desktop(from.0, from.1),
-            to: Aim::desktop(to.0, to.1),
+            waypoints: points
+                .into_iter()
+                .map(|(x, y)| Aim::desktop(x, y))
+                .collect(),
             button,
             windows: OnScreenWindows::default(),
         };
@@ -107,42 +131,44 @@ impl Perform<Drag> for Native {
         Ok(DeliveryOutcome::untargeted(ActionTransport::MacosCgEventHid).at(to.0, to.1))
     }
 
-    async fn aim(&self, input: &Input<Self, Drag>) -> Result<DragAim, Refusal> {
+    async fn drag_aim(&self, input: &Input<Self, Drag>) -> Result<DragAim, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let button = button(&input.action)?;
         let pid = input.pid as i32;
         let wid = native_window_id(input.window_id)?.ok_or_else(needs_window)?;
         let ratio = self.screenshot_scale(&input.call, pid, Some(wid))?;
         let (frame, _) = px_frame::resolve_or_refuse(pid, wid).await?;
-        let [from, to] = input.ends(ratio).map(|(x, y)| {
-            let (screen, local) = frame.to_screen(x, y);
-            Aim::in_window(wid, screen, local)
-        });
+        let waypoints: Vec<Aim> = input
+            .waypoints(ratio)
+            .map(|(x, y)| {
+                let (screen, local) = frame.to_screen(x, y);
+                Aim::in_window(wid, screen, local)
+            })
+            .collect();
         let mut windows = OnScreenWindows::default();
         if input.call.delivery.is_background() {
             // A toolkit that reads the hardware pointer (Tk) or drops routed
             // mouse events (LibreOffice VCL) cannot take a background gesture.
             pixel_route::resolve(pid, Some(wid), PointerGesture::Other).await?;
-            let (x, y) = from.screen;
+            let (x, y) = waypoints[0].screen;
             windows = cover::refuse_point_under_own_popup(pid, wid, x, y, windows).await?;
         }
         Ok(DragAim {
             window: wid,
-            from,
-            to,
+            waypoints,
             button,
             windows,
         })
     }
 
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Drag>) {
+    async fn drag_show(&self, Aimed { input, aim }: &Act) {
         let key = resolve_cursor_key(&input.call);
-        let (x, y) = aim.from.screen;
+        let (x, y) = aim.from().screen;
         OVERLAY.send(&key, OverlayCommand::PinAbove(aim.window.into()));
         self.state.cursor_registry.aim(&key, x, y);
     }
 
-    fn front(&self, act: &Aimed<Self, Drag>) -> Option<Front> {
+    fn drag_front(&self, act: &Act) -> Option<Front> {
         Some(Front::Window {
             target: ForegroundTarget {
                 pid: act.input.pid as i32,
@@ -156,18 +182,9 @@ impl Perform<Drag> for Native {
     }
 }
 
-#[async_trait]
-impl Drags for Native {
-    fn drag_ends(&self, act: &Aimed<Self, Drag>) -> [(f64, f64); 2] {
-        [act.aim.from.screen, act.aim.to.screen]
-    }
-
+impl Native {
     /// The target may become active without raising; anything else that takes the focus is undone.
-    async fn bg_drag(
-        &self,
-        mut act: Aimed<Self, Drag>,
-        _path: &DragPath,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_drag(&self, mut act: Act) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, wid) = (act.input.pid as i32, act.aim.window);
         if crate::browser::is_electron(pid) {
@@ -188,7 +205,7 @@ impl Drags for Native {
             let stack = windows.as_deref().map(stacked);
             let key_focus = KEY_FOCUS.protect(pid, stack.as_ref());
             let (target, known) = ((pid, wid), KnownTarget::default());
-            BackgroundPixelFocus::enter(undo, target, prior_front, known, &cursor_key, &windows)
+            BackgroundPixelFocus::enter(undo, target, prior_front, known, &cursor_key, &mut windows)
                 .map(|focus| (key_focus, focus))
         });
         let (key_focus, focus) = entered.await.map_err(Refusal::task)??;
@@ -205,7 +222,7 @@ impl Drags for Native {
         OVERLAY.send(&key, OverlayCommand::PinAbove(wid.into()));
         drop(key_focus);
 
-        let ((x, y), mode) = (act.aim.to.screen, act.input.call.delivery);
+        let ((x, y), mode) = (act.aim.to().screen, act.input.call.delivery);
         let sent = DeliveryOutcome::sent(ActionTransport::MacosCgEventPid, mode).at(x, y);
         match dragged? {
             BackgroundDrag::Gesture => Ok(changes.after(sent)),
@@ -227,19 +244,14 @@ impl Drags for Native {
         }
     }
 
-    fn fg_drag(
-        &self,
-        front: &Guard,
-        act: &Aimed<Self, Drag>,
-        _path: &DragPath,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_drag(&self, front: &Guard, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.real_drag(front, act).map_err(Refusal::from)
     }
 }
 
 impl Native {
-    fn real_drag(&self, front: &Guard, act: &Aimed<Self, Drag>) -> anyhow::Result<DeliveryOutcome> {
+    fn real_drag(&self, front: &Guard, act: &Act) -> anyhow::Result<DeliveryOutcome> {
         let (pid, prompt) = (act.input.pid as i32, act.input.call.prompt);
         front.send(|| {
             posted(self, act, |gesture, observe| {
@@ -252,7 +264,7 @@ impl Native {
         })?;
         let key = resolve_cursor_key(&act.input.call);
         OVERLAY.send(&key, OverlayCommand::PinAbove(act.aim.window.into()));
-        let (x, y) = act.aim.to.screen;
+        let (x, y) = act.aim.to().screen;
         let mode = ActualDelivery::Foreground;
         Ok(DeliveryOutcome::sent(ActionTransport::MacosCgEventHid, mode).at(x, y))
     }
@@ -262,16 +274,16 @@ impl Native {
     /// front.
     async fn brief_foreground_drag(
         &self,
-        act: Arc<Aimed<Self, Drag>>,
+        act: Arc<Act>,
         prior_front: Option<i32>,
     ) -> Result<DeliveryOutcome, Refusal> {
         let (pid, os) = (act.input.pid, self.clone());
         let brief = move || {
             let pointer = pointer_location();
-            let sent = foreground::acquire(os.front(&act).expect("a drag names a window"))
+            let sent = foreground::acquire(os.drag_front(&act).expect("a drag names a window"))
                 .and_then(|front| {
                     let sent = os.real_drag(&front, &act).map_err(Refusal::from)?;
-                    let after = cua_driver_core::os_backend::Foreground::after(&front);
+                    let after = front.after();
                     drop(front);
                     Ok(after(sent))
                 });
@@ -313,23 +325,22 @@ impl Native {
 
     /// Background drag through an Electron app's main process. Chromium reads held buttons from the
     /// hardware state, which a routed press does not change, so a page would lose the drop.
-    async fn electron_drag(
-        &self,
-        Aimed { input, aim }: Aimed<Self, Drag>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn electron_drag(&self, Aimed { input, aim }: Act) -> Result<DeliveryOutcome, Refusal> {
         let key = resolve_cursor_key(&input.call);
-        let [from, to] =
-            [&aim.from, &aim.to].map(|aim| aim.window.map_or(aim.screen, |(_, local)| local));
+        let waypoints: Vec<(f64, f64)> = aim
+            .waypoints
+            .iter()
+            .map(|aim| aim.window.map_or(aim.screen, |(_, local)| local))
+            .collect();
+        let (x, y) = aim.to().screen;
         let spec = ElectronDragSpec {
             window_id: aim.window,
-            from,
-            to,
-            steps: input.action.steps,
+            waypoints,
+            steps: input.action.path.step_count(),
             duration_ms: input.action.duration_ms,
             button: aim.button,
             modifiers: input.action.modifiers,
         };
-        let (x, y) = aim.to.screen;
         OVERLAY.send(&key, OverlayCommand::SetPressed(true));
         let js = electron_drag_js(&spec);
         let reply = crate::browser::execute_main(&js, input.pid as i32).await;

@@ -13,15 +13,16 @@ mod tests;
 use super::{
     cover,
     cursor::resolve_cursor_key,
+    event_transport,
     foreground::{Front, Guard},
-    gate::{Asked, SpeculativeClickOutcome},
+    gate::{self, Asked, SpeculativeClickOutcome},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
-    native::{event_transport, Native},
     pixel_route::{self, PixelClickRoute},
     px_frame,
     refuse::{bad_argument, input_failed},
     screen,
     timing::Steps,
+    Native,
 };
 use crate::{
     apps,
@@ -35,15 +36,15 @@ use crate::{
     window_change_detector::{Snapshot, WindowChangeDetector},
     windows::{ActionWindowSnapshot, InvalidateWindowCacheGuard, OnScreenWindows},
 };
-use async_trait::async_trait;
+use cua_driver_core::os::{Button, Sent, WindowTarget};
 use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
-    call::Call,
+    command::Call,
     desktop_state::{desktop, spawn_blocking, Dispatch, UndoWatch},
     element_token::ResolvedElement,
     interactive_input::PointerButton,
-    os_backend::{Aimed, Attempt, Click, Clicks, DeliveryOutcome, Input, Perform, Refusal},
+    os::{Aimed, Attempt, Click, DeliveryOutcome, Input, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use element::{
@@ -54,7 +55,10 @@ use hit_test::{press_under_point, refuse_menu_at};
 use link::{resolve_live_link_point, PixelElementOrigin};
 use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 
@@ -135,16 +139,64 @@ impl ClickAim {
     }
 }
 
-#[async_trait]
-impl Perform<Click> for Native {
-    type Aim = ClickAim;
+type Act = Aimed<Native, Click, ClickAim>;
 
-    async fn on_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_click(&self, input: Input<Self, Click>) -> Sent {
+        if input.desktop {
+            return self.click_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::click_aim, Self::click_show).await?;
+        if let Attempt::Done(sent) = self.control_press(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::click_front, Self::bg_pointer, Self::fg_pointer)
+            .await
+    }
+
+    async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let _cache_guard = InvalidateWindowCacheGuard::new();
         self.desktop_click(input).await
     }
 
-    async fn aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {
+    pub(super) async fn button_target(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        let pid = input.pid as i32;
+        let aimed = self.click_aim(&input).await?;
+        let (aim, windows) = match aimed.to {
+            ClickTarget::Element(click) => {
+                let target = spawn_blocking(move || {
+                    click
+                        .center()
+                        .and_then(|center| click.click.pixel_target(center))
+                })
+                .await
+                .map_err(Refusal::task)?;
+                (
+                    target.ok_or_else(|| {
+                        Refusal::background("The control has no verified pointer target.")
+                    })?,
+                    OnScreenWindows::default(),
+                )
+            }
+            ClickTarget::Pixel(click, mut facts) => {
+                (click.aim, std::mem::take(facts.snapshot.on_screen_mut()))
+            }
+        };
+        let (wid, local) = aim
+            .window
+            .ok_or_else(|| bad_argument("A pointer hold needs a window."))?;
+        pixel_route::resolve(pid, Some(wid), pixel_route::PointerGesture::Other).await?;
+        cover::refuse_point_under_own_popup(pid, wid, aim.screen.0, aim.screen.1, windows).await?;
+        Ok(Button::new(
+            WindowTarget::new(input.pid, wid.into()),
+            wid.into(),
+            input.action.button,
+            aim.screen,
+            local,
+        ))
+    }
+
+    async fn click_aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {
         let foreground = input.call.delivery.is_foreground();
         let has_element = !matches!(input.element, ResolvedElement::None);
         let _cache_guard =
@@ -164,7 +216,7 @@ impl Perform<Click> for Native {
     }
 
     /// The overlay goes above the target window before the cursor glides in.
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Click>) {
+    async fn click_show(&self, Aimed { input, aim }: &Act) {
         let key = resolve_cursor_key(&input.call);
         let window = aim.window();
         let point = match &aim.to {
@@ -182,7 +234,7 @@ impl Perform<Click> for Native {
 
     /// Without a window there is nothing to bring forward, so the click goes to
     /// the process all the same.
-    fn front(&self, Aimed { input, aim }: &Aimed<Self, Click>) -> Option<Front> {
+    fn click_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {
         let window = aim.window()?;
         let modified = !input.action.modifiers.is_empty();
         let (hid, owner_verified, windows) = match &aim.to {
@@ -208,11 +260,10 @@ impl Perform<Click> for Native {
     }
 }
 
-#[async_trait]
-impl Clicks for Native {
+impl Native {
     /// A background press: of the element, or of what is under the point, so that no window has to
     /// become key for it. Web content takes the routed pixel path (`hit_test_acts_on`).
-    async fn control_press(&self, act: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+    async fn control_press(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let Aimed { input, aim } = act;
         if input.call.delivery.is_foreground() {
             return Ok(Attempt::Fallback);
@@ -258,7 +309,7 @@ impl Clicks for Native {
         pressed.map(Attempt::Done)
     }
 
-    async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_pointer(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, mut aim } = act;
         match &mut aim.to {
             ClickTarget::Element(click) => {
@@ -284,8 +335,9 @@ impl Clicks for Native {
     fn fg_pointer(
         &self,
         front: &Guard,
-        Aimed { input, aim }: &Aimed<Self, Click>,
+        Aimed { input, aim }: &Act,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = InvalidateWindowCacheGuard::new();
         match &aim.to {
             ClickTarget::Element(click) => click.click_in_front(front).inspect(|_| {
                 if let Some(center) = click.center().filter(|_| click.by_pointer) {
@@ -374,6 +426,14 @@ impl Native {
             .await?;
         let mut under_point = None;
         if let Some(wid) = window_id.filter(|_| !foreground) {
+            if snapshot.on_screen().as_deref().is_none() {
+                if let Some(cached) = u32::try_from(pid)
+                    .ok()
+                    .and_then(crate::windows::cached_on_screen_for_observed_pid)
+                {
+                    snapshot.seed_on_screen(cached);
+                }
+            }
             let menu_started = Instant::now();
             let context = button == "right";
             let checked = refuse_menu_at(&mut snapshot, pid, wid, aim.screen, context).await;
@@ -406,19 +466,17 @@ impl Native {
     async fn desktop_click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let call = &input.call;
         let (shot_x, shot_y) = input.point.expect("desktop click requires a point");
+        let (x, y) = if call.capture_id.is_some() {
+            input.admit_pixels(self, false, &[]).await?.point()
+        } else {
+            screen::desktop_screenshot_point(call, shot_x, shot_y)
+        };
         let Click {
             button,
             count,
             modifiers,
             ..
         } = input.action;
-        let (x, y) = match call.capture_id.as_deref() {
-            Some(capture_id) => {
-                let bindings = &self.state.capture_bindings;
-                bindings.admit_desktop_click(capture_id, call, shot_x, shot_y)?
-            }
-            None => screen::desktop_screenshot_point(shot_x, shot_y),
-        };
         let windows = cover::check("click", call, vec![(x, y)]).await?;
         if Dispatch::draw_cursor() {
             let cursors = &self.state.cursor_registry;
@@ -495,8 +553,21 @@ impl Native {
             }
             return Ok((Aim::desktop(x, y), snapshot));
         };
+        let project = |frame: &px_frame::WindowPxFrame| -> Result<_, Refusal> {
+            let (x, y) = if capture_id.is_some() {
+                let target = WindowTarget::new(pid as u32, wid.into());
+                self.state
+                    .captures
+                    .admit_pixels(call, Some(target), frame.native_size, (x, y), &[], false)?
+                    .point()
+            } else {
+                (x, y)
+            };
+            Ok(frame.to_screen(x, y))
+        };
         let asked = Asked::new(pid, wid, BackgroundAction::WindowPointer);
-        if !call.delivery.is_foreground() && pid > 0 {
+        let bg_started = (!call.delivery.is_foreground()).then(Instant::now);
+        if let Some(started) = bg_started.filter(|_| pid > 0) {
             let snap_before = desktop().snapshot();
             let candidate = snap_before
                 .connected
@@ -513,7 +584,7 @@ impl Native {
                 });
             if let Some((desc, obs_gen, token)) = candidate {
                 match asked
-                    .admit_speculative_pixel_click(desc, snap_before, obs_gen, token)
+                    .admit_speculative_pixel_click(desc, snap_before, obs_gen, token, started)
                     .await
                 {
                     SpeculativeClickOutcome::Accepted(hit) => {
@@ -534,51 +605,78 @@ impl Native {
                         );
                         snapshot.seed_window_description(hit.window);
                         snapshot.seed_focused_window(hit.focused_window, snap_before.epoch);
-                        if let Some(id) = capture_id {
-                            let bindings = &self.state.capture_bindings;
-                            (x, y) = bindings.admit_window_click(
-                                id,
-                                call,
-                                pid,
-                                wid,
-                                hit.frame.native_size,
-                                (x, y),
-                            )?;
-                        }
-                        let (screen, local) = hit.frame.to_screen(x, y);
+                        let (screen, local) = project(&hit.frame)?;
                         px_frame::refuse_outside(wid, local, &hit.frame.bounds)?;
                         return Ok((Aim::in_window(wid, screen, local), snapshot));
                     }
                     SpeculativeClickOutcome::Fallback => {
                         crate::windows::invalidate_window_description(wid);
                     }
-                    SpeculativeClickOutcome::TimedOut(refusal) => {
+                    SpeculativeClickOutcome::TimedOut(timeout) => {
                         crate::windows::invalidate_window_description(wid);
-                        return Err(refusal);
+                        for (step, value) in [
+                            ("aim_px_frame_ms", timeout.px_ms),
+                            ("aim_gate_ms", timeout.gate_ms),
+                            ("aim_gate_ax_ms", timeout.ax_ms),
+                            ("aim_gate_lock_ms", timeout.lock_ms),
+                            ("aim_gate_gathers", timeout.gathers),
+                        ] {
+                            steps.put(step, value);
+                        }
+                        tracing::debug!(
+                            window_id = wid,
+                            px_desc_source = "observer_cache",
+                            stop = timeout.stop,
+                            "speculative pixel click timed out"
+                        );
+                        return Err(timeout.refusal);
                     }
                 }
             }
         }
-        let lookup = async {
+        // The gate reads the app while the window is looked up: the two take
+        // about the same time, and neither needs the other. On background
+        // delivery both share `gate::HARD_DEADLINE` (anchored to `bg_started`,
+        // including any speculative Path-1 attempt) so a stalled WindowServer
+        // lookup or discarded fallback cannot overshoot the deadline.
+        let ((frame, description), early) = if let Some(started) = bg_started {
+            let deadline = started + gate::HARD_DEADLINE;
+            let lookup_ms = AtomicU64::new(u64::MAX);
+            let lookup = async {
+                let lookup_started = Instant::now();
+                let resolved =
+                    match px_frame::resolve_or_refuse_within(pid, wid, Some(deadline)).await {
+                        crate::event_cache::Bounded::Ready(res) => res,
+                        crate::event_cache::Bounded::TimedOut => {
+                            Err(gate::windowserver_timeout_refusal(pid, wid))
+                        }
+                    };
+                lookup_ms.store(
+                    lookup_started.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
+                resolved
+            };
+            let result = asked.beside(started, lookup).await;
+            let recorded = lookup_ms.load(Ordering::Acquire);
+            steps.put(
+                "aim_px_frame_ms",
+                if recorded == u64::MAX {
+                    started.elapsed().as_millis() as u64
+                } else {
+                    recorded
+                },
+            );
+            let (found, early) = result?;
+            (found, Some(early))
+        } else {
             let started = Instant::now();
             let resolved = px_frame::resolve_or_refuse(pid, wid).await;
             steps.add("aim_px_frame_ms", started);
-            resolved
-        };
-        // The gate reads the app while the window is looked up: the two take
-        // about the same time, and neither needs the other.
-        let ((frame, description), early) = if call.delivery.is_foreground() {
-            (lookup.await?, None)
-        } else {
-            let (found, early) = asked.beside(lookup).await?;
-            (found, Some(early))
+            (resolved?, None)
         };
         snapshot.seed_window_description(description);
-        if let Some(id) = capture_id {
-            let bindings = &self.state.capture_bindings;
-            (x, y) = bindings.admit_window_click(id, call, pid, wid, frame.native_size, (x, y))?;
-        }
-        let (screen, local) = frame.to_screen(x, y);
+        let (screen, local) = project(&frame)?;
         if early.is_some() {
             px_frame::refuse_outside(wid, local, &frame.bounds)?;
             asked.admit_from(&mut snapshot, None, early, steps).await?;
@@ -677,6 +775,7 @@ impl Native {
         let prefocus_started = Instant::now();
         let undo = UndoWatch::arm();
         let (mut snapshot, failed_press) = (facts.snapshot, facts.failed_press);
+        snapshot.invalidate_on_screen_if_epoch_changed();
         let current_front = snapshot.prior_front();
         let known_front = snapshot.cached_front_process_pid();
         let prior_front = effective_prior_front(failed_press.flatten(), current_front, pid);
@@ -708,7 +807,7 @@ impl Native {
                 pinned_window: Dispatch::draw_cursor().then_some(wid),
             };
             let key = resolve_cursor_key(&input.call);
-            let windows = snapshot.on_screen();
+            let windows = snapshot.on_screen_mut();
             let entered =
                 BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, known, &key, windows);
             steps.add("focus_enter_ms", enter_started);
@@ -716,6 +815,8 @@ impl Native {
         }
         self.pulse(&input.call, click.aim.screen);
 
+        snapshot.invalidate_on_screen_if_epoch_changed();
+        let _invalidate = InvalidateWindowCacheGuard::new();
         let deliver_started = Instant::now();
         let guard = match activated {
             Some(_) => FocusGuard::default(),

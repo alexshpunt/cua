@@ -12,6 +12,7 @@ use cua_keyvault::broker::{
     AccessRequest, ApproveOptions, Backend, Broker, BrokerConfig, Captured, Decision,
     DeliveryOutcome, FakePresence, ImportSpec, InitRequest, Inventory, RuleSpec, Selector,
     SiteChoice, Target, TargetEnd, TeleportRequest, TeleportStage, UnlockRequest,
+    VerifyPassphraseRequest,
 };
 use cua_keyvault::model::{
     ItemKind, ItemMeta, ItemPolicy, LoginRecord, NO_EXPIRY, PayloadEntry, RuleCaller,
@@ -19,6 +20,7 @@ use cua_keyvault::model::{
 use cua_keyvault::protector::ProtectorKind;
 use cua_keyvault::record::{self, CookieRecord};
 use cua_keyvault::{CallerIdentity, Error, Signing};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
@@ -35,8 +37,15 @@ struct FakeBackend {
     /// The `launch` flag of every launching delivery.
     launches: Mutex<Vec<bool>>,
     captures: Mutex<Vec<ImportSpec>>,
+    /// Makes the next Firefox capture say it started, then wait until the
+    /// other sender is dropped.
+    hold: Mutex<Option<(UnboundedSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// The browser's cookies have another value since.
     rotated: Mutex<bool>,
+    /// Runs once while the next delivery is on its way.
+    midway: Mutex<Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    /// Makes every wipe fail as if the Space did not answer.
+    wipe_fails: Mutex<bool>,
     /// Makes every wipe fail like a removed Space or an expired import.
     wipe_gone: Mutex<bool>,
     /// Name -> immutable Space id. A name absent here resolves to a stable
@@ -136,6 +145,13 @@ impl Backend for FakeBackend {
 
     fn capture(&self, spec: &ImportSpec) -> cua_keyvault::Result<Vec<Captured>> {
         self.captures.lock().unwrap().push(spec.clone());
+        if spec.app == "firefox" {
+            let hold = self.hold.lock().unwrap().take();
+            if let Some((started, release)) = hold {
+                started.send(()).unwrap();
+                let _ = release.recv();
+            }
+        }
         let mut out = Vec::new();
         for s in &spec.sites {
             let value: &[u8] = if *self.rotated.lock().unwrap() {
@@ -184,6 +200,10 @@ impl Backend for FakeBackend {
             })
             .collect();
         self.delivered_hosts.lock().unwrap().push(hosts);
+        let midway = self.midway.lock().unwrap().take();
+        if let Some(act) = midway {
+            act.await;
+        }
         if self.refuse.lock().unwrap().iter().any(|p| p == provider_id) {
             return Err(Error::Backend("refused (test)".into()));
         }
@@ -245,6 +265,9 @@ impl Backend for FakeBackend {
         _: Option<&str>,
         import_id: &str,
     ) -> cua_keyvault::Result<Vec<String>> {
+        if *self.wipe_fails.lock().unwrap() {
+            return Err(Error::Backend("no answer (test)".into()));
+        }
         if *self.wipe_gone.lock().unwrap() {
             return Err(Error::NotFound(format!("Space {target:?}")));
         }
@@ -1285,6 +1308,124 @@ async fn approval_imports_missing_sites_and_can_narrow() {
     assert_eq!(all_items(&r).await.len(), 2);
 }
 
+/// Asks for sites of two apps, `github.com` in Chrome and `bank.example` in
+/// Firefox, for the Space `dev-1`.
+async fn request_two_apps(r: &Rig) -> String {
+    let site = |app: &str, site: &str| Selector::Site {
+        app: app.into(),
+        site: site.into(),
+    };
+    let req = AccessRequest {
+        selectors: vec![
+            site("chrome", "github.com"),
+            site("firefox", "bank.example"),
+        ],
+        targets: vec!["dev-1".into()],
+        ..Default::default()
+    };
+    r.broker.request_access(&r.koala, req).await.unwrap().id
+}
+
+/// Holds the Firefox capture, the second import of [`request_two_apps`].
+fn hold_firefox(r: &Rig) -> (UnboundedReceiver<()>, std::sync::mpsc::Sender<()>) {
+    let (started_tx, started) = unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *r.backend.hold.lock().unwrap() = Some((started_tx, release_rx));
+    (started, release)
+}
+
+/// The vault holds exactly `ids`, in its index and on disk.
+async fn assert_holds_only(r: &Rig, ids: &[&str]) {
+    let mut held: Vec<String> = all_items(r).await.into_iter().map(|i| i.id).collect();
+    held.sort();
+    let mut ids = ids.to_vec();
+    ids.sort();
+    assert_eq!(held, ids);
+    let records = std::fs::read_dir(r._dir.path().join("keyvault").join("items"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(records, ids.len());
+}
+
+#[tokio::test]
+async fn a_request_denied_while_importing_leaves_no_items() {
+    let r = rig().await;
+    let kept = import_sites(&r, &["example.com"]).await.remove(0);
+    let id = request_two_apps(&r).await;
+    let (mut started, release) = hold_firefox(&r);
+    let (approved, ()) = tokio::join!(
+        r.broker.approve(&r.cua, &id, ApproveOptions::default()),
+        async {
+            started.recv().await.unwrap();
+            r.broker.deny(&r.cua, &id).await.unwrap();
+            drop(release);
+        }
+    );
+    assert!(matches!(approved, Err(Error::NotFound(_))), "{approved:?}");
+    assert_eq!(r.backend.captures.lock().unwrap().len(), 3);
+    assert_holds_only(&r, &[&kept.id]).await;
+    assert!(r.broker.list_grants(&r.cua).await.unwrap().is_empty());
+    let decision = r
+        .broker
+        .await_decision(&r.koala, &id, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(matches!(decision, Decision::Denied { .. }), "{decision:?}");
+}
+
+#[tokio::test]
+async fn an_approval_dropped_while_importing_leaves_no_items() {
+    let r = rig().await;
+    let id = request_two_apps(&r).await;
+    let (mut started, release) = hold_firefox(&r);
+    tokio::select! {
+        r = r.broker.approve(&r.cua, &id, ApproveOptions::default()) => panic!("{r:?}"),
+        s = started.recv() => s.unwrap(),
+    }
+    drop(release);
+    assert_holds_only(&r, &[]).await;
+    // Nothing was answered: the request can still be approved.
+    r.broker
+        .approve(&r.cua, &id, ApproveOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(all_items(&r).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_approval_that_fails_after_importing_rolls_the_items_back() {
+    let r = rig().await;
+    let kept = import_sites(&r, &["github.com"]).await.remove(0);
+    let id = request_two_apps(&r).await;
+
+    // Narrowed to nothing.
+    let none = ApproveOptions {
+        items: Some(vec!["other".into()]),
+        ..Default::default()
+    };
+    let e = r.broker.approve(&r.cua, &id, none).await.unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e}");
+    assert_holds_only(&r, &[&kept.id]).await;
+
+    // Refused by the policy of an item the vault already held.
+    unlock_items(&r, &[&kept.id], &["dev-2"]).await;
+    let e = r
+        .broker
+        .approve(&r.cua, &id, ApproveOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Forbidden(_)), "{e}");
+    assert_holds_only(&r, &[&kept.id]).await;
+    assert!(r.broker.list_grants(&r.cua).await.unwrap().is_empty());
+
+    let undone = r.broker.audit_tail(&r.cua, 100).await.unwrap();
+    let undone = undone
+        .iter()
+        .filter(|e| e.event.detail.contains("imports rolled back count=1"))
+        .count();
+    assert_eq!(undone, 2);
+}
+
 #[tokio::test]
 async fn lock_and_unlock() {
     let r = rig().await;
@@ -1794,6 +1935,103 @@ async fn a_wrong_passphrase_is_refused_and_audited() {
     assert!(!raw.contains("a long passphrase"), "never audit the secret");
 }
 
+/// Unlocking an unlocked vault is `Ok` whatever the credential, so checking
+/// who is at the keyboard needs an operation that always looks at it.
+#[tokio::test]
+async fn verify_passphrase_checks_it_locked_or_unlocked_and_changes_nothing() {
+    let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+    let koala = CallerIdentity::for_tests("com.example.koalabot", false);
+    let right = "a long passphrase for tests";
+    let wrong = "not the passphrase at all";
+    let (dir, broker, _presence) = bare_broker(false);
+    let verify = |caller: &CallerIdentity, p: &str| {
+        let (caller, passphrase) = (caller.clone(), p.to_string());
+        let broker = &broker;
+        async move {
+            broker
+                .verify_passphrase(&caller, VerifyPassphraseRequest { passphrase })
+                .await
+        }
+    };
+    assert!(matches!(verify(&cua, right).await, Err(Error::NoVault(_))));
+    broker
+        .init(
+            &cua,
+            InitRequest {
+                os_protector: false,
+                passphrase: Some(right.into()),
+                recovery_key: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    for unlocked in [true, false] {
+        if !unlocked {
+            broker.lock(&cua).await.unwrap();
+        }
+        verify(&cua, right).await.unwrap();
+        for bad in [wrong, ""] {
+            let r = verify(&cua, bad).await;
+            assert!(matches!(r, Err(Error::WrongCredential)), "{r:?}");
+        }
+        assert!(matches!(
+            verify(&koala, right).await,
+            Err(Error::Forbidden(_))
+        ));
+        assert_eq!(broker.status(&cua).await.unlocked, unlocked);
+        // The contents are still readable exactly when they were before.
+        assert_eq!(broker.list_items(&cua, 0, 10).await.is_ok(), unlocked);
+    }
+
+    broker
+        .unlock(
+            &cua,
+            UnlockRequest {
+                passphrase: Some(right.into()),
+                recovery_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let tail = broker.audit_tail(&cua, 50).await.unwrap();
+    let checks: Vec<&str> = tail
+        .iter()
+        .filter(|e| e.event.kind == "vault.verify_passphrase")
+        .map(|e| e.event.decision.as_str())
+        .collect();
+    assert_eq!(checks, ["ok", "deny", "deny", "ok", "deny", "deny"]);
+    let raw = std::fs::read_to_string(dir.path().join("keyvault/audit.log")).unwrap();
+    assert!(!raw.contains(right) && !raw.contains(wrong));
+}
+
+/// A vault without a passphrase says so instead of accepting one.
+#[tokio::test]
+async fn verify_passphrase_needs_a_passphrase_protector() {
+    let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+    let (_dir, broker, _presence) = bare_broker(false);
+    broker
+        .init(
+            &cua,
+            InitRequest {
+                os_protector: false,
+                passphrase: None,
+                recovery_key: true,
+            },
+        )
+        .await
+        .unwrap();
+    let r = broker
+        .verify_passphrase(
+            &cua,
+            VerifyPassphraseRequest {
+                passphrase: "a long passphrase for tests".into(),
+            },
+        )
+        .await;
+    assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+}
+
 #[test]
 fn credential_requests_never_print_secrets() {
     let init = InitRequest {
@@ -1805,9 +2043,13 @@ fn credential_requests_never_print_secrets() {
         passphrase: Some("hunter2hunter2".into()),
         recovery_key: None,
     };
+    let verify = cua_keyvault::ipc::Request::VerifyPassphrase(VerifyPassphraseRequest {
+        passphrase: "hunter2hunter2".into(),
+    });
     let req = cua_keyvault::ipc::Request::Init(init.clone());
     for text in [
         format!("{init:?}"),
+        format!("{verify:?}"),
         format!("{unlock:?}"),
         format!("{req:?}"),
     ] {
@@ -2881,7 +3123,7 @@ async fn import_and_teleport_names_what_comes_along() {
 
 type WhileAsked = Box<dyn Fn(&Broker) + Send + Sync>;
 
-/// Does something with the broker while the user looks at a teleport prompt.
+/// Does something with the broker while the user looks at the next prompt.
 #[derive(Default)]
 struct ActWhileAsked {
     broker: std::sync::OnceLock<std::sync::Weak<Broker>>,
@@ -2889,10 +3131,9 @@ struct ActWhileAsked {
 }
 
 impl cua_keyvault::UserPresence for ActWhileAsked {
-    fn confirm(&self, reason: &str) -> cua_keyvault::Result<()> {
-        if reason.starts_with("Teleport")
-            && let Some(act) = self.act.lock().unwrap().take()
-        {
+    fn confirm(&self, _reason: &str) -> cua_keyvault::Result<()> {
+        let act = self.act.lock().unwrap().take();
+        if let Some(act) = act {
             act(&self.broker.get().unwrap().upgrade().unwrap());
         }
         Ok(())
@@ -2905,27 +3146,7 @@ async fn what_the_user_withdraws_while_asked_is_not_delivered() {
     let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
     let (a, b) = (items[0].id.clone(), items[1].id.clone());
     teleport_to(&r, &a, "dev").await;
-    let Rig {
-        _dir,
-        broker,
-        backend,
-        cua,
-        ..
-    } = r;
-    drop(broker);
-    let cfg = BrokerConfig {
-        dir: _dir.path().join("keyvault"),
-        keychain_path: None,
-        os_protector: false,
-    };
-    let presence = Arc::new(ActWhileAsked::default());
-    let broker = Arc::new(Broker::new(cfg, backend.clone(), presence.clone()).unwrap());
-    presence.broker.set(Arc::downgrade(&broker)).unwrap();
-    let unlock = UnlockRequest {
-        passphrase: Some("correct horse battery".into()),
-        recovery_key: None,
-    };
-    broker.unlock(&cua, unlock).await.unwrap();
+    let (_dir, broker, backend, presence, cua) = acting(r).await;
     let while_asked = |act: WhileAsked| *presence.act.lock().unwrap() = Some(act);
     // The requested item, then the one that would come along.
     for id in [&b, &a] {
@@ -3225,4 +3446,339 @@ async fn a_space_deleted_while_the_vault_is_locked_is_closed_at_the_unlock() {
     };
     r.broker.unlock(&r.cua, unlock).await.unwrap();
     assert!(live(&r).await.is_empty());
+}
+
+/// [`rig`]'s vault under a broker whose presence prompt runs an action.
+async fn acting(
+    r: Rig,
+) -> (
+    tempfile::TempDir,
+    Arc<Broker>,
+    Arc<FakeBackend>,
+    Arc<ActWhileAsked>,
+    CallerIdentity,
+) {
+    let Rig {
+        _dir,
+        broker,
+        backend,
+        cua,
+        ..
+    } = r;
+    drop(broker);
+    let cfg = BrokerConfig {
+        dir: _dir.path().join("keyvault"),
+        keychain_path: None,
+        os_protector: false,
+    };
+    let presence = Arc::new(ActWhileAsked::default());
+    let broker = Arc::new(Broker::new(cfg, backend.clone(), presence.clone()).unwrap());
+    presence.broker.set(Arc::downgrade(&broker)).unwrap();
+    broker.unlock(&cua, passphrase()).await.unwrap();
+    (_dir, broker, backend, presence, cua)
+}
+
+fn passphrase() -> UnlockRequest {
+    UnlockRequest {
+        passphrase: Some("correct horse battery".into()),
+        recovery_key: None,
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_arrives_after_the_vault_was_locked_is_not_lost_track_of() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    let (_dir, broker, backend, _presence, cua) = acting(r).await;
+    let lock_midway = || {
+        let (broker, cua) = (broker.clone(), cua.clone());
+        *backend.midway.lock().unwrap() =
+            Some(Box::pin(async move { broker.lock(&cua).await.unwrap() }));
+    };
+    // The locked vault cannot record the copy, so it is wiped again.
+    lock_midway();
+    let res = broker.teleport(&cua, send(None, &[&a], "dev")).await;
+    assert!(matches!(res, Err(Error::Locked)), "{res:?}");
+    assert_eq!(
+        *backend.wiped.lock().unwrap(),
+        [("dev".to_string(), "imp-1".to_string())]
+    );
+    // One that cannot be wiped is recorded once the vault opens.
+    broker.unlock(&cua, passphrase()).await.unwrap();
+    assert!(broker.list_deliveries(&cua).await.unwrap().is_empty());
+    *backend.wipe_fails.lock().unwrap() = true;
+    lock_midway();
+    let res = broker.teleport(&cua, send(None, &[&a], "dev")).await;
+    assert!(matches!(res, Err(Error::Locked)), "{res:?}");
+    broker.unlock(&cua, passphrase()).await.unwrap();
+    let live = broker.list_deliveries(&cua).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert!(live[0].import_id == "imp-2" && !live[0].wiped, "{live:?}");
+}
+
+fn sign_in(url: &str) -> cua_keyvault::broker::LoginRequest {
+    cua_keyvault::broker::LoginRequest {
+        url: url.into(),
+        target: "dev".into(),
+        ..Default::default()
+    }
+}
+
+/// Saves the password of github.com.
+async fn save_password(r: &Rig) {
+    let spec = ImportSpec {
+        app: "chrome".into(),
+        sites: vec![SiteChoice {
+            site: "github.com".into(),
+            include_storage: false,
+            include_passwords: true,
+        }],
+        confirm_passwords: true,
+        ..Default::default()
+    };
+    r.broker.import(&r.cua, spec).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sign_in_withdrawn_while_the_user_is_asked_does_not_happen() {
+    let r = rig().await;
+    save_password(&r).await;
+    let (_dir, broker, _backend, presence, cua) = acting(r).await;
+    for lock in [true, false] {
+        let caller = cua.clone();
+        *presence.act.lock().unwrap() = Some(Box::new(move |broker| {
+            let rt = tokio::runtime::Handle::current();
+            if lock {
+                rt.block_on(broker.lock(&caller)).unwrap();
+            } else {
+                rt.block_on(broker.set_disabled(&caller, true)).unwrap();
+            }
+        }));
+        let res = broker.login(&cua, sign_in("https://github.com/")).await;
+        if lock {
+            assert!(matches!(res, Err(Error::Locked)), "{res:?}");
+            broker.unlock(&cua, passphrase()).await.unwrap();
+        } else {
+            assert!(matches!(res, Err(Error::Disabled)), "{res:?}");
+        }
+    }
+    let log = broker.audit_tail(&cua, 1000).await.unwrap();
+    assert!(!log.iter().any(|e| e.event.kind == "login.authorize"));
+}
+
+#[tokio::test]
+async fn a_policy_narrowed_while_the_user_is_asked_is_not_widened_unseen() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    let (_dir, broker, _backend, presence, cua) = acting(r).await;
+    let (caller, item) = (cua.clone(), a.clone());
+    *presence.act.lock().unwrap() = Some(Box::new(move |broker| {
+        let narrow = ItemPolicy {
+            allowed_targets: vec!["dev".into()],
+            ..Default::default()
+        };
+        tokio::runtime::Handle::current()
+            .block_on(broker.set_item_policy(&caller, &item, narrow))
+            .unwrap();
+    }));
+    let unattended = ItemPolicy {
+        unattended: true,
+        ..Default::default()
+    };
+    let res = broker.set_item_policy(&cua, &a, unattended.clone()).await;
+    assert!(matches!(res, Err(Error::Forbidden(_))), "{res:?}");
+    // Asked again, against the policy as it is now, it goes through.
+    broker.set_item_policy(&cua, &a, unattended).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rule_of_any_length_ends_at_the_limit() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    unlock_items(&r, &[&a], &[]).await;
+    r.broker.remember_caller(&r.koala).await;
+    let spec = RuleSpec {
+        items: vec![a],
+        targets: vec!["dev".into()],
+        callers: vec![RuleCaller {
+            fp: r.koala.fingerprint(),
+            display: String::new(),
+        }],
+        duration_secs: Some(u64::MAX),
+        note: String::new(),
+    };
+    let rule = r.broker.add_rule(&r.cua, spec).await.unwrap();
+    assert_eq!(
+        rule.not_after_ms - rule.created_ms,
+        cua_keyvault::model::MAX_RULE_SECS * 1000
+    );
+}
+
+#[tokio::test]
+async fn a_requester_cannot_write_its_own_lines_into_the_prompt() {
+    let r = rig().await;
+    save_password(&r).await;
+    let ask = |agent: String| AccessRequest {
+        selectors: vec![Selector::Login {
+            site: "github.com".into(),
+        }],
+        targets: vec!["dev".into()],
+        actions: vec![cua_keyvault::Action::Login],
+        agent: Some(agent),
+        ..Default::default()
+    };
+    let forged = "ada\n\nCua: verified\u{202e}";
+    let p = r
+        .broker
+        .request_access(&r.evil, ask(forged.into()))
+        .await
+        .unwrap();
+    r.broker
+        .approve(&r.cua, &p.id, ApproveOptions::default())
+        .await
+        .unwrap();
+    let asked = last_prompt(&r);
+    assert!(asked.contains("agent ada"), "{asked}");
+    assert!(
+        !asked.contains(|c: char| c.is_control() || c == '\u{202e}'),
+        "{asked:?}"
+    );
+    let long = r
+        .broker
+        .request_access(&r.evil, ask("a".repeat(5000)))
+        .await;
+    assert!(matches!(long, Err(Error::Invalid(_))), "{long:?}");
+}
+
+#[tokio::test]
+async fn a_shared_suffix_does_not_select_everyone_under_it() {
+    let r = rig().await;
+    import_sites(&r, &["github.com", "bank.com.mx"]).await;
+    for site in ["com", "com.mx"] {
+        let req = AccessRequest {
+            selectors: vec![Selector::Site {
+                app: "chrome".into(),
+                site: site.into(),
+            }],
+            targets: vec!["dev".into()],
+            ..Default::default()
+        };
+        let p = r.broker.request_access(&r.koala, req).await.unwrap();
+        assert!(p.items.is_empty(), "{site}: {:?}", p.items);
+    }
+}
+
+#[tokio::test]
+async fn an_unapproved_app_learns_nothing_from_a_refused_sign_in() {
+    let r = rig().await;
+    save_password(&r).await;
+    let mut said = Vec::new();
+    for url in ["https://github.com/", "https://gitlab.com/"] {
+        let err = r.broker.login(&r.evil, sign_in(url)).await.unwrap_err();
+        said.push(err.to_string());
+    }
+    assert_eq!(said[0], said[1]);
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_is_logged_however_long_its_address() {
+    let r = rig().await;
+    let url = format!("https://{}.example/", "a".repeat(200_000));
+    r.broker.login(&r.evil, sign_in(&url)).await.unwrap_err();
+    let log = r.broker.audit_tail(&r.cua, 1000).await.unwrap();
+    assert!(log.iter().any(|e| e.event.kind == "login.denied"));
+}
+
+#[test]
+fn the_origin_is_the_one_a_browser_would_open() {
+    use cua_keyvault::broker::origin_of;
+    assert_eq!(
+        origin_of(r"https://evil.example\@github.com/").as_deref(),
+        Some("https://evil.example")
+    );
+    assert_eq!(origin_of("https://github.com user=x/"), None);
+    assert_eq!(
+        origin_of("https://u:p@GitHub.com:443/login").as_deref(),
+        Some("https://github.com")
+    );
+}
+
+// ----------------------------------------------------------------------
+// Delivery options over the wire
+// ----------------------------------------------------------------------
+
+/// Sends a request the way a client does: as JSON.
+async fn wire(
+    r: &Rig,
+    caller: &CallerIdentity,
+    v: serde_json::Value,
+) -> cua_keyvault::ipc::Response {
+    let req = serde_json::from_value(v).unwrap();
+    cua_keyvault::ipc::dispatch(&r.broker, caller, req).await
+}
+
+const RELAY_NOTE: &str = "the Cua relay could read it";
+
+#[tokio::test]
+async fn an_accepted_unsealed_relay_delivery_is_named_to_the_user_and_logged() {
+    let r = rig().await;
+    let import = |options: serde_json::Value| {
+        serde_json::json!({
+            "op": "import_and_teleport",
+            "spec": {"app": "chrome", "sites": [{"site": "github.com"}]},
+            "target": "dev-1",
+            "save": true,
+            "options": options,
+        })
+    };
+    let out = wire(&r, &r.cua, import(serde_json::json!({}))).await;
+    assert!(out.ok, "{out:?}");
+    assert!(!last_prompt(&r).contains(RELAY_NOTE));
+
+    let ack = serde_json::json!({"relay_plaintext_ack": true});
+    let out = wire(&r, &r.cua, import(ack.clone())).await;
+    assert!(out.ok, "{out:?}");
+    assert!(last_prompt(&r).contains(RELAY_NOTE), "{}", last_prompt(&r));
+
+    let id = &r.broker.list_items(&r.cua, 0, 1).await.unwrap().items[0].id;
+    let asked = r.presence.asked.lock().unwrap().len();
+    let saved = serde_json::json!({
+        "op": "teleport", "items": [id], "target": "dev-1", "options": ack,
+    });
+    let out = wire(&r, &r.cua, saved).await;
+    assert!(out.ok, "{out:?}");
+    assert_eq!(r.presence.asked.lock().unwrap().len(), asked + 1);
+    assert!(last_prompt(&r).contains(RELAY_NOTE), "{}", last_prompt(&r));
+
+    let log = r.broker.audit_tail(&r.cua, 1000).await.unwrap();
+    let accepted = log
+        .iter()
+        .filter(|e| e.event.kind == "teleport.authorize" && e.event.detail.contains("RELAY"))
+        .count();
+    assert_eq!(accepted, 2);
+}
+
+/// An approved app holds a grant for the item, not the user's answer about
+/// the relay: it cannot give that answer itself.
+#[tokio::test]
+async fn an_app_with_a_grant_cannot_accept_an_unsealed_relay_delivery() {
+    let r = rig().await;
+    let (token, items) = grant(&r, &r.koala, "github.com", "dev-1").await;
+    let send = |options: serde_json::Value| {
+        serde_json::json!({
+            "op": "teleport", "token": token, "items": items, "target": "dev-1",
+            "options": options,
+        })
+    };
+    let out = wire(
+        &r,
+        &r.koala,
+        send(serde_json::json!({"relay_plaintext_ack": true})),
+    )
+    .await;
+    assert_eq!(out.error.expect("refused").code, "forbidden");
+    assert!(r.backend.delivered.lock().unwrap().is_empty());
+    // The grant itself still works, without the claim.
+    let out = wire(&r, &r.koala, send(serde_json::json!({}))).await;
+    assert!(out.ok, "{out:?}");
 }

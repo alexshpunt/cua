@@ -25,7 +25,7 @@
 // a hot path.
 #![allow(clippy::result_large_err)]
 
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 
 #[cfg(any(target_os = "windows", test))]
 mod cmdline_quote;
@@ -54,6 +54,9 @@ mod virtualdesk;
 #[cfg(any(target_os = "windows", test))]
 mod keycodes;
 
+#[cfg(any(target_os = "windows", test))]
+mod keyboard_turn;
+
 // Cross-platform: pure math for packing `(x, y)` into the `LPARAM` payload
 // every `WM_MOUSE*` / `WM_*BUTTON*` message carries. Lives outside the
 // Windows-only `input` module for the same reason as `virtualdesk` — the
@@ -61,6 +64,11 @@ mod keycodes;
 // property we want to pin with cross-platform unit tests (the #1979 audit
 // pass that lives in this commit).
 mod lparam;
+
+// Pure point-ownership decision for coordinate-routed foreground clicks;
+// cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod foreground_hit;
 
 #[cfg(target_os = "windows")]
 mod pointer_shape;
@@ -93,6 +101,11 @@ mod hybrid_chromium;
 // cfg-independent so its tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod unfocused_text;
+
+// Pure foreground-shield and post-write focus decisions for `set_value`;
+// cfg-independent so its tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod value_focus;
 
 #[cfg(target_os = "windows")]
 pub mod win32;
@@ -139,7 +152,6 @@ pub mod input;
 
 #[cfg(target_os = "windows")]
 pub mod capture;
-mod capture_admission;
 #[cfg(any(target_os = "windows", test))]
 mod capture_scale;
 #[cfg(any(target_os = "windows", test))]
@@ -213,20 +225,20 @@ pub(crate) fn pin_mta_or_warn() {
     }
 }
 
-pub fn register_tools() -> ToolRegistry {
+pub fn register_tools() -> Wire {
     registry::build_registry(None, false, None, false)
 }
 
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
     register_tools_with_cursor_and_provider(None, cfg, false, None)
 }
 
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
-) -> ToolRegistry {
+) -> Wire {
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);

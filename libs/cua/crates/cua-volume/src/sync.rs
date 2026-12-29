@@ -15,11 +15,13 @@
 //! the rest of the push still lands.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::Condition;
+use crate::backend::{Condition, ObjectMeta};
 use crate::{Error, Mode, Result, Session, path, sha256_hex};
 
 /// The manifest object's name inside a synced folder.
@@ -74,6 +76,23 @@ pub struct FileState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub files: BTreeMap<String, FileState>,
+    /// The stored object each entry of `files` was, by its content tag: a
+    /// file changed on the drive since has another one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub etags: BTreeMap<String, String>,
+}
+
+impl Manifest {
+    /// Whether `o`, stored as `rel`, still is what this manifest (written at
+    /// `written_ms`) records.
+    fn describes(&self, rel: &str, o: &ObjectMeta, written_ms: u64) -> bool {
+        match (self.files.get(rel), self.etags.get(rel)) {
+            (None, _) => false,
+            (Some(_), Some(etag)) => *etag == o.etag,
+            // Recorded before tags were: by size and time.
+            (Some(s), None) => s.size == o.size && o.modified_ms <= written_ms,
+        }
+    }
 }
 
 /// What a push did.
@@ -82,7 +101,8 @@ pub struct PushReport {
     pub uploaded: Vec<String>,
     pub deleted: Vec<String>,
     pub unchanged: usize,
-    /// Files the scanner kept out: `(path, kind)`.
+    /// Files kept out: `(path, why)`, the kind of secret the scanner found
+    /// or what is wrong with the name.
     pub blocked: Vec<(String, String)>,
     pub bytes: u64,
     /// Every file the source holds and the drive now records: the next
@@ -110,6 +130,11 @@ fn manifest_key(prefix: &str) -> String {
 
 /// The folder's manifest (empty when never pushed).
 pub async fn manifest(session: &Session, prefix: &str) -> Result<Manifest> {
+    Ok(dated_manifest(session, prefix).await?.0)
+}
+
+/// The folder's manifest, and when it was written (unix ms).
+async fn dated_manifest(session: &Session, prefix: &str) -> Result<(Manifest, u64)> {
     let prefix = path::folder(prefix)?;
     if session.mode(&prefix)?.is_none() {
         return Err(Error::Forbidden(format!("cannot read {prefix}")));
@@ -120,8 +145,8 @@ pub async fn manifest(session: &Session, prefix: &str) -> Result<Manifest> {
         .get(&manifest_key(&prefix), None)
         .await
     {
-        Ok((b, _)) => Ok(serde_json::from_slice(&b)?),
-        Err(Error::NotFound(_)) => Ok(Manifest::default()),
+        Ok((b, m)) => Ok((serde_json::from_slice(&b)?, m.modified_ms)),
+        Err(Error::NotFound(_)) => Ok((Manifest::default(), 0)),
         Err(e) => Err(e),
     }
 }
@@ -158,12 +183,36 @@ pub async fn push(
         if ignored(&rel) {
             continue;
         }
-        batch.push((format!("{prefix}{}", path::normalize(&rel)?), bytes));
+        // A file may have changed since `local` was taken. Recorded with the
+        // old hash, a source that has the old content would pass for current.
+        if let Some(state) = recorded.get_mut(&rel) {
+            *state = FileState {
+                sha256: sha256_hex(&bytes),
+                size: bytes.len() as u64,
+            };
+        }
+        match path::normalize(&rel) {
+            Ok(key) if key == rel => batch.push((format!("{prefix}{rel}"), bytes)),
+            // It would land on another file's name, and take its place.
+            Ok(_) => {
+                recorded.remove(&rel);
+                let why = "a name may not start or end with a space";
+                report.blocked.push((rel, why.into()));
+            }
+            // One name the drive cannot hold does not keep the rest out.
+            Err(e) => {
+                recorded.remove(&rel);
+                report.blocked.push((rel, e.to_string()));
+            }
+        }
     }
     let (written, blocked) = session.write_many_quiet(batch).await?;
+    let mut etags = before.etags;
     for m in written {
         report.bytes += m.size;
-        report.uploaded.push(m.key[prefix.len()..].to_string());
+        let rel = m.key[prefix.len()..].to_string();
+        etags.insert(rel.clone(), m.etag);
+        report.uploaded.push(rel);
     }
     for (key, kind) in blocked {
         let rel = key[prefix.len()..].to_string();
@@ -191,7 +240,11 @@ pub async fn push(
     report.unchanged = recorded.len().saturating_sub(report.uploaded.len());
     report.held = recorded.keys().cloned().collect();
     recorded.extend(kept);
-    let m = Manifest { files: recorded };
+    etags.retain(|rel, _| recorded.contains_key(rel));
+    let m = Manifest {
+        files: recorded,
+        etags,
+    };
     session
         .drive()
         .backend()
@@ -236,20 +289,27 @@ pub async fn pull(
 ) -> Result<Pulled> {
     let prefix = path::folder(prefix)?;
     let mut out = Pulled::default();
-    let objects = match session.walk(&prefix).await {
-        Ok(o) => o,
-        Err(Error::NotFound(_)) => vec![],
-        Err(e) => return Err(e),
-    };
-    let m = manifest(session, &prefix).await?;
+    // Any error, `NotFound` too, is no word on what the folder holds: an empty
+    // answer here deletes the destination's files.
+    let objects = session.walk(&prefix).await?;
+    let (m, written_ms) = dated_manifest(session, &prefix).await?;
     for o in objects {
         let rel = o.key[prefix.len()..].to_string();
         if ignored(&rel) {
             continue;
         }
+        if let Err(e) = path::normalize(&o.key) {
+            tracing::warn!(key = %o.key, error = %e, "sync: left out a file this system cannot hold");
+            continue;
+        }
         out.held.insert(rel.clone());
+        // Skipped only while the drive holds what the manifest says: a file
+        // edited there since is not in it.
         let known = m.files.get(&rel).map(|s| s.sha256.as_str());
-        if known.is_some() && have.get(&rel).map(|s| s.sha256.as_str()) == known {
+        if known.is_some()
+            && have.get(&rel).map(|s| s.sha256.as_str()) == known
+            && m.describes(&rel, &o, written_ms)
+        {
             continue;
         }
         let (bytes, _) = session.read_logged(&o.key, None, false).await?;
@@ -301,18 +361,60 @@ pub fn scan_dir(dir: &Path) -> Result<BTreeMap<String, FileState>> {
                     stack.push(p);
                 }
             } else if ft.is_file() && !ignored(&rel) {
-                let bytes = std::fs::read(&p)?;
-                out.insert(
-                    rel,
-                    FileState {
-                        sha256: sha256_hex(&bytes),
-                        size: bytes.len() as u64,
-                    },
-                );
+                let (sha256, size) = crate::sha256_of(open_file(&p)?)?;
+                out.insert(rel, FileState { sha256, size });
             }
         }
     }
     Ok(out)
+}
+
+/// Opens a file of the tree. One that was swapped for a link since it was
+/// listed is refused: what it points at is not the tree's.
+fn open_file(path: &Path) -> Result<File> {
+    let f = cua_home::open_no_follow(path, OpenOptions::new().read(true))?;
+    if !f.metadata()?.is_file() {
+        return Err(Error::Invalid(format!("{} is not a file", path.display())));
+    }
+    Ok(f)
+}
+
+/// Whether the folders on the way to `rel` lead through a link, out of `dir`.
+fn through_a_link(dir: &Path, rel: &str) -> bool {
+    let mut at = dir.to_path_buf();
+    let Some((folders, _)) = rel.rsplit_once('/') else {
+        return false;
+    };
+    folders.split('/').any(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink())
+    })
+}
+
+/// Puts `bytes` at `path` whole: a crash leaves the old file or the new one,
+/// and a link there is replaced, not followed. A file that was there keeps
+/// its mode.
+fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_file_name(format!(
+        "{}tmp-{}",
+        crate::drive::INTERNAL_PREFIX,
+        crate::new_id()
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut f = File::create_new(&tmp)?;
+        f.write_all(bytes)?;
+        if let Ok(m) = std::fs::symlink_metadata(path)
+            && m.is_file()
+        {
+            f.set_permissions(m.permissions())?;
+        }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
 }
 
 /// Pushes a local directory into `prefix` (the whole flow for callers that
@@ -331,25 +433,40 @@ pub async fn push_dir(
     let remote = manifest(session, prefix).await?;
     let mut files = vec![];
     for rel in changed(&local, &remote) {
-        files.push((rel.clone(), std::fs::read(dir.join(&rel))?));
+        let mut bytes = vec![];
+        open_file(&dir.join(&rel))?.read_to_end(&mut bytes)?;
+        files.push((rel, bytes));
     }
     push(session, prefix, &local, files, restored).await
 }
 
 /// Pulls `prefix` into a local directory: writes what differs and removes
-/// what the drive no longer holds.
+/// what the drive no longer holds. A folder that is a link in `dir` is left
+/// alone, with everything the drive has in it.
 pub async fn pull_dir(session: &Session, prefix: &str, dir: &Path) -> Result<Pulled> {
     let have = scan_dir(dir)?;
-    let pulled = pull(session, prefix, &have).await?;
+    let mut pulled = pull(session, prefix, &have).await?;
+    let left_out: Vec<(String, Vec<u8>)> = pulled
+        .files
+        .extract_if(.., |(rel, _)| through_a_link(dir, rel))
+        .collect();
+    for (rel, bytes) in left_out {
+        tracing::warn!(%rel, "sync: left out a file whose folder is a link here");
+        // Not held: the next push must not take it for deleted.
+        pulled.held.remove(&rel);
+        pulled.bytes -= bytes.len() as u64;
+    }
     for (rel, bytes) in &pulled.files {
         let p = dir.join(rel);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(p, bytes)?;
+        replace(&p, bytes)?;
     }
     for rel in &pulled.removed {
-        let _ = std::fs::remove_file(dir.join(rel));
+        if !through_a_link(dir, rel) {
+            let _ = std::fs::remove_file(dir.join(rel));
+        }
     }
     Ok(pulled)
 }
@@ -439,6 +556,73 @@ mod tests {
         );
     }
 
+    /// A file changed between the scan and the upload. Whoever still has the
+    /// scanned content gets the uploaded one, not "nothing new".
+    #[tokio::test]
+    async fn a_file_that_changes_during_a_push_is_recorded_as_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let scanned = BTreeMap::from([(
+            "a.md".to_string(),
+            FileState {
+                sha256: sha256_hex(b"old"),
+                size: 3,
+            },
+        )]);
+        let files = vec![("a.md".to_string(), b"newer".to_vec())];
+        push(
+            &ada,
+            "agents/ada/",
+            &scanned,
+            files.clone(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        let got = pull(&ada, "agents/ada/", &scanned).await.unwrap();
+        assert_eq!(got.files, files);
+    }
+
+    /// Links in the local tree are the tree's own business: a pull writes
+    /// neither through a linked folder nor through a linked file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pull_does_not_write_through_links() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        for f in ["sub/in.md", "leaf.md", "run.sh"] {
+            ada.write(&format!("agents/ada/{f}"), b"new".to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        let (dst, out) = (dir.path().join("dst"), dir.path().join("out"));
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        for f in ["in.md", "leaf.md"] {
+            std::fs::write(out.join(f), "mine").unwrap();
+        }
+        symlink(&out, dst.join("sub")).unwrap();
+        symlink(out.join("leaf.md"), dst.join("leaf.md")).unwrap();
+        std::fs::write(dst.join("run.sh"), "old").unwrap();
+        let exec = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dst.join("run.sh"), exec).unwrap();
+
+        let p = pull_dir(&ada, "agents/ada/", &dst).await.unwrap();
+        for f in ["in.md", "leaf.md"] {
+            assert_eq!(std::fs::read(out.join(f)).unwrap(), b"mine", "{f}");
+        }
+        assert_eq!(std::fs::read(dst.join("leaf.md")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("run.sh")).unwrap(), b"new");
+        let mode = std::fs::metadata(dst.join("run.sh")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755);
+        // What was left out is not deleted by the push that follows.
+        push_dir(&ada, "agents/ada/", &dst, &p.held).await.unwrap();
+        assert!(ada.read("agents/ada/sub/in.md", None).await.is_ok());
+    }
+
     #[tokio::test]
     async fn a_push_deletes_only_what_its_source_held() {
         let dir = tempfile::tempdir().unwrap();
@@ -471,5 +655,118 @@ mod tests {
         assert_eq!(r.deleted, ["a.md"]);
         assert!(ada.read("agents/ada/a.md", None).await.is_err());
         assert!(ada.read("agents/ada/b.md", None).await.is_ok());
+    }
+
+    /// A store that cannot say what a folder holds (its bucket is gone) is not
+    /// an empty folder: nothing in the destination is deleted.
+    #[tokio::test]
+    async fn a_store_that_is_gone_deletes_nothing_here() {
+        struct Gone(std::sync::atomic::AtomicBool, crate::shelf::Shelf);
+        #[async_trait::async_trait]
+        impl crate::backend::Backend for Gone {
+            fn kind(&self) -> &'static str {
+                "gone"
+            }
+            async fn put(&self, k: &str, b: Vec<u8>, c: Condition) -> Result<ObjectMeta> {
+                self.1.put(k, b, c).await
+            }
+            async fn get(&self, k: &str, v: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+                match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    true => Err(Error::NotFound(k.into())),
+                    false => self.1.get(k, v).await,
+                }
+            }
+            async fn head(&self, k: &str) -> Result<Option<ObjectMeta>> {
+                self.1.head(k).await
+            }
+            async fn list(&self, p: &str) -> Result<Vec<ObjectMeta>> {
+                match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    true => Err(Error::NotFound("the bucket does not exist".into())),
+                    false => self.1.list(p).await,
+                }
+            }
+            async fn delete(&self, k: &str, c: Condition) -> Result<()> {
+                self.1.delete(k, c).await
+            }
+            async fn versions(&self, k: &str) -> Result<Vec<crate::backend::VersionInfo>> {
+                self.1.versions(k).await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Gone(false.into(), Default::default()));
+        let d = Drive::new(store.clone(), dir.path().join("state"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("MEMORY.md"), "likes tea").unwrap();
+        push_dir(&ada, "agents/ada/", &home, &BTreeSet::new())
+            .await
+            .unwrap();
+        store.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(pull_dir(&ada, "agents/ada/", &home).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(home.join("MEMORY.md")).unwrap(),
+            "likes tea"
+        );
+    }
+
+    /// A file edited on the drive reaches a home that still has the content
+    /// of the last push; an untouched one is not fetched again.
+    #[tokio::test]
+    async fn a_pull_brings_a_file_edited_on_the_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("MEMORY.md"), "likes tea").unwrap();
+        std::fs::write(src.join("same.md"), "as it was").unwrap();
+        push_dir(&ada, "agents/ada/", &src, &BTreeSet::new())
+            .await
+            .unwrap();
+        let p = pull_dir(&ada, "agents/ada/", &src).await.unwrap();
+        assert!(p.files.is_empty(), "{p:?}");
+        ada.write(
+            "agents/ada/MEMORY.md",
+            b"likes jam".to_vec(),
+            Condition::None,
+        )
+        .await
+        .unwrap();
+        // Also after a push of something else in between.
+        std::fs::write(src.join("other.md"), "new").unwrap();
+        push_dir(&ada, "agents/ada/", &src, &BTreeSet::new())
+            .await
+            .unwrap();
+        let p = pull_dir(&ada, "agents/ada/", &src).await.unwrap();
+        assert_eq!(p.files.len(), 1, "{p:?}");
+        assert_eq!(
+            std::fs::read_to_string(src.join("MEMORY.md")).unwrap(),
+            "likes jam"
+        );
+    }
+
+    /// ` notes.txt` is not `notes.txt`: it is kept out, and says so.
+    #[tokio::test]
+    async fn a_name_with_a_space_around_it_takes_no_other_files_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let state = |b: &[u8]| FileState {
+            sha256: sha256_hex(b),
+            size: b.len() as u64,
+        };
+        let files = vec![
+            ("notes.txt".to_string(), b"mine".to_vec()),
+            ("notes.txt ".to_string(), b"other".to_vec()),
+        ];
+        let local = files.iter().map(|(n, b)| (n.clone(), state(b))).collect();
+        let r = push(&ada, "agents/ada/", &local, files, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(r.uploaded, ["notes.txt"]);
+        assert_eq!(r.blocked[0].0, "notes.txt ");
+        let (kept, _) = ada.read("agents/ada/notes.txt", None).await.unwrap();
+        assert_eq!(kept, b"mine");
     }
 }

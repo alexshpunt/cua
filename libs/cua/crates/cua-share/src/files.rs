@@ -280,12 +280,30 @@ fn mime_of(path: &Path) -> &'static str {
     }
 }
 
+/// `t` as an HTTP date. `None` outside 1970 to 9999: HTTP has no such date
+/// and `httpdate` panics on one, but a file can carry any (an unpacked
+/// archive, a broken clock).
+fn http_date(t: SystemTime) -> Option<String> {
+    const YEAR_10000: u64 = 253_402_300_800;
+    let secs = t.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    (secs < YEAR_10000).then(|| httpdate::fmt_http_date(t))
+}
+
 fn etag(len: u64, modified: Option<SystemTime>) -> String {
-    let secs = modified
+    // To the nanosecond: a file saved twice in a second is two files.
+    let nanos = modified
         .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("W/\"{len:x}-{secs:x}\"")
+    format!("W/\"{len:x}-{nanos:x}\"")
+}
+
+/// Whether the client's range is of the file as it is now. `If-Range` takes
+/// a strong tag, which this server has none of, or the exact
+/// `Last-Modified`; anything else gets the whole file, never a part of the
+/// new one to add to what the client has of the old.
+fn range_is_current(if_range: Option<&HeaderValue>, last_modified: Option<&str>) -> bool {
+    if_range.is_none_or(|v| last_modified.is_some_and(|m| v.as_bytes() == m.as_bytes()))
 }
 
 /// A single `bytes=a-b` range of a `len`-byte body: `Ok(None)` when absent
@@ -340,8 +358,9 @@ async fn serve_file(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::ETAG, &tag);
-    if let Some(m) = modified {
-        builder = builder.header(header::LAST_MODIFIED, httpdate::fmt_http_date(m));
+    let last_modified = modified.and_then(http_date);
+    if let Some(m) = &last_modified {
+        builder = builder.header(header::LAST_MODIFIED, m);
     }
     if req_headers
         .get(header::IF_NONE_MATCH)
@@ -353,7 +372,10 @@ async fn serve_file(
             .body(empty_body())
             .unwrap_or_else(|_| text(StatusCode::INTERNAL_SERVER_ERROR, "error"));
     }
-    let range = match parse_range(req_headers.get(header::RANGE), len) {
+    let range = req_headers
+        .get(header::RANGE)
+        .filter(|_| range_is_current(req_headers.get(header::IF_RANGE), last_modified.as_deref()));
+    let range = match parse_range(range, len) {
         Ok(r) => r,
         Err(()) => {
             return Response::builder()
@@ -509,7 +531,7 @@ padding-left:.75rem}a{color:inherit}</style></head><body><h1>",
         let href = utf8_percent_encode(name, NON_ALPHANUMERIC).to_string();
         let slash = if *is_dir { "/" } else { "" };
         let when = modified
-            .map(httpdate::fmt_http_date)
+            .and_then(http_date)
             .map(|d| d.trim_end_matches(" GMT").to_string())
             .unwrap_or_default();
         html.push_str(&format!(
@@ -620,6 +642,38 @@ mod tests {
         let (s, _, b) = get(&one, "/").await;
         assert_eq!(s, StatusCode::FORBIDDEN);
         assert!(!b.contains("OUTSIDE"), "{b}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_dated_outside_http_dates_are_served_and_listed() {
+        use std::time::Duration;
+        let (_d, root) = tree();
+        let Root::Dir(dir) = &root else {
+            unreachable!()
+        };
+        // Year 1938 and year 11476, as an archive can leave them.
+        let past = SystemTime::UNIX_EPOCH - Duration::from_secs(1_000_000_000);
+        let future = SystemTime::UNIX_EPOCH + Duration::from_secs(300_000_000_000);
+        for (name, at) in [("past.txt", past), ("future.txt", future)] {
+            let path = dir.join(name);
+            std::fs::write(&path, name).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at).unwrap();
+            drop(file);
+            // Only a file system that keeps such a date can show the problem.
+            if std::fs::metadata(&path).unwrap().modified().unwrap() != at {
+                eprintln!("skipped {name}: this file system cannot keep its date");
+                continue;
+            }
+            std::os::unix::fs::symlink(&path, dir.join(format!("link-{name}"))).unwrap();
+            let (s, h, b) = get(&root, &format!("/{name}")).await;
+            assert_eq!((s, b.as_str()), (StatusCode::OK, name));
+            assert!(!h.contains_key(header::LAST_MODIFIED), "{h:?}");
+            let (s, _, b) = get(&root, "/").await;
+            assert_eq!(s, StatusCode::OK);
+            assert!(b.contains(&format!(">link-{name}</a>")), "{b}");
+        }
     }
 
     #[cfg(unix)]
@@ -822,6 +876,51 @@ mod tests {
             get_with(&root, &Method::GET, "/a.txt", &c).await.0,
             StatusCode::NOT_MODIFIED
         );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_download_of_a_changed_file_starts_over() {
+        let (_d, root) = tree();
+        let (_, before, _) = get(&root, "/a.txt").await;
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, "bytes=6-".parse().unwrap());
+        // Unchanged since: the rest of it.
+        h.insert(header::IF_RANGE, before[header::LAST_MODIFIED].clone());
+        let (s, _, b) = get_with(&root, &Method::GET, "/a.txt", &h).await;
+        assert_eq!((s, b.as_str()), (StatusCode::PARTIAL_CONTENT, "world"));
+        // Another version (by date, or by a tag, which is never strong).
+        for old in [
+            HeaderValue::from_static("Mon, 01 Jan 2001 00:00:00 GMT"),
+            HeaderValue::from_static("\"other\""),
+            before[header::ETAG].clone(),
+        ] {
+            h.insert(header::IF_RANGE, old);
+            let (s, hh, b) = get_with(&root, &Method::GET, "/a.txt", &h).await;
+            assert_eq!((s, b.as_str()), (StatusCode::OK, "hello world"));
+            assert!(!hh.contains_key(header::CONTENT_RANGE));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_within_the_same_second_is_seen() {
+        let (_d, root) = tree();
+        let Root::Dir(dir) = &root else {
+            unreachable!()
+        };
+        let save = |text: &str, nanos: u32| {
+            let path = dir.join("a.txt");
+            std::fs::write(&path, text).unwrap();
+            let at = SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos);
+            let f = File::options().write(true).open(&path).unwrap();
+            f.set_modified(at).unwrap();
+        };
+        save("hello world", 100_000_000);
+        let (_, before, _) = get(&root, "/a.txt").await;
+        save("HELLO WORLD", 600_000_000);
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_NONE_MATCH, before[header::ETAG].clone());
+        let (s, _, b) = get_with(&root, &Method::GET, "/a.txt", &h).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "HELLO WORLD"));
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ cua did not create, and no name escapes the state directory."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
@@ -16,6 +17,7 @@ import pytest
 from cua_sandbox import Image, Sandbox, sandbox_state
 from cua_sandbox._names import validate_image_version, validate_sandbox_name
 from cua_sandbox._paths import home_tag
+from cua_sandbox.builder.overlay import BASE_REVISION
 from cua_sandbox.runtime import hyperv, tart
 from cua_sandbox.runtime.hyperv import HyperVRuntime
 from cua_sandbox.runtime.tart import TartRuntime
@@ -245,8 +247,16 @@ elif args[0] == "delete":
     shutil.rmtree(vms / args[1])
 elif args[0] == "run":
     print("vnc://:secret@127.0.0.1:61777", flush=True)
+    if os.environ.get("FAKE_TART_NOISE"):
+        for stream in (sys.stdout, sys.stderr):
+            stream.write("log line\\n" * 100_000)
+            stream.flush()
+        (home / "wrote-all").touch()
     time.sleep(30)
 elif args[0] == "ip":
+    if os.environ.get("FAKE_TART_NO_IP"):
+        (home / "ip-pid").write_text(str(os.getpid()))
+        time.sleep(30)
     print("192.168.64.2")
 """
 
@@ -346,6 +356,29 @@ async def test_a_persistent_tart_vm_survives_stop(tart_host, runtime_opt, start_
     assert not (tart_host.vms / "dev").exists()
 
 
+async def test_a_noisy_tart_vm_does_not_stop_at_a_full_pipe(tart_host, monkeypatch):
+    monkeypatch.setenv("FAKE_TART_NOISE", "1")
+    runtime = TartRuntime()
+    await runtime.start(IMAGE, "dev", ephemeral=True)
+    try:
+        for _ in range(100):
+            if (tart_host.home / "wrote-all").exists():
+                break
+            await asyncio.sleep(0.05)
+        assert (tart_host.home / "wrote-all").exists()
+    finally:
+        await runtime.stop("dev")
+
+
+async def test_a_tart_ip_that_hangs_is_ended(tart_host, monkeypatch):
+    monkeypatch.setenv("FAKE_TART_NO_IP", "1")
+    pid_file = tart_host.home / "ip-pid"
+    # The timeout is its argument plus 10 seconds.
+    assert await TartRuntime()._get_ip("dev", timeout=-8) is None
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)  # signal 0 only asks if it runs
+
+
 async def test_a_failed_tart_boot_leaves_no_vm(tart_host, monkeypatch):
     monkeypatch.setenv("FAKE_TART_FAIL", "run")
     with pytest.raises(RuntimeError, match="VNC port"):
@@ -442,7 +475,7 @@ def hyperv_host(monkeypatch, tmp_path):
     monkeypatch.setattr(hyperv.asyncio, "sleep", no_sleep)
     fake.cache = tmp_path / "hyperv"
     (fake.cache / "sessions").mkdir(parents=True)
-    (fake.cache / "base-windows-11.vhdx").write_text("base")
+    (fake.cache / f"base-windows-11-{BASE_REVISION}.vhdx").write_text("base")
     return fake
 
 
@@ -526,7 +559,7 @@ async def test_hyperv_without_a_recorded_id_deletes_no_vm(hyperv_host):
 
 
 async def test_hyperv_image_builds_use_their_own_vm_and_disk(hyperv_host, monkeypatch, tmp_path):
-    (hyperv_host.cache / "base-windows-11.vhdx").unlink()
+    (hyperv_host.cache / f"base-windows-11-{BASE_REVISION}.vhdx").unlink()
     build = hyperv_host.cache / "build"
     build.mkdir()
     old = build / "build-disk.vhdx"
@@ -567,7 +600,7 @@ async def test_hyperv_cache_dir_tracks_cua_home_and_patch(hyperv_host, monkeypat
     monkeypatch.setenv("CUA_HOME", str(home2))
     assert runtime.cache_dir == home2 / "cua-sandbox" / "hyperv"
     (home2 / "cua-sandbox" / "hyperv").mkdir(parents=True)
-    (home2 / "cua-sandbox" / "hyperv" / "base-windows-11.vhdx").write_text("base")
+    (home2 / "cua-sandbox" / "hyperv" / f"base-windows-11-{BASE_REVISION}.vhdx").write_text("base")
     await runtime.start(WINDOWS, "dev")
     record = hyperv.owner_record("dev")
     assert record is not None
@@ -601,6 +634,7 @@ async def test_hyperv_guards_writes_under_real_cua_home(hyperv_host, monkeypatch
             WINDOWS.run("echo hi"),
             tmp_path / "base.vhdx",
             fake_real / "cua-sandbox" / "hyperv" / "user-1.vhdx",
+            {},
         )
     assert not fake_real.exists()
     assert hyperv_host.calls == []

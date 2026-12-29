@@ -9,8 +9,7 @@ use crate::{
         ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
         EvidenceKind, RequestedDelivery,
     },
-    os_backend::{OsBackend, Pid, Refusal, RefusalCode, WindowId, WindowTarget},
-    protocol::ToolResult,
+    os::{Os, Pid, Refusal, RefusalCode, WindowId, WindowTarget},
 };
 use cua_driver_contract::SetWindowFrameInput;
 
@@ -91,10 +90,10 @@ pub fn whole_pixels([x, y, width, height]: Rect) -> Result<[i32; 4], Refusal> {
     ])
 }
 
-pub(crate) async fn set_frame<B: OsBackend>(
+pub(crate) async fn set_frame<B: Os>(
     os: &B,
     input: SetWindowFrameInput,
-) -> Result<ToolResult, Refusal> {
+) -> Result<(&'static str, ActionExecutionRecord), Refusal> {
     let frame = [input.x, input.y, input.width, input.height];
     if !frame.iter().all(|value| value.is_finite()) || input.width <= 0.0 || input.height <= 0.0 {
         return Err(Refusal::new(
@@ -123,7 +122,7 @@ pub(crate) async fn set_frame<B: OsBackend>(
         }
         _ => "The window frame did not settle at the requested geometry.",
     };
-    Ok(ToolResult::text(text).with_action_record(readback.record(B::FRAME_ROUTE)))
+    Ok((text, readback.record(B::FRAME_ROUTE)))
 }
 
 #[cfg(test)]

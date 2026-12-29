@@ -39,7 +39,7 @@ pub mod elf;
 pub mod error;
 pub mod exec;
 pub mod experiments;
-#[cfg(any(feature = "lume", feature = "containerization"))]
+#[cfg(any(feature = "lume", feature = "containerization", feature = "microvm"))]
 pub mod fetch;
 pub mod filetable;
 pub mod gpu;
@@ -62,6 +62,7 @@ pub mod nsfwd;
 pub mod pasta;
 pub mod preflight;
 pub mod probe;
+pub mod process;
 pub mod progress;
 #[cfg(feature = "qemu")]
 pub mod qemu;
@@ -77,6 +78,8 @@ pub mod tree;
 pub mod types;
 #[cfg(feature = "vnc")]
 pub mod vnc;
+#[cfg(any(windows, test))]
+mod winpipe;
 
 pub use error::{Result, VmmError};
 pub use exec::{ExecChunk, ExecOutput, ExecRequest, GuestExec, PrefixExec, SshExec};

@@ -13,7 +13,7 @@ use crate::focus::{self, foreground_refused, window_label, Fronted};
 use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch, Worker};
 use cua_driver_core::drag_path::DragPath;
-use cua_driver_core::os_backend::{Click, Drag, Refusal, RefusalCode};
+use cua_driver_core::os::{Click, Drag, Refusal, RefusalCode};
 use cua_driver_core::pacing;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -235,9 +235,9 @@ pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str
     post_click_on(target, client.x, client.y, count, button)
 }
 
-// The click hit test skips disabled children. For a wheel that could silently
-// scroll the parent instead. Check the full chain, including the root.
-pub(crate) fn wheel_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u64> {
+// Skipping a disabled child could silently scroll or press its parent.
+// Check the full chain, including the root.
+pub(crate) fn pointer_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u64> {
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetClientRect, IsChild, IsIconic, IsWindowVisible, GA_ROOT,
@@ -259,7 +259,7 @@ pub(crate) fn wheel_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u64>
                 || !(rect.left..rect.right).contains(&point.x)
                 || !(rect.top..rect.bottom).contains(&point.y)
             {
-                bail!("nothing at the point takes a wheel turn");
+                bail!("nothing at the point takes pointer input");
             }
             let child =
                 ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
@@ -302,7 +302,7 @@ pub(crate) fn post_wheel(
     let (x, y) = screen;
     let (wparam, lparam) = wheel_params(x, y, ticks)?;
     refuse_uipi(receiver)?;
-    if wheel_receiver(root, pid, x, y)? != receiver {
+    if pointer_receiver(root, pid, x, y)? != receiver {
         bail!("the control at the point changed");
     }
     let message = if horizontal {
@@ -330,15 +330,58 @@ fn posted_wheel_preserves_signed_screen_coordinates_and_delta() {
     assert!(wheel_params(0, 0, 274).is_err());
 }
 
+pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> Result<()> {
+    let hwnd = HWND(button.receiver as *mut _);
+    let root = HWND(button.target.window.0 as *mut _);
+    if root_of(hwnd) != root
+        || crate::win32::window_owner_pid(button.receiver) != Some(button.target.pid.0)
+    {
+        bail!("The pointer target changed owners")
+    }
+    let (x, y) = whole(button.screen);
+    let mut pt = POINT { x, y };
+    if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        bail!("The pointer target disappeared")
+    }
+    let at = make_lparam(pt.x, pt.y);
+    let (press, _, release, flag) = button_messages(&button.name);
+    if down {
+        refuse_uipi(button.receiver)?;
+        let _worker = focus::behind(root)?;
+        let _guard = NoActivateGuard::arm(hwnd);
+        Dispatch::current().admit()?;
+        unsafe { PostMessageW(Some(hwnd), press, WPARAM(flag as usize), at)? }
+    } else {
+        unsafe { PostMessageW(Some(hwnd), release, WPARAM(0), at)? }
+    }
+    Ok(())
+}
+
+fn button_messages(button: &str) -> (u32, u32, u32, u32) {
+    match button {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONUP, MK_RBUTTON),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONUP, MK_MBUTTON),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON),
+    }
+}
+
+#[test]
+fn a_held_button_releases_the_same_button_as_a_complete_click() {
+    for (name, down, up, held) in [
+        ("left", WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+        ("middle", WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+        ("right", WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
+    ] {
+        let (press, _, release, flag) = button_messages(name);
+        assert_eq!((press, release, flag), (down, up, held));
+    }
+}
+
 /// Internal: post click messages to `hwnd` using its own client coordinates.
 fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Result<()> {
     refuse_uipi(hwnd.0 as u64)?;
 
-    let (down_msg, double_msg, up_msg, mk_flag) = match button {
-        "right" => (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONUP, MK_RBUTTON),
-        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONUP, MK_MBUTTON),
-        _ => (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON),
-    };
+    let (down_msg, double_msg, up_msg, mk_flag) = button_messages(button);
     let lparam = make_lparam(x, y);
     let wdown = WPARAM(mk_flag as usize);
     let wup = WPARAM(0);
@@ -401,7 +444,7 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
 /// client space. Endpoints are given in **screen** coordinates.
 pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
     let root = HWND(root as *mut _);
-    let [from, to] = [path.at(0.0), path.at(1.0)].map(whole);
+    let from = whole(path.start());
     let (target, from) = deepest_child(
         root,
         POINT {
@@ -409,25 +452,23 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
             y: from.1,
         },
     );
-    let mut end = POINT { x: to.0, y: to.1 };
-    unsafe {
-        let _ = ScreenToClient(target, &mut end);
-    }
     refuse_uipi(target.0 as u64)?;
     let _worker = focus::behind(root)?;
-    let (down, up, flag) = match drag.button.as_str() {
-        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
-        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
-    };
+    let (down, _, up, flag) = button_messages(&drag.button);
     let dispatch = Dispatch::current();
     let post = |msg, flags, pos| unsafe { PostMessageW(Some(target), msg, WPARAM(flags), pos) };
     let mut last = make_lparam(from.x, from.y);
     dispatch.admit()?;
     post(WM_MOUSEMOVE, 0, last)?;
     post(down, flag as usize, last)?;
-    let ends = |point: POINT| (f64::from(point.x), f64::from(point.y));
-    let path = DragPath::new(ends(from), ends(end), drag.steps);
+    let path = path.map_points(|point| {
+        let (x, y) = whole(point);
+        let mut client = POINT { x, y };
+        unsafe {
+            let _ = ScreenToClient(target, &mut client);
+        }
+        (f64::from(client.x), f64::from(client.y))
+    });
     let pause = path.pause(Duration::from_millis(drag.duration_ms));
     let result = (|| -> Result<()> {
         sleep(pacing::click_gap());
@@ -555,7 +596,7 @@ pub fn has_chromium_descendant(hwnd: u64) -> bool {
     scan.found
 }
 
-fn root_of(hwnd: HWND) -> HWND {
+pub(crate) fn root_of(hwnd: HWND) -> HWND {
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     if root.0.is_null() {
         hwnd
@@ -792,24 +833,159 @@ fn press_at(at: (i32, i32), press: Press<'_>) -> Result<()> {
     held.release()
 }
 
+fn probe_click_point(
+    front: &Fronted,
+    (x, y): (i32, i32),
+) -> crate::foreground_hit::ClickHitDecision {
+    use crate::foreground_hit::{
+        decide_click_hit, is_desktop_worker_class, ClickTarget, MenuOwner, PointHit,
+        WIN32_MENU_CLASS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, IsWindowVisible};
+
+    let target_hwnd = front.hwnd.0 as u64;
+    let target_live_pid = crate::win32::window_owner_pid(target_hwnd);
+    let target_root_hwnd = root_of(front.hwnd);
+    let target_root = target_root_hwnd.0 as u64;
+    let target_root_pid = if target_root == target_hwnd {
+        target_live_pid
+    } else {
+        crate::win32::window_owner_pid(target_root)
+    };
+    let top = unsafe { WindowFromPoint(POINT { x, y }) };
+    let hit_root_hwnd = if top.0.is_null() {
+        HWND::default()
+    } else {
+        root_of(top)
+    };
+    let hit_root = hit_root_hwnd.0 as u64;
+    let (hit_pid, hit_visible) = if hit_root == 0 {
+        (None, false)
+    } else if hit_root == target_root {
+        (
+            target_root_pid,
+            target_root_pid.is_some() && unsafe { IsWindowVisible(hit_root_hwnd) }.as_bool(),
+        )
+    } else {
+        let pid = crate::win32::window_owner_pid(hit_root);
+        let visible = pid.is_some() && unsafe { IsWindowVisible(hit_root_hwnd) }.as_bool();
+        (pid, visible)
+    };
+
+    let same_pid_other =
+        hit_root != 0 && hit_root != target_root && hit_visible && hit_pid == target_root_pid;
+    let is_shell_window =
+        same_pid_other && target_root != 0 && unsafe { GetShellWindow() } == target_root_hwnd;
+    let class_name = if same_pid_other {
+        crate::input::delivery::read_class_name(hit_root)
+    } else {
+        String::new()
+    };
+    let has_shell_defview = is_shell_window
+        && is_desktop_worker_class(&class_name)
+        && crate::win32::has_shell_defview_child(hit_root);
+    let active_menu_owner = if same_pid_other && class_name == WIN32_MENU_CLASS {
+        crate::win32::active_menu_owner_root(hit_root).and_then(|owner_root| {
+            let owner_pid = crate::win32::window_owner_pid(owner_root)?;
+            let is_desktop_worker_host =
+                is_shell_window && crate::win32::is_desktop_worker_host(owner_root);
+            Some(MenuOwner {
+                root: owner_root,
+                pid: owner_pid,
+                is_desktop_worker_host,
+            })
+        })
+    } else {
+        None
+    };
+
+    decide_click_hit(
+        ClickTarget {
+            root: target_root,
+            pid: front.target.pid,
+            is_shell_window,
+        },
+        target_live_pid,
+        target_root_pid,
+        PointHit {
+            root: hit_root,
+            pid: hit_pid,
+            visible: hit_visible,
+            class_name: &class_name,
+            has_shell_defview,
+            active_menu_owner,
+        },
+        |hwnd| {
+            let owner = crate::win32::window_owner(hwnd)?;
+            let pid = crate::win32::window_owner_pid(owner)?;
+            Some((owner, pid))
+        },
+    )
+}
+
+fn click_hit_result(
+    front: &Fronted,
+    at: (i32, i32),
+    decision: crate::foreground_hit::ClickHitDecision,
+) -> Result<()> {
+    match decision {
+        crate::foreground_hit::ClickHitDecision::Allow => Ok(()),
+        crate::foreground_hit::ClickHitDecision::TargetUnavailable => {
+            Err(foreground_refused(front.hwnd, "the window closed").into())
+        }
+        crate::foreground_hit::ClickHitDecision::Occluded { cover } => {
+            let label = (cover != 0).then(|| window_label(HWND(cover as *mut _)));
+            Err(crate::foreground_hit::occluded_click_refusal(
+                front.target.pid,
+                front.hwnd.0 as u64,
+                at,
+                cover,
+                label.as_deref(),
+            )
+            .into())
+        }
+    }
+}
+
+fn await_click_point_owned(front: &Fronted, at: (i32, i32)) -> Result<()> {
+    let deadline = Dispatch::current().limit(Instant::now() + DRAG_START_HIT_TEST_TIMEOUT);
+    let step = Duration::from_millis(15);
+    let decision = crate::foreground_hit::wait_for_click_hit(
+        || Dispatch::current().check(),
+        || probe_click_point(front, at),
+        |read| desktop().await_fact(deadline, step, step, read),
+    )?;
+    click_hit_result(front, at, decision)
+}
+
 /// A click in the window that is in front, through the system input queue,
 /// which Chromium and retained-mode frameworks such as WPF read (#1623).
 pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result<()> {
     let refused = |detail: String| foreground_refused(front.hwnd, detail);
-    // What the click opens, as opposed to what was there before it.
-    let visible = crate::win32::visible_windows(front.target.pid);
-    let pointer = BorrowedPointer::take();
     let mut clip = RECT::default();
     let clip = unsafe { GetClipCursor(&mut clip) }.ok().map(|()| clip);
     if cursor_clip_excludes_point(clip, at.0, at.1) {
         return Err(refused(format!("the pointer is clipped away from {at:?}")).into());
     }
+    // SendInput mouse events go to whichever window is on top at `at`, not to
+    // GetForegroundWindow(). The shell desktop (Progman / WorkerW) holds focus
+    // while staying behind ordinary windows, and an ordinary window stays
+    // behind an always-on-top window. Verify point ownership before moving the
+    // cursor or sending any mouse input (#10704).
+    await_click_point_owned(front, at)?;
+    // What the click opens, as opposed to what was there before it.
+    let visible = crate::win32::visible_windows(front.target.pid);
+    let pointer = BorrowedPointer::take();
     // Windows can clamp a successful move if the clip changes. Check before
     // pressing any modifiers. A displaced pointer may now belong to the user,
     // so it stays when the check fails.
     let _ = unsafe { SetCursorPos(at.0, at.1) };
     if pointer_position() != Some(at) {
         return Err(refused(format!("Windows did not place the pointer at {at:?}")).into());
+    }
+    if let Err(err) = click_hit_result(front, at, probe_click_point(front, at)) {
+        pointer.give_back(at, Duration::ZERO);
+        return Err(err);
     }
     let sent = press_at(at, press);
     pointer.give_back(at, Duration::from_millis(120));
@@ -878,7 +1054,11 @@ fn drag_along(path: &DragPath, drag: &Drag) -> Result<()> {
         bail!("SendInput did not press the button");
     }
     let mut moved = true;
-    for point in path.past((slop(SM_CXDRAG), slop(SM_CYDRAG))).points() {
+    for point in path
+        .clone()
+        .past((slop(SM_CXDRAG), slop(SM_CYDRAG)))
+        .points()
+    {
         if dispatch.admit().is_err() || !insert(&[at_point(whole(point), MOUSEEVENTF_MOVE)]) {
             moved = false;
             break;

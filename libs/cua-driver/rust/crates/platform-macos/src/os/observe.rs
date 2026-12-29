@@ -24,11 +24,11 @@ use crate::{
     },
 };
 use cua_driver_core::{
-    accessibility::{Frame, Node},
+    accessibility::Frame,
     background_input::{BackgroundAction, BackgroundTargetFacts},
-    os_backend::{
-        NativeFacts, NativeTree, RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRequest,
-        TreeCount, TreeScope, TreeSource, TreeWalk, Verified, WindowFacts, WindowId, WindowTarget,
+    os::{
+        NativeFacts, RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRecorder, ShotRequest,
+        TreeCount, TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowId, WindowTarget,
     },
     walk_defaults::WalkLimits,
 };
@@ -60,8 +60,8 @@ impl Window {
     }
 }
 
-impl Verified for Window {
-    fn target(&self) -> WindowTarget {
+impl Window {
+    pub(super) fn target(&self) -> WindowTarget {
         self.target
     }
 }
@@ -96,6 +96,7 @@ fn look_up(target: WindowTarget) -> Result<WindowDescription, Refusal> {
 }
 
 pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
+    crate::session::refresh_screen_lock_cache_if_expired();
     if let (Ok(pid), Ok(wid)) = (i32::try_from(target.pid.0), u32::try_from(target.window.0)) {
         if let Some((WindowOwner::SamePid, on_current_space, Some(seen))) =
             try_cached_preflight_window_owner(pid, wid)
@@ -117,23 +118,6 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
         seen,
         captured: Mutex::new(None),
     })
-}
-
-struct Rows {
-    pid: i32,
-    nodes: Vec<AXNode>,
-}
-
-impl NativeTree for Rows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        Box::new(self.nodes.iter().map(AXNode::row))
-    }
-
-    fn focused(&self) -> Option<usize> {
-        let focused = focused_element_of_pid(self.pid);
-        let is_it = |node: &AXNode| node.element.is_some() && node.element == focused;
-        self.nodes.iter().position(is_it)
-    }
 }
 
 impl From<AXEnumerationSummary> for TreeCount {
@@ -192,18 +176,28 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
             scope,
             launch_wait: Duration::from_millis(tree.launch_wait_ms),
         },
-        nodes: Box::new(Rows {
-            pid,
-            nodes: tree.nodes,
+        nodes: TreeRows::new(tree.nodes, AXNode::row, move |nodes| {
+            let focused = focused_element_of_pid(pid);
+            nodes
+                .iter()
+                .position(|node| node.element.is_some() && node.element == focused)
         }),
     }
 }
 
 pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
+    capture_recording(window, request, &ShotRecorder::noop())
+}
+
+pub(crate) fn capture_recording(
+    window: &Window,
+    request: ShotRequest,
+    recorder: &ShotRecorder,
+) -> ShotRead {
     *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let off_space = window.on_current_space == Some(false);
     let (read, verified) =
-        crate::capture::window_with_description(&window.seen, off_space, request);
+        crate::capture::window_with_description(&window.seen, off_space, request, recorder);
     if read.shot.is_ok() {
         *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = verified;
     }
@@ -301,10 +295,6 @@ fn renderer(pid: i32) -> Renderer {
     } else {
         Renderer::System
     }
-}
-
-pub(crate) fn window_is_chromium(window: &Window) -> bool {
-    is_chromium(window.pid())
 }
 
 fn is_chromium(pid: i32) -> bool {

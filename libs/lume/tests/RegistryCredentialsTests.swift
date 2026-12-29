@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 
@@ -284,17 +285,106 @@ final class RegistryRequestCredentialTests {
         #expect(network.hostsWithCredentials == ["ghcr.io"])
     }
 
+    @Test("a forced pull that fails keeps the VM it would have replaced")
+    func failedForcedPullKeepsVM() async throws {
+        let storage = directory.appendingPathComponent("storage")
+        let vm = VMDirectory(Path(storage.appendingPathComponent("vm").path))
+        try FileManager.default.createDirectory(at: vm.dir.url, withIntermediateDirectories: true)
+        try Data("precious".utf8).write(to: vm.diskPath.url)
+        network.set("GET ghcr.io/token", tokenReply)
+        network.set("GET ghcr.io/v2/org/img/manifests/latest", FakeReply(status: 500))
+
+        await #expect(throws: PullError.self) {
+            _ = try await client("ghcr.io").pull(
+                image: "img:latest", name: "vm", locationName: storage.path, force: true)
+        }
+        await #expect(throws: VMError.self) {
+            _ = try await client("ghcr.io").pull(
+                image: "img:latest", name: "vm", locationName: storage.path, force: false)
+        }
+        #expect(try String(contentsOf: vm.diskPath.url, encoding: .utf8) == "precious")
+    }
+
+    @Test("a digest that would leave the image cache is refused",
+          arguments: ["../../../../victim", "sha256:../../../victim", "sha256:abc"])
+    func traversalDigest(digest: String) async throws {
+        let layer = #"{"mediaType":"x","size":1,"digest":"\#(digest)"}"#
+        let manifest = { (layers: String) in
+            Data(#"{"schemaVersion":2,"mediaType":"m","layers":[\#(layers)]}"#.utf8)
+        }
+        let withLayer = manifest(layer)
+        let valid = "sha256:" + withLayer.sha256String()
+        for (header, body) in [(digest, manifest("")), (valid, withLayer)] {
+            network.set(
+                "GET ghcr.io/v2/org/img/manifests/latest",
+                FakeReply(headers: ["Docker-Content-Digest": header], body: body))
+            do {
+                _ = try await client("ghcr.io").fetchManifest(
+                    repository: "org/img", tag: "latest", token: "t")
+                Issue.record("accepted \(digest)")
+            } catch PullError.invalidDigest(let refused) {
+                #expect(refused == digest)
+            }
+        }
+    }
+
+    @Test("a manifest that is not the one a digest names is refused")
+    func manifestDigestMismatch() async throws {
+        let real = "sha256:" + emptyManifest.sha256String()
+        let other = "sha256:" + String(repeating: "a", count: 64)
+        let otherSHA512 = "sha512:" + String(repeating: "a", count: 128)
+        // The reference asked for, the digest the registry claims, and the one refused.
+        let cases: [(reference: String, claimed: String?, refused: String)] = [
+            ("latest", other, other), ("latest", otherSHA512, otherSHA512),
+            (other, nil, other), (other, other, other), (other, real, other), (real, other, other),
+        ]
+        for (reference, claimed, refused) in cases {
+            network.set(
+                "GET ghcr.io/v2/org/img/manifests/\(reference)",
+                FakeReply(
+                    headers: claimed.map { ["Docker-Content-Digest": $0] } ?? [:],
+                    body: emptyManifest))
+            do {
+                _ = try await client("ghcr.io").fetchManifest(
+                    repository: "org/img", tag: reference, token: "t")
+                Issue.record("accepted \(reference) claimed as \(claimed ?? "nothing")")
+            } catch PullError.manifestVerificationFailed(let expected, _) {
+                #expect(expected == refused)
+            }
+        }
+    }
+
+    @Test("the manifest digest is computed, also when the registry states none or a sha512 one")
+    func manifestDigestIsComputed() async throws {
+        let real = "sha256:" + emptyManifest.sha256String()
+        let sha512 =
+            "sha512:" + SHA512.hash(data: emptyManifest).map { String(format: "%02x", $0) }.joined()
+        for reference in ["latest", real] {
+            for claimed in [nil, real, sha512] {
+                network.set(
+                    "GET ghcr.io/v2/org/img/manifests/\(reference)",
+                    FakeReply(
+                        headers: claimed.map { ["Docker-Content-Digest": $0] } ?? [:],
+                        body: emptyManifest))
+                let (_, digest) = try await client("ghcr.io").fetchManifest(
+                    repository: "org/img", tag: reference, token: "t")
+                #expect(digest == real)
+            }
+        }
+    }
+
     @Test("a manifest request carries the registry token, also over a same-origin redirect")
     func manifestSameOriginRedirect() async throws {
+        let manifestDigest = "sha256:" + emptyManifest.sha256String()
         network.set(
             "GET ghcr.io/v2/org/img/manifests/latest",
             FakeReply(status: 307, headers: ["Location": "/v2/org/img/manifests/moved"]))
         network.set(
             "GET ghcr.io/v2/org/img/manifests/moved",
-            FakeReply(headers: ["Docker-Content-Digest": "sha256:m"], body: emptyManifest))
+            FakeReply(headers: ["Docker-Content-Digest": manifestDigest], body: emptyManifest))
         let (_, digest) = try await client("ghcr.io").fetchManifest(
             repository: "org/img", tag: "latest", token: "registry-token")
-        #expect(digest == "sha256:m")
+        #expect(digest == manifestDigest)
         #expect(
             try authorization("GET ghcr.io/v2/org/img/manifests/latest") == "Bearer registry-token")
         #expect(
@@ -312,8 +402,9 @@ final class RegistryRequestCredentialTests {
         network.set("GET storage.example.com/blob", FakeReply(body: blob))
         let target = directory.appendingPathComponent("layer")
         try await client("ghcr.io").downloadLayer(
-            repository: "org/img", digest: digest, mediaType: "application/octet-stream",
-            token: "registry-token", to: target, maxRetries: 1, progress: ProgressTracker())
+            repository: "org/img", digest: digest, size: blob.count,
+            mediaType: "application/octet-stream", token: "registry-token", to: target,
+            maxRetries: 1, progress: ProgressTracker())
         #expect(try Data(contentsOf: target) == blob)
         #expect(
             try authorization("GET ghcr.io/v2/org/img/blobs/\(digest)") == "Bearer registry-token")

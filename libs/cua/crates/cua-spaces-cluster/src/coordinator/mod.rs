@@ -489,6 +489,12 @@ struct WriteReq {
     done: tokio::sync::oneshot::Sender<Result<Vec<OpOut>, String>>,
 }
 
+impl WriteReq {
+    fn payload_bytes(&self) -> usize {
+        self.ops.iter().map(Op::payload_bytes).sum()
+    }
+}
+
 /// One host as `cua cluster status` shows it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct NodeView {
@@ -636,8 +642,8 @@ pub struct Coordinator {
     setups: Mutex<std::collections::HashSet<(String, u32)>>,
     /// One lock per session name.
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Per session: (driver job, its output size, when it last grew).
-    session_watch: Mutex<HashMap<String, (i64, u64, i64)>>,
+    /// The stall watch, per session.
+    session_watch: Mutex<HashMap<String, sessions::Watch>>,
     stop: CancellationToken,
     me: Weak<Coordinator>,
 }
@@ -651,6 +657,8 @@ const QUEUE_LOW: usize = 10_000;
 const QUEUE_HIGH: usize = 20_000;
 /// Most jobs placed per round.
 const ROUND_MAX: usize = 4096;
+/// Cancels sent at once.
+const STOPS_AT_ONCE: usize = 32;
 /// Lookups of jobs on hosts at once.
 const RECONCILE_AT_ONCE: usize = 64;
 /// How often a host is asked again whether an attempt canceled there ended.
@@ -669,6 +677,40 @@ fn self_fence_ms(says: u32, recorded: u32) -> u32 {
     }
 }
 
+/// A cancel to send to a host.
+struct Stop {
+    node: String,
+    link: Arc<dyn NodeLink>,
+    id: i64,
+    attempt: u32,
+    reason: String,
+}
+
+/// Names something is being done for, so that one slow name keeps only its
+/// own next turn waiting.
+#[derive(Clone, Default)]
+struct Busy(Arc<Mutex<HashSet<String>>>);
+
+/// Held while its name is busy.
+struct BusyName(Busy, String);
+
+impl Busy {
+    /// Marks `name` busy until the answer is dropped (`None`: it is already).
+    fn enter(&self, name: &str) -> Option<BusyName> {
+        self.0
+            .lock()
+            .expect("busy names")
+            .insert(name.to_string())
+            .then(|| BusyName(self.clone(), name.to_string()))
+    }
+}
+
+impl Drop for BusyName {
+    fn drop(&mut self) {
+        self.0.0.lock().expect("busy names").remove(&self.1);
+    }
+}
+
 /// Whether a host's record says `attempt` no longer runs there: it ended,
 /// or the host went past it. A canceled one still stopping is `running`.
 fn ended_there(j: &pb::HostJob, attempt: u32) -> bool {
@@ -677,6 +719,9 @@ fn ended_there(j: &pb::HostJob, attempt: u32) -> bool {
 
 /// Why a job its owner canceled is stopped.
 const BY_OWNER: &str = "canceled by its owner";
+/// Bytes of outputs (and bundles) one write to the pool log holds: base64
+/// twice (in its op, and sealed) keeps it under the 64 MiB the relay takes.
+const MAX_RECORD: usize = 32 << 20;
 
 fn host_job_id(cluster: &str, id: i64) -> String {
     format!("{cluster}-{id}")
@@ -1007,15 +1052,28 @@ impl Coordinator {
         if changes.is_empty() {
             return vec![];
         }
-        let n = changes.len();
-        let ops = changes
-            .into_iter()
-            .map(|change| Op::Change { change })
-            .collect();
-        match self.persist_ops(ops).await {
-            Ok(outs) => outs.iter().map(OpOut::applied).collect(),
-            Err(_) => vec![false; n],
+        let mut applied = Vec::with_capacity(changes.len());
+        let mut changes = changes.into_iter().peekable();
+        while changes.peek().is_some() {
+            // As much output as the pool log takes at once, in order.
+            let mut ops = Vec::new();
+            let mut bytes = 0;
+            while let Some(change) =
+                changes.next_if(|c| ops.is_empty() || bytes + c.output_bytes() <= MAX_RECORD)
+            {
+                bytes += change.output_bytes();
+                ops.push(Op::Change { change });
+            }
+            let n = ops.len();
+            match self.persist_ops(ops).await {
+                Ok(outs) => applied.extend(outs.iter().map(OpOut::applied)),
+                Err(e) => {
+                    tracing::warn!("{n} changes were not recorded: {e}");
+                    applied.extend(vec![false; n]);
+                }
+            }
         }
+        applied
     }
 
     /// Records `ops` (see [`Coordinator::persist`]).
@@ -1052,21 +1110,41 @@ impl Coordinator {
     }
 
     async fn writer(self: Arc<Self>, mut rx: tokio::sync::mpsc::UnboundedReceiver<WriteReq>) {
-        loop {
+        // Taken from the queue, not recorded yet.
+        let mut pending: VecDeque<WriteReq> = VecDeque::new();
+        // How many of them go one by one (together they were too large).
+        let mut alone = 0usize;
+        'groups: loop {
             // A stopped coordinator records nothing more (as if its process
             // ended): a new one owns the database.
-            let first = tokio::select! {
-                _ = self.stop.cancelled() => return,
-                r = rx.recv() => match r {
-                    Some(r) => r,
-                    None => return,
+            if self.stop.is_cancelled() {
+                return;
+            }
+            let first = match pending.pop_front() {
+                Some(r) => r,
+                None => tokio::select! {
+                    _ = self.stop.cancelled() => return,
+                    r = rx.recv() => match r {
+                        Some(r) => r,
+                        None => return,
+                    },
                 },
             };
+            let mut bytes = first.payload_bytes();
             let mut group = vec![first];
-            while group.len() < 64 {
-                match rx.try_recv() {
-                    Ok(r) => group.push(r),
-                    Err(_) => break,
+            if alone > 0 {
+                alone -= 1;
+            } else {
+                while group.len() < 64 {
+                    let Some(r) = pending.pop_front().or_else(|| rx.try_recv().ok()) else {
+                        break;
+                    };
+                    bytes += r.payload_bytes();
+                    if bytes > MAX_RECORD {
+                        pending.push_front(r);
+                        break;
+                    }
+                    group.push(r);
                 }
             }
             let all: Arc<Vec<Op>> =
@@ -1115,6 +1193,23 @@ impl Coordinator {
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(5));
                         }
+                    }
+                    Ok(Err(JournalError::TooLarge(e))) => {
+                        // Nothing was appended, and the same append never
+                        // is: find the write that is too large and answer it,
+                        // the others go on.
+                        if group.len() > 1 {
+                            alone = group.len();
+                            for r in group.into_iter().rev() {
+                                pending.push_front(r);
+                            }
+                        } else {
+                            tracing::warn!("a write too large for the pool log: {e}");
+                            for r in group {
+                                let _ = r.done.send(Err(format!("too large to record: {e}")));
+                            }
+                        }
+                        continue 'groups;
                     }
                     Ok(Err(JournalError::Unavailable(e) | JournalError::Rekey(e))) => {
                         tracing::warn!("the pool log is out of reach (retrying): {e}");
@@ -1386,8 +1481,7 @@ impl Coordinator {
     /// Tells hosts to stop jobs whose stop is recorded (job, why), a few at
     /// a time. What a host did not take is sent again with its next feed.
     async fn deliver_stops(self: Arc<Self>, stops: Vec<(i64, String)>) {
-        let gate = Arc::new(tokio::sync::Semaphore::new(32));
-        let sends: Vec<_> = {
+        let sends: Vec<Stop> = {
             let mut g = self.sched.lock().expect("sched");
             let g = &mut *g;
             stops
@@ -1396,35 +1490,98 @@ impl Coordinator {
                     let f = g.inflight.get_mut(&id)?;
                     f.stop_unheard = Some(reason.clone());
                     let link = g.nodes.get(&f.node)?.link.clone();
-                    Some((link, id, f.attempt, reason))
+                    Some(Stop {
+                        node: f.node.clone(),
+                        link,
+                        id,
+                        attempt: f.attempt,
+                        reason,
+                    })
                 })
                 .collect()
         };
+        self.send_stops(sends, |s, r| {
+            if r.is_ok()
+                && let Some(f) = self.sched.lock().expect("sched").inflight.get_mut(&s.id)
+                && f.attempt == s.attempt
+            {
+                f.stop_unheard = None;
+            }
+        })
+        .await;
+    }
+
+    /// Sends cancels, [`STOPS_AT_ONCE`] at a time, and gives `answered` what
+    /// each came to. A host that did not answer one is sent no more of them:
+    /// each would take its whole time limit.
+    async fn send_stops(
+        &self,
+        stops: Vec<Stop>,
+        mut answered: impl FnMut(&Stop, Result<pb::CancelHostJobResponse, LinkError>),
+    ) {
+        let mut silent: HashSet<String> = HashSet::new();
         let mut tasks = tokio::task::JoinSet::new();
-        for (link, id, attempt, reason) in sends {
-            let Ok(permit) = gate.clone().acquire_owned().await else {
-                break;
-            };
-            Metrics::inc(&self.metrics.fences);
-            let me = self.clone();
-            tasks.spawn(async move {
-                let r = link
-                    .cancel(pb::CancelHostJobRequest {
-                        job_id: host_job_id(&me.cluster_id, id),
-                        attempt,
-                        reason,
-                    })
-                    .await;
-                drop(permit);
-                if r.is_ok()
-                    && let Some(f) = me.sched.lock().expect("sched").inflight.get_mut(&id)
-                    && f.attempt == attempt
-                {
-                    f.stop_unheard = None;
+        let mut stops = stops.into_iter();
+        loop {
+            while tasks.len() < STOPS_AT_ONCE {
+                let Some(s) = stops.next() else { break };
+                if silent.contains(&s.node) {
+                    continue;
                 }
-            });
+                Metrics::inc(&self.metrics.fences);
+                let job_id = host_job_id(&self.cluster_id, s.id);
+                tasks.spawn(async move {
+                    let r = s
+                        .link
+                        .cancel(pb::CancelHostJobRequest {
+                            job_id,
+                            attempt: s.attempt,
+                            reason: s.reason.clone(),
+                        })
+                        .await;
+                    (s, r)
+                });
+            }
+            match tasks.join_next().await {
+                None => return,
+                Some(Err(e)) => tracing::warn!("a cancel failed: {e}"),
+                Some(Ok((s, r))) => {
+                    if matches!(r, Err(LinkError::Unreachable(_))) {
+                        silent.insert(s.node.clone());
+                    }
+                    answered(&s, r);
+                }
+            }
         }
-        while tasks.join_next().await.is_some() {}
+    }
+
+    /// Cancels attempts given up on `node` and returns the ones it says
+    /// ended: one still stopping runs.
+    async fn stop_attempts(
+        &self,
+        node: &str,
+        link: &Arc<dyn NodeLink>,
+        attempts: Vec<(i64, u32)>,
+        reason: &str,
+    ) -> Vec<(i64, u32)> {
+        let stops = attempts
+            .into_iter()
+            .map(|(id, attempt)| Stop {
+                node: node.to_string(),
+                link: link.clone(),
+                id,
+                attempt,
+                reason: reason.to_string(),
+            })
+            .collect();
+        let mut ended = Vec::new();
+        self.send_stops(stops, |s, r| {
+            if r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, s.attempt))) {
+                ended.push((s.id, s.attempt));
+            }
+        })
+        .await;
+        ended
     }
 
     // ---- dispatching ------------------------------------------------------
@@ -1524,19 +1681,36 @@ impl Coordinator {
                     k += 1;
                 }
             }
-            if !skipped.is_empty() {
+            // Neither is one canceled since it was placed in memory: its
+            // cancel found nothing on a host yet, so it ends here.
+            let mut canceled = Vec::new();
+            {
                 let mut g = self.sched.lock().expect("sched");
-                for id in &skipped {
-                    if let Some(f) = g.inflight.remove(id) {
+                for (id, _) in plan.iter().flat_map(|(_, _, jobs)| jobs) {
+                    let refused = skipped.contains(id);
+                    if !refused && !g.inflight.get(id).is_some_and(|f| f.user_cancel) {
+                        continue;
+                    }
+                    let Some(f) = g.inflight.remove(id) else {
+                        continue;
+                    };
+                    if let Some(nrt) = g.nodes.get_mut(&f.node) {
+                        nrt.pending_cpu =
+                            nrt.pending_cpu.saturating_sub(u64::from(f.spec.millicpus));
+                        nrt.pending_mem = nrt.pending_mem.saturating_sub(f.spec.memory_mb);
+                        nrt.pending_jobs = nrt.pending_jobs.saturating_sub(1);
+                    }
+                    if refused {
                         g.land(&f);
-                        if let Some(nrt) = g.nodes.get_mut(&f.node) {
-                            nrt.pending_cpu =
-                                nrt.pending_cpu.saturating_sub(u64::from(f.spec.millicpus));
-                            nrt.pending_mem = nrt.pending_mem.saturating_sub(f.spec.memory_mb);
-                            nrt.pending_jobs = nrt.pending_jobs.saturating_sub(1);
-                        }
+                    } else {
+                        skipped.insert(*id);
+                        let why = BY_OWNER.into();
+                        self.give_up(&mut g, *id, f, why, false, false, &mut canceled);
                     }
                 }
+            }
+            if !canceled.is_empty() {
+                self.finish(canceled, vec![]).await;
             }
             self.metrics.dispatched.fetch_add(
                 (n - skipped.len()) as u64,
@@ -1944,7 +2118,7 @@ impl Coordinator {
                     changes,
                 );
             }
-            _ if g.is_member(id) => {
+            _ if f.user_cancel || g.is_member(id) => {
                 let f = g.inflight.remove(&id).expect("flight");
                 self.give_up(
                     g,
@@ -2480,43 +2654,42 @@ impl Coordinator {
         if reset {
             return;
         }
-        if !stops.is_empty() {
-            self.arc().deliver_stops(stops).await;
-        }
-        // Cancel the attempts given up while it was gone, until it says
-        // each ended: one still stopping runs.
-        for (id, attempt) in fences {
-            Metrics::inc(&self.metrics.fences);
-            let r = link
-                .cancel(pb::CancelHostJobRequest {
-                    job_id: host_job_id(&self.cluster_id, id),
-                    attempt,
-                    reason: "this attempt ran elsewhere while this host was unreachable".into(),
-                })
-                .await;
-            let ended = r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, attempt)));
-            if !ended {
-                continue;
-            }
-            let removed = {
-                let mut g = self.sched.lock().expect("sched");
-                g.nodes.get_mut(node).is_some_and(|n| {
-                    let same = n.fences.get(&id) == Some(&attempt);
+        // Cancel the attempts given up while it was gone, until it says each
+        // ended. The host's next feed call, which renews its lease, waits for
+        // all of this.
+        let (_, ended) = tokio::join!(
+            self.arc().deliver_stops(stops),
+            self.stop_attempts(
+                node,
+                &link,
+                fences,
+                "this attempt ran elsewhere while this host was unreachable",
+            )
+        );
+        let done: Vec<Change> = {
+            let mut g = self.sched.lock().expect("sched");
+            let Some(n) = g.nodes.get_mut(node) else {
+                return;
+            };
+            ended
+                .into_iter()
+                .filter(|(id, attempt)| {
+                    let same = n.fences.get(id) == Some(attempt);
                     if same {
-                        n.fences.remove(&id);
+                        n.fences.remove(id);
                     }
                     same
                 })
-            };
-            if removed {
-                self.persist(vec![Change::FenceDone {
+                .map(|(id, _)| Change::FenceDone {
                     node: node.to_string(),
                     id,
-                }])
-                .await;
-                // Its gang may be placed again now.
-                self.wake.notify_one();
-            }
+                })
+                .collect()
+        };
+        if !done.is_empty() {
+            self.persist(done).await;
+            // Its gang may be placed again now.
+            self.wake.notify_one();
         }
     }
 
@@ -2881,26 +3054,26 @@ impl Coordinator {
             (rt, flights)
         };
         self.finish(changes, vec![]).await;
-        for (id, attempt) in flights {
-            let r = rt
-                .link
-                .cancel(pb::CancelHostJobRequest {
-                    job_id: host_job_id(&self.cluster_id, id),
-                    attempt,
-                    reason: "this host was removed from the cluster".into(),
+        let ended = self
+            .stop_attempts(
+                name,
+                &rt.link,
+                flights,
+                "this host was removed from the cluster",
+            )
+            .await;
+        let done: Vec<Change> = {
+            let mut g = self.sched.lock().expect("sched");
+            ended
+                .into_iter()
+                .filter(|(id, _)| g.departed.remove(id).is_some())
+                .map(|(id, _)| Change::FenceDone {
+                    node: name.to_string(),
+                    id,
                 })
-                .await;
-            if r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, attempt))) {
-                let member = self.sched.lock().expect("sched").departed.remove(&id);
-                if member.is_some() {
-                    self.persist(vec![Change::FenceDone {
-                        node: name.to_string(),
-                        id,
-                    }])
-                    .await;
-                }
-            }
-        }
+                .collect()
+        };
+        self.persist(done).await;
         self.persist_ops(vec![Op::NodeDelete {
             name: name.to_string(),
         }])
@@ -2987,6 +3160,18 @@ impl Coordinator {
     pub fn node_busy(&self, name: &str) -> bool {
         let g = self.sched.lock().expect("sched");
         g.inflight.values().any(|f| f.node == name)
+    }
+
+    /// Whether a job that may run on any machine is queued or running, or a
+    /// gang of such jobs has not ended (`local`: the machine jobs of a run on
+    /// this computer name).
+    pub(crate) fn has_shared_work(&self, local: &str) -> bool {
+        let g = self.sched.lock().expect("sched");
+        g.queued.values().any(|q| q.spec.on != local)
+            || g.inflight.values().any(|f| f.spec.on != local)
+            || g.gangs
+                .values()
+                .any(|r| r.spec.on != local && !gang::gstate::is_terminal(&r.state))
     }
 
     /// Places `run` on `host` first when it fits (see `Sched::prefer`).
@@ -3136,7 +3321,11 @@ impl Coordinator {
                 req.cpus,
                 req.memory_mb,
             ),
-            millicpus: if req.cpus == 0 { 2000 } else { req.cpus * 1000 },
+            millicpus: if req.cpus == 0 {
+                2000
+            } else {
+                req.cpus.saturating_mul(1000)
+            },
             memory_mb: if req.memory_mb == 0 {
                 4096
             } else {
@@ -3244,10 +3433,7 @@ impl Coordinator {
                         skipped: skipped.clone(),
                     });
                 }
-                Ok(_) if via_relay => {
-                    errors.push(format!("{}: created no Space on the relay", cands[i].name))
-                }
-                Ok(space) if space.direct_port > 0 => {
+                Ok(space) if !via_relay && space.direct_port > 0 => {
                     let host = direct.rsplit_once(':').map_or(direct.as_str(), |(h, _)| h);
                     return Ok(PlacedSpace {
                         node: cands[i].name.clone(),
@@ -3258,15 +3444,47 @@ impl Coordinator {
                         skipped: skipped.clone(),
                     });
                 }
-                Ok(_) => errors.push(format!("{}: created no direct port", cands[i].name)),
+                Ok(space) => {
+                    // Nobody can reach it, and another host is tried now.
+                    self.delete_copy(&cands[i].name, link, &space.local_space)
+                        .await;
+                    errors.push(format!(
+                        "{}: created {}",
+                        cands[i].name,
+                        if via_relay {
+                            "no Space on the relay"
+                        } else {
+                            "no direct port"
+                        }
+                    ));
+                }
                 Err(e) => errors.push(format!("{}: {e}", cands[i].name)),
             }
         }
         Err(CoordError::Unavailable(errors.join("; ")))
     }
+
+    /// Deletes a Space `node` just made that nothing here will know of.
+    async fn delete_copy(&self, node: &str, link: &Arc<dyn NodeLink>, space: &str) {
+        if space.is_empty() {
+            return;
+        }
+        if let Err(e) = link.delete_space(space).await {
+            tracing::warn!(%node, %space, "a Space nobody uses was not deleted: {e}");
+        }
+    }
 }
 
 fn complete(id: i64, h: &pb::HostJob, state: &str) -> Change {
+    // The result is what the job is for: what it printed gives way when all of
+    // it is more than one record holds.
+    let room = MAX_RECORD.saturating_sub(h.result.len()) / 2;
+    let printed = |b: &[u8]| {
+        if h.stdout.len() + h.stderr.len() + h.result.len() <= MAX_RECORD {
+            return b.to_vec();
+        }
+        b[b.len().saturating_sub(room)..].to_vec()
+    };
     Change::Complete {
         id,
         attempt: h.attempt,
@@ -3274,8 +3492,8 @@ fn complete(id: i64, h: &pb::HostJob, state: &str) -> Change {
         exit_code: h.exit_code,
         timed_out: h.timed_out,
         error: h.error.clone(),
-        stdout: h.stdout.clone(),
-        stderr: h.stderr.clone(),
+        stdout: printed(&h.stdout),
+        stderr: printed(&h.stderr),
         result: h.result.clone(),
         space: h.space.clone(),
         create_ms: h.create_ms,
@@ -3493,6 +3711,33 @@ mod words_tests {
 mod tests {
     use super::*;
 
+    /// Outputs of any size a host sends fit one write to the pool log, the
+    /// result whole.
+    #[test]
+    fn a_record_with_large_outputs_fits_the_pool_log() {
+        let big = |b: u8| vec![b; 16 << 20];
+        let h = pb::HostJob {
+            stdout: big(b'o'),
+            stderr: big(b'e'),
+            result: big(b'r'),
+            ..Default::default()
+        };
+        let Change::Complete {
+            stdout,
+            stderr,
+            result,
+            ..
+        } = complete(1, &h, state::SUCCEEDED)
+        else {
+            unreachable!()
+        };
+        assert_eq!(result.len(), 16 << 20);
+        assert!(!stdout.is_empty() && !stderr.is_empty());
+        // Base64 in its op, and again once sealed.
+        let wire = (stdout.len() + stderr.len() + result.len()) * 16 / 9;
+        assert!(wire < 64 << 20, "{wire}");
+    }
+
     #[test]
     fn names_are_tidy() {
         assert_eq!(sanitize_name("Mac mini (spare)"), "mac-mini--spare");
@@ -3558,13 +3803,13 @@ mod tests {
                     &Op::GangSubmit {
                         run: "g".into(),
                         now_ms: 1,
-                        gang: gang::GangSpec {
+                        gang: Box::new(gang::GangSpec {
                             min: 1,
                             max: 1,
                             retries: 1,
                             spec: spec.clone(),
                             policy: Default::default(),
-                        },
+                        }),
                     },
                 )?;
                 store::apply_op(

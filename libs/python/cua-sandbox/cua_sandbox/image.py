@@ -21,12 +21,19 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
 import shlex
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
+from cua_sandbox._download import loggable_url
+from cua_sandbox._guest_commands import check_packages, export_lines
 from cua_sandbox._paths import cua_home, patched_or
 
 logger = logging.getLogger(__name__)
@@ -84,28 +91,104 @@ _CACHED_DISK_NAMES = tuple(
 )
 
 
-def _download_image(url: str) -> str:
+#: Bump it when an entry an older version made cannot be trusted: v1 entries may
+#: have been downloaded, or redirected, over plain HTTP.
+_DOWNLOAD_CACHE_VERSION = "v2"
+#: Seconds a download may stall before it fails.
+_DOWNLOAD_TIMEOUT = 60
+
+
+def _require_https(url: str) -> None:
+    if urlsplit(url).scheme.lower() != "https":
+        raise ValueError(
+            f"Refusing to download a disk image over an insecure connection: "
+            f"{loggable_url(url)}. Use https://"
+        )
+
+
+class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuses a redirect to anything but https."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_https(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch(url: str, dest: Path) -> str:
+    """Download ``url`` to the file ``dest`` over https only, and return the
+    SHA-256 of what was received."""
+    _require_https(url)
+    digest = hashlib.sha256()
+    received = 0
+    opener = urllib.request.build_opener(_HttpsRedirects)
+    with opener.open(url, timeout=_DOWNLOAD_TIMEOUT) as response, open(dest, "wb") as out:
+        expected = response.headers.get("Content-Length")
+        while chunk := response.read(1 << 20):
+            digest.update(chunk)
+            received += len(chunk)
+            out.write(chunk)
+    if expected is not None and received != int(expected):
+        raise RuntimeError(
+            f"The download of {loggable_url(url)} ended after {received} of {expected} bytes"
+        )
+    return digest.hexdigest()
+
+
+def _checked_sha256(sha256: str) -> str:
+    value = sha256.strip().lower().removeprefix("sha256:")
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError(f"Invalid sha256 {sha256!r}: expected 64 hexadecimal digits")
+    return value
+
+
+def _require_sha256(what: str, got: str, expected: str) -> None:
+    if got != expected:
+        raise ValueError(f"{what} does not match its sha256 (expected {expected}, got {got})")
+
+
+def _download_image(url: str, sha256: Optional[str] = None) -> str:
     """Download an image URL to the local cache, extract if zipped.
 
     Returns the path of the disk in the cache (``disk.qcow2``, ``disk.raw`` or
     ``disk.iso``), admitted by its header before it gets there. Nothing in the
     path comes from the URL or the archive.
+
+    With ``sha256``, the downloaded file has to match it, and a cached disk has
+    to be the one that was verified.
     """
-    import hashlib
     import os
     import tempfile
-    import urllib.request
-    from urllib.parse import unquote, urlsplit
+    from urllib.parse import unquote
 
+    from cua_sandbox._atomic import atomic_file, sha256_file
     from cua_sandbox.disk_image import QCOW2, admit, admit_iso
     from cua_sandbox.runtime.compat import _arch_hint_from_text
 
+    _require_https(url)
     cache = _image_cache()
-    entry = cache / hashlib.sha256(url.encode()).hexdigest()
+    key = json.dumps([_DOWNLOAD_CACHE_VERSION, url, sha256])
+    entry = cache / hashlib.sha256(key.encode()).hexdigest()
+    # The digest of the disk that came out of the verified download.
+    verified = entry / "verified.sha256"
     for name in _CACHED_DISK_NAMES:
         cached = entry / name
         if cached.exists():
             admit(cached)
+            if sha256 is not None:
+                try:
+                    recorded = verified.read_text().strip()
+                except OSError as exc:
+                    raise ValueError(
+                        f"The cached disk image {cached} cannot have its sha256 verified "
+                        f"because {verified} could not be read; move it away if you need it, "
+                        f"or delete it, to download {loggable_url(url)} again"
+                    ) from exc
+                if recorded != sha256_file(cached):
+                    raise ValueError(
+                        f"The cached disk image {cached} changed after its sha256 was verified; "
+                        f"move it away if you need it, or delete it, to download "
+                        f"{loggable_url(url)} again"
+                    )
             logger.info(f"Using cached image: {cached}")
             return str(cached)
 
@@ -114,8 +197,10 @@ def _download_image(url: str) -> str:
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache, prefix="download-") as tmp:
         disk = Path(tmp) / "download"
-        logger.info(f"Downloading {url}")
-        urllib.request.urlretrieve(url, str(disk))
+        logger.info(f"Downloading {loggable_url(url)}")
+        got = _fetch(url, disk)
+        if sha256 is not None:
+            _require_sha256(loggable_url(url), got, sha256)
         if source_name.lower().endswith(".zip"):
             archive, disk = disk, Path(tmp) / "disk"
             source_name = _extract_disk(archive, disk)
@@ -124,6 +209,9 @@ def _download_image(url: str) -> str:
         arch = _arch_hint_from_text(source_name)
         target = entry / f"disk{f'-{arch}' if arch else ''}{ext}"
         entry.mkdir(parents=True, exist_ok=True)
+        if sha256 is not None:
+            with atomic_file(verified) as partial:
+                partial.write_text(sha256_file(disk))
         os.replace(disk, target)
     logger.info(f"Downloaded disk image: {target}")
     return str(target)
@@ -383,6 +471,7 @@ class Image:
         os_type: str = "windows",
         kind: str = "vm",
         agent_type: Optional[str] = None,
+        sha256: Optional[str] = None,
     ) -> Image:
         """Create an image from a local disk, ISO file, or URL.
 
@@ -390,19 +479,27 @@ class Image:
         format is read from the header, and an image that names other files
         (a backing file, VMDK, VHD, VHDX and so on) is refused; convert it with
         ``qemu-img convert -O qcow2`` first, if you trust it.
-        URLs (http/https) are downloaded automatically. A zip file has to hold
-        exactly one disk image.
+        An https URL is downloaded and cached; http, also after a redirect, is
+        refused. A zip file has to hold exactly one disk image.
         For ISOs, the runtime will create a qcow2 disk and attach the ISO
         as a CD-ROM for installation/boot.
 
         Args:
-            path: Local file path or URL (http/https).
+            path: Local file path or https URL.
             os_type: OS type hint ("linux", "windows", "macos", "android").
             kind: "vm" or "container".
             agent_type: Agent type hint (e.g. "osworld" for OSWorld Flask server).
+            sha256: The expected SHA-256 of the file at ``path`` (the archive,
+                for a zip). ``ValueError`` when it does not match.
         """
-        if path.startswith(("http://", "https://")):
-            path = _download_image(path)
+        if sha256 is not None:
+            sha256 = _checked_sha256(sha256)
+        if path.lower().startswith(("http://", "https://")):
+            path = _download_image(path, sha256)
+        elif sha256 is not None:
+            from cua_sandbox._atomic import sha256_file
+
+            _require_sha256(path, sha256_file(Path(path)), sha256)
         return cls(
             os_type=os_type,
             distro="local",
@@ -446,6 +543,12 @@ class Image:
     # ── Chainable mutations (return new Image) ───────────────────────────
 
     def _add_layer(self, layer: Dict[str, Any]) -> Image:
+        if layer.get("type") == "pwa_install" and layer.get("builder", "pwa2apk") == "pwa2apk":
+            from cua_sandbox.builder.pwa2apk import PWA2APK_COMMIT
+
+            # Layers are in the cache key, so a new pin is a new key. The commit
+            # of a deserialized layer is replaced: only the pinned one is run.
+            layer = {**layer, "pwa2apk_commit": PWA2APK_COMMIT}
         return self._with(_layers=self._layers + (layer,))
 
     def _with(self, **kwargs) -> Image:
@@ -620,37 +723,37 @@ class Image:
     def to_cloud_init(self) -> str:
         """Generate a cloud-init user-data script from the image layers.
 
-        Raises ``ValueError`` for a ``pwa_install`` layer with an unsafe manifest
-        URL or with ``builder="bubblewrap"``.
+        Raises ``ValueError`` for an unsafe environment variable name or package
+        spec, and for a ``pwa_install`` layer with an unsafe manifest URL or with
+        ``builder="bubblewrap"``.
         """
         lines = ["#!/bin/bash", "set -e"]
-        for k, v in self._env:
-            lines.append(f"export {k}={v!r}")
+        lines.extend(export_lines(self._env))
         for layer in self._layers:
             lt = layer["type"]
             if lt == "apt_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("apt", layer["packages"]))
                 lines.append(f"apt-get update && apt-get install -y {pkgs}")
             elif lt == "brew_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("brew", layer["packages"]))
                 lines.append(f"brew install {pkgs}")
             elif lt == "winget_install":
-                for pkg in layer["packages"]:
+                for pkg in check_packages("winget", layer["packages"]):
                     lines.append(
-                        f"winget install --accept-source-agreements --accept-package-agreements -e --id {pkg}"
+                        f"winget install --accept-source-agreements --accept-package-agreements -e --id {shlex.quote(pkg)}"
                     )
             elif lt == "uv_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("uv", layer["packages"]))
                 lines.append(f"uv add --directory ~/cua-server {pkgs}")
             elif lt == "choco_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("choco", layer["packages"]))
                 lines.append(f"choco install -y {pkgs}")
             elif lt == "pip_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("pip", layer["packages"]))
                 lines.append(f"pip install {pkgs}")
             elif lt == "apk_install":
-                for apk in layer["packages"]:
-                    lines.append(f"adb install {apk}")
+                for apk in check_packages("apk", layer["packages"]):
+                    lines.append(f"adb install {shlex.quote(apk)}")
             elif lt == "pwa_install":
                 from cua_sandbox.runtime._twa_manifest import validate_manifest_url
 
@@ -665,12 +768,7 @@ class Image:
                         "checking it. Use the local AndroidEmulatorRuntime, which validates "
                         "the manifest first, or builder='pwa2apk'."
                     )
-                lines.append(
-                    "# pwa2apk: WebView APK (no Chrome dependency)\n"
-                    "if [ ! -d /tmp/pwa2apk ]; then git clone https://github.com/trycua/pwa2apk.git /tmp/pwa2apk; fi\n"
-                    f"node /tmp/pwa2apk/src/cli.js {shlex.quote(manifest_url)} --output /tmp/pwa.apk\n"
-                    "adb install /tmp/pwa.apk"
-                )
+                lines.append(_pwa2apk_script(manifest_url))
             elif lt == "run":
                 lines.append(layer["command"])
         return "\n".join(lines) + "\n"
@@ -708,6 +806,34 @@ class Image:
             f"Image({self.os_type}/{self.distro}:{self.version}, "
             f"kind={self.kind}, {len(self._layers)} layers{reg})"
         )
+
+
+def _pwa2apk_script(manifest_url: str) -> str:
+    """Shell commands that build the PWA with pwa2apk at the pinned commit and
+    install it.
+
+    The checkout is a new private directory, so one that is already in /tmp is
+    never used. Gradle checks its own download against the pinned digest.
+    """
+    from cua_sandbox.builder.pwa2apk import GRADLE_SHA256, PWA2APK_COMMIT, PWA2APK_REPO
+
+    return "\n".join(
+        [
+            "# pwa2apk: WebView APK (no Chrome dependency)",
+            'pwa2apk="$(mktemp -d "${TMPDIR:-/tmp}/pwa2apk.XXXXXXXX")"',
+            'git -C "$pwa2apk" init --quiet --template=',
+            f'git -C "$pwa2apk" fetch --quiet --depth=1 {PWA2APK_REPO} {PWA2APK_COMMIT}',
+            f'git -C "$pwa2apk" checkout --quiet --detach {PWA2APK_COMMIT}',
+            f'if [ "$(git -C "$pwa2apk" rev-parse HEAD)" != {PWA2APK_COMMIT} ]; then',
+            f'  echo "pwa2apk is not at the pinned commit {PWA2APK_COMMIT}" >&2',
+            "  exit 1",
+            "fi",
+            f"printf '\\ndistributionSha256Sum=%s\\n' {GRADLE_SHA256}"
+            ' >> "$pwa2apk/template/gradle/wrapper/gradle-wrapper.properties"',
+            f'node "$pwa2apk/src/cli.js" {shlex.quote(manifest_url)} --output "$pwa2apk/pwa.apk"',
+            'adb install "$pwa2apk/pwa.apk"',
+        ]
+    )
 
 
 def registry_image(image: Image) -> Optional[str]:

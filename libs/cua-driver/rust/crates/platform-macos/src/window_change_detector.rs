@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use cua_driver_core::{
     action_record::ActionEffect,
     desktop_state::{desktop, DesktopState, Dispatch, Window},
-    os_backend::{Changes as Seen, DeliveryOutcome},
+    os::{Changes as Seen, DeliveryOutcome},
     window_observation::{window_change_timeout, MacReport},
 };
 
@@ -1083,7 +1083,7 @@ mod tests {
     /// focus-steal lease are still running (trycua/cua#4771).
     #[test]
     fn the_desktop_lane_is_free_while_the_detached_watch_runs() {
-        use cua_driver_core::tool::DesktopCall;
+        use cua_driver_core::lanes::DesktopCall;
         let _serial = lock(&TAIL_TEST_LOCK);
         KEY_FOCUS.end_detached();
         let runtime = tokio::runtime::Builder::new_current_thread()

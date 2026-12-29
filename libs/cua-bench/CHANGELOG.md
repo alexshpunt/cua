@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.4.59](https://github.com/trycua/cua/compare/bench-v0.4.58...bench-v0.4.59) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-s1:** harden command quoting, sandbox isolation, and S1 training/eval bounds ([#11094](https://github.com/trycua/cua/issues/11094)) ([7e9ed27](https://github.com/trycua/cua/commit/7e9ed27dde407e99a5e5bf51f47c1b63297d4a78))
+
+## [0.4.58](https://github.com/trycua/cua/compare/bench-v0.4.57...bench-v0.4.58) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.88 ([#11067](https://github.com/trycua/cua/issues/11067)) ([62cac05](https://github.com/trycua/cua/commit/62cac05b1a9088d02f3f1c34ecb0776010470274))
+
+## [0.4.57](https://github.com/trycua/cua/compare/bench-v0.4.56...bench-v0.4.57) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** isolate WinArena runs, grade infeasible tasks and verify downloads ([#10938](https://github.com/trycua/cua/issues/10938)) ([3ffe33b](https://github.com/trycua/cua/commit/3ffe33b70842af1851754f58ef90c4a224393693))
+
+## [0.4.56](https://github.com/trycua/cua/compare/bench-v0.4.55...bench-v0.4.56) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** verify downloads, keep tokens on their host and protect run state ([#10935](https://github.com/trycua/cua/issues/10935)) ([7f458bc](https://github.com/trycua/cua/commit/7f458bc6b8e678a679dc157c2a207660ab0f504b))
+
+## [0.4.55](https://github.com/trycua/cua/compare/bench-v0.4.54...bench-v0.4.55) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** make the trace viewer self-contained and escape trace data ([#10919](https://github.com/trycua/cua/issues/10919)) ([938a5e0](https://github.com/trycua/cua/commit/938a5e01c2dd0edf9619607e0fc8459082f70718))
+
+## [0.4.54](https://github.com/trycua/cua/compare/bench-v0.4.53...bench-v0.4.54) (2026-12-28)
+
+
+### Bug Fixes
+
+* **images:** remove the deprecated XFCE and Kasm images ([#10828](https://github.com/trycua/cua/issues/10828)) ([13837dd](https://github.com/trycua/cua/commit/13837dd7cf86d8e242e9f80d66132dd913effdec))
+
 ## [0.4.53](https://github.com/trycua/cua/compare/bench-v0.4.52...bench-v0.4.53) (2026-12-28)
 
 

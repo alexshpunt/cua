@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import platform
 import shutil
 import subprocess
@@ -41,6 +42,9 @@ if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
 
+logger = logging.getLogger(__name__)
+
+
 def _find_adb(sdk_root: Optional[str] = None) -> str:
     if sdk_root:
         for ext in (".exe", "") if platform.system().lower() == "windows" else ("",):
@@ -52,6 +56,10 @@ def _find_adb(sdk_root: Optional[str] = None) -> str:
         return found
     raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
 
+
+#: Seconds an RPC to the emulator, or an ``adb forward``, may take.
+_RPC_TIMEOUT = 30.0
+_ADB_TIMEOUT = 15.0
 
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
 
@@ -123,6 +131,7 @@ class GRPCEmulatorTransport(Transport):
         self._adb: Optional[str] = None
         self._channel: Optional[grpc.Channel] = None
         self._stub: Optional[pb2_grpc.EmulatorControllerStub] = None
+        self._forwards: List[TunnelInfo] = []
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -168,13 +177,26 @@ class GRPCEmulatorTransport(Transport):
             self._channel.close()
             self._channel = None
             self._stub = None
+        await self._close_forwards()
+
+    async def _close_forwards(self) -> None:
+        """Remove what is left of the forwards: the adb server would keep them,
+        and the device's ports reachable on this machine, after this process."""
+        for info in list(self._forwards):
+            try:
+                await self.close_tunnel(info)
+            except Exception as error:  # noqa: BLE001 - the others are still to close
+                logger.warning("Failed to remove the adb forward of port %s: %s", info.port, error)
+        self._forwards.clear()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    async def _rpc(self, fn, *args, **kwargs):
-        """Run a synchronous gRPC call in the thread executor."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
+    async def _rpc(self, fn, request):
+        """Run a synchronous gRPC call in the thread executor.
+
+        Without a deadline a hung emulator would block the thread, and the caller, forever.
+        """
+        return await asyncio.to_thread(fn, request, timeout=_RPC_TIMEOUT)
 
     async def _send_touch(self, event: pb2.TouchEvent) -> None:
         await self._rpc(self._stub.sendTouch, event)
@@ -344,13 +366,16 @@ class GRPCEmulatorTransport(Transport):
                 subprocess.run,
                 [self._adb, "-s", self._serial, "forward", "tcp:0", target],
                 capture_output=True,
+                timeout=_ADB_TIMEOUT,
                 check=False,
             ),
         )
         if result.returncode != 0:
             raise RuntimeError(f"adb forward failed: {result.stderr.decode(errors='replace')}")
         host_port = int(result.stdout.decode().strip())
-        return TunnelInfo(host="localhost", port=host_port, sandbox_port=sandbox_port)
+        info = TunnelInfo(host="localhost", port=host_port, sandbox_port=sandbox_port)
+        self._forwards.append(info)
+        return info
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
         loop = asyncio.get_event_loop()
@@ -360,6 +385,8 @@ class GRPCEmulatorTransport(Transport):
                 subprocess.run,
                 [self._adb, "-s", self._serial, "forward", "--remove", f"tcp:{info.port}"],
                 capture_output=True,
+                timeout=_ADB_TIMEOUT,
                 check=False,
             ),
         )
+        self._forwards = [i for i in self._forwards if i is not info]

@@ -292,20 +292,7 @@ pub fn write_record(kind: &str, rec: &SnapRecord) -> Result<()> {
         );
     }
     let p = d.join(format!("{}.json", rec.name));
-    let tmp = d.join(format!(".{}.json.tmp", rec.name));
-    {
-        use std::io::Write;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(rec).map_err(|e| VmmError::other(e.to_string()))?)?;
-    }
-    std::fs::rename(tmp, p)?;
+    host::write_private(&p, &serde_json::to_vec_pretty(rec)?)?;
     Ok(())
 }
 
@@ -362,34 +349,6 @@ pub fn golden_key(
     });
     let h = Sha256::digest(doc.to_string().as_bytes());
     h.iter().take(12).map(|b| format!("{b:02x}")).collect()
-}
-
-/// `n` random bytes from the OS.
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    use std::io::Read;
-    let mut b = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut b).is_ok()
-    {
-        return b;
-    }
-    // No /dev/urandom (Windows): hash the clock and a counter.
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        out.extend_from_slice(&Sha256::digest(format!("{t}:{c}:{}", std::process::id())));
-    }
-    out.truncate(n);
-    out
-}
-
-pub fn random_hex(n: usize) -> String {
-    random_bytes(n).iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The helper image: empty directories that Docker/runc mount into (so the
@@ -848,7 +807,7 @@ pub async fn give_identity(
     let script = "h=$(cat /etc/hostname 2>/dev/null) && [ -n \"$h\" ] && hostname \"$h\" 2>/dev/null; \
                   for f in /etc/machine-id /var/lib/dbus/machine-id; do \
                   [ -f \"$f\" ] && [ ! -L \"$f\" ] && printf '%s\\n' \"$1\" > \"$f\"; done; true";
-    let machine_id = random_hex(16);
+    let machine_id = host::random_hex(16)?;
     let exec = super::DockerExec {
         docker: docker.clone(),
         container: id.to_string(),
@@ -877,7 +836,7 @@ pub async fn give_identity(
             nanos: now.subsec_nanos() as i32,
         }),
         new_machine: true,
-        entropy: random_bytes(32),
+        entropy: host::random_bytes(32)?,
         labels: [("sandbox".to_string(), name.to_string())].into(),
         ..Default::default()
     };
@@ -1072,6 +1031,7 @@ impl super::ContainerRuntime {
         name: &str,
         rec: &SnapRecord,
         labels: std::collections::HashMap<String, String>,
+        kept: Option<super::egress::Kept>,
     ) -> Result<()> {
         let mut spec = rec.start_spec(name);
         spec.container_runtime = Some("runsc".into());
@@ -1083,7 +1043,7 @@ impl super::ContainerRuntime {
                 labels,
                 None,
                 Some(&rec.dir),
-                super::CreateEgress::Existing { resolv_key: None },
+                super::CreateEgress::Planned(kept),
             )
             .await?;
         Ok(())
@@ -1279,7 +1239,7 @@ impl GoldenJob {
     async fn create(&self, name: &str) -> Result<String> {
         // The golden container's token: random, used by nothing but the
         // restore that rotates it away at once.
-        let secret = random_hex(24);
+        let secret = host::random_hex(24)?;
         let mut spec = self.spec.clone();
         spec.name = name.to_string();
         spec.ports.clear();
@@ -1417,6 +1377,27 @@ impl GoldenJob {
 mod tests {
     use super::*;
 
+    #[test]
+    fn records_written_at_once_do_not_break_each_other() {
+        host::temp_home();
+        let rec: SnapRecord = serde_json::from_value(serde_json::json!({
+            "name": "written-at-once", "dir": "/d", "engine": "e", "image_id": "i",
+            "env": ["TOKEN=t"], "cpus": 1, "memory_mb": 512, "created": 1,
+        }))
+        .unwrap();
+        let kind = "written-at-once";
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_record(kind, &rec).unwrap();
+                        assert_eq!(read_record(kind, &rec.name).as_ref(), Some(&rec));
+                    }
+                });
+            }
+        });
+    }
+
     /// gVisor refuses to restore into a container whose mounts differ from the
     /// checkpoint's, so a fork must be created with the source's (the repo
     /// cache every Space gets, a Space's own mounts), and never the Space's
@@ -1424,7 +1405,7 @@ mod tests {
     #[test]
     fn a_checkpoint_remembers_the_sources_mounts_and_a_fork_gets_them() {
         let binds = vec![
-            "/home/u/.cua/job-cache/repos:/cua/repo-cache:ro".to_string(),
+            "/home/u/.cua/repo-cache:/cua/repo-cache:ro".to_string(),
             "/var/lib/cua/resolv/src.conf:/etc/resolv.conf".to_string(),
             "/data/in:/mnt/in".to_string(),
             "/data/out:/mnt/out:rw".to_string(),
@@ -1435,7 +1416,7 @@ mod tests {
             mounts,
             vec![
                 crate::Mount {
-                    host: "/home/u/.cua/job-cache/repos".into(),
+                    host: "/home/u/.cua/repo-cache".into(),
                     guest: "/cua/repo-cache".into(),
                     read_only: true
                 },

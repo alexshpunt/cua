@@ -10,7 +10,7 @@ use crate::{
 };
 use cua_driver_core::{
     action_record::{ActionEffect, ActualDelivery, EscalationKind, EvidenceKind},
-    os_backend::RefusalCode,
+    os::RefusalCode,
 };
 use std::{cell::Cell, time::Duration};
 
@@ -281,6 +281,7 @@ fn a_gate_covers_the_pointer_only_when_read_at_once_unchanged_and_visible() {
             retried,
             window: None,
             focused_window: None,
+            ax_target_exact: false,
             epoch: 12,
             windows_epoch: 4,
             facts: BackgroundTargetFacts {

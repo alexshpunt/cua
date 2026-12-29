@@ -21,7 +21,7 @@ use cua_driver_core::desktop_state::{desktop, Dispatch, Worker};
 use cua_driver_core::drag_path::DragPath;
 use cua_driver_core::{
     action_record::EscalationKind,
-    os_backend::{Drag, Refusal, RefusalCode},
+    os::{Drag, Refusal, RefusalCode},
 };
 use std::sync::Mutex;
 use std::thread::sleep;
@@ -665,7 +665,7 @@ fn stroke(
     interval: Duration,
 ) -> Result<()> {
     let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
-    let path = DragPath::new(path.at(0.0), path.at(1.0), steps);
+    let path = path.with_steps(steps);
     let dispatch = Dispatch::current();
     let held = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
     let mut last = whole(path.at(0.0));
@@ -717,7 +717,12 @@ fn touch_stroke(path: &DragPath, steps: usize) -> Result<()> {
     let send = |flags, at| unsafe {
         InjectSyntheticPointerInput(touch, &[packet(PT_TOUCH, false, flags, at)])
     };
-    let sent = stroke(send, path, steps.clamp(1, 3), Duration::from_millis(2));
+    let steps = if path.waypoints().len() > 2 {
+        steps.max(path.waypoints().len() - 1)
+    } else {
+        steps.clamp(1, 3)
+    };
+    let sent = stroke(send, path, steps, Duration::from_millis(2));
     if known {
         // The OS processes the promoted mouse messages slightly after the
         // injection, so a late move can overrun the first restore.
@@ -743,13 +748,18 @@ pub(crate) fn inject_drag(target: u64, path: &DragPath, drag: &Drag) -> Result<(
     let (x, y) = path.at(0.0);
     let behind = Behind::hold(target, (x.round() as i32, y.round() as i32), &drag.button)?;
     if !behind.barrel {
-        return touch_stroke(path, drag.steps);
+        return touch_stroke(path, drag.path.step_count());
     }
     let pen = Pen(device(PT_PEN)?);
     let send = |flags, at| unsafe {
         InjectSyntheticPointerInput(pen.0, &[packet(PT_PEN, true, flags, at)])
     };
-    stroke(send, path, drag.steps.max(8), Duration::from_millis(8))
+    stroke(
+        send,
+        path,
+        drag.path.step_count().max(8),
+        Duration::from_millis(8),
+    )
 }
 
 #[cfg(test)]

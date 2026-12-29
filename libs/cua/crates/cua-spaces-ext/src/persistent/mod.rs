@@ -99,14 +99,13 @@ where
     T: Serialize + for<'de> Deserialize<'de>,
 {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        cua_home::create_private_dir(dir)?;
     }
     cua_home::guard_write(path)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
+    let lock = cua_home::open_private(
+        &path.with_extension("lock"),
+        OpenOptions::new().create(true).truncate(false).write(true),
+    )?;
     lock.lock()?;
     let mut items: Vec<T> = read_json(path)?;
     let r = f(&mut items);
@@ -522,7 +521,7 @@ pub(crate) struct Live {
     agents: HashMap<String, Agents>,
     /// Spaces whose runs did not answer a status read, and when: not asked again for a while.
     unreachable: HashMap<String, std::time::Instant>,
-    bridges: HashMap<String, bridge::BridgeState>,
+    bridges: HashMap<String, Arc<tokio::sync::Mutex<bridge::BridgeState>>>,
     routines: Option<Arc<tokio::sync::Mutex<RoutineStore>>>,
     routines_mtime: Option<std::time::SystemTime>,
     supervising: Option<std::fs::File>,
@@ -796,6 +795,12 @@ impl Persistent {
             session_k: 0,
             extra: Default::default(),
         };
+        // A new agent starts with nothing allowed, also after an older Cua
+        // removed one of this name and left what it was allowed.
+        if !self.list()?.iter().any(|a| a.name == rec.name) {
+            self.access().forget(&rec.name)?;
+            crate::thread::grants::revoke_agent(&self.thread_store(&rec.space), &rec.name)?;
+        }
         let out = rec.clone();
         locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
             if all.iter().any(|a| a.name == rec.name) {
@@ -820,9 +825,7 @@ impl Persistent {
             if let Err(e) = self.fail_open_tasks(&rec, &format!("{name} was removed")) {
                 tracing::warn!(agent = name, "open tasks not closed: {e}");
             }
-            locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-                all.retain(|a| a.name != name)
-            })?;
+            self.forget_record(&rec)?;
             return Ok(rec);
         }
         if !rec.paused {
@@ -847,13 +850,29 @@ impl Persistent {
         {
             let mut s = store.lock().await;
             for r in s.routines_for(name) {
-                s.delete(&r.id);
+                s.delete(&r.id)?;
             }
         }
-        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-            all.retain(|a| a.name != name)
-        })?;
+        self.forget_record(&rec)?;
         Ok(rec)
+    }
+
+    /// Drops `rec`'s record, and first everything a person allowed that agent
+    /// by name: the computers it may use, its Cua Volume grants and its
+    /// standing answers. A later agent of the same name asks again. When one
+    /// cannot be taken back the record stays, so removing it can be retried.
+    pub(super) fn forget_record(&self, rec: &AgentRecord) -> Result<()> {
+        self.access().forget(&rec.name)?;
+        let me = cua_volume::Principal::Agent(rec.name.clone()).id();
+        for g in self.drive.grants().map_err(crate::drive_err)? {
+            if g.principal == me && !g.revoked {
+                self.drive.revoke(&g.id).map_err(crate::drive_err)?;
+            }
+        }
+        crate::thread::grants::revoke_agent(&self.thread_store(&rec.space), &rec.name)?;
+        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
+            all.retain(|a| a.name != rec.name)
+        })
     }
 
     /// A Space was deleted: the persistent agents that lived in it go with
@@ -931,11 +950,16 @@ impl Persistent {
                 tracing::warn!(agent = %name, "open tasks not closed: {e}");
             }
             self.release_lease(&name).await;
-            if let Ok(store) = self.routine_store().await {
-                let mut s = store.lock().await;
-                for r in s.routines_for(&name) {
-                    s.delete(&r.id);
+            match self.routine_store().await {
+                Ok(store) => {
+                    let mut s = store.lock().await;
+                    for r in s.routines_for(&name) {
+                        if let Err(e) = s.delete(&r.id) {
+                            tracing::warn!(agent = %name, "routine not removed: {e}");
+                        }
+                    }
                 }
+                Err(e) => tracing::warn!(agent = %name, "routines not removed: {e}"),
             }
             let why = format!(
                 "its Space {} was deleted; its home stays in the Cua Volume (`agent rm {name}` forgets the agent)",
@@ -2024,14 +2048,14 @@ impl Persistent {
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if let Some(store) = live.routines.clone() {
             if live.routines_mtime != mtime {
-                store.lock().await.load();
+                store.lock().await.load()?;
                 live.routines_mtime = mtime;
             }
             return Ok(store);
         }
-        std::fs::create_dir_all(&self.dir)?;
+        cua_home::create_private_dir(&self.dir)?;
         let mut store = RoutineStore::new(Box::new(FileStorage(path)));
-        store.load();
+        store.load()?;
         store.attach(Arc::new(Runner(self.clone())));
         let store = Arc::new(tokio::sync::Mutex::new(store));
         live.routines = Some(store.clone());
@@ -2063,7 +2087,7 @@ impl Persistent {
         let r = store
             .lock()
             .await
-            .create(agent, title, prompt, schedule, enabled, Utc::now());
+            .create(agent, title, prompt, schedule, enabled, Utc::now())?;
         self.after_routine_write().await;
         Ok(r)
     }
@@ -2093,7 +2117,7 @@ impl Persistent {
         if s.routine(id).is_none() {
             return Err(Error::NotFound(format!("routine {id}")));
         }
-        s.delete(id);
+        s.delete(id)?;
         drop(s);
         self.after_routine_write().await;
         Ok(())
@@ -2106,7 +2130,7 @@ impl Persistent {
         if s.routine(id).is_none() {
             return Err(Error::NotFound(format!("routine {id}")));
         }
-        s.set_enabled(id, enabled);
+        s.set_enabled(id, enabled)?;
         let r = s.routine(id).cloned().expect("present");
         drop(s);
         self.after_routine_write().await;
@@ -2256,14 +2280,13 @@ impl Persistent {
         if live.supervising.is_some() {
             return Ok(true);
         }
-        std::fs::create_dir_all(&self.dir)?;
+        cua_home::create_private_dir(&self.dir)?;
         let path = self.dir.join("supervisor.lock");
         cua_home::guard_write(&path)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+        let f = cua_home::open_private(
+            &path,
+            OpenOptions::new().create(true).truncate(false).write(true),
+        )?;
         match f.try_lock() {
             Ok(()) => {
                 live.supervising = Some(f);
@@ -2969,16 +2992,18 @@ impl Persistent {
         // The bridge first: an agent may be waiting on it mid-turn.
         let run_dir = agents.run_dir(&run);
         let server = bridge::server(&self.spaces, self.clone(), &rec, &run);
-        let mut state = self
+        // Shared, not taken out: a pass that times out here must leave what it
+        // read behind, or the next one runs the same calls again.
+        let state = self
             .live
             .lock()
             .await
             .bridges
-            .remove(&run)
-            .unwrap_or_default();
-        let bridged = bridge::pump(agents.guest(), &run_dir, &mut state, &server).await;
-        self.live.lock().await.bridges.insert(run.clone(), state);
-        report.bridged += bridged?;
+            .entry(run.clone())
+            .or_default()
+            .clone();
+        report.bridged +=
+            bridge::pump(agents.guest(), &run_dir, &mut *state.lock().await, &server).await?;
         // A durable run: ship its journal, re-drive it after a crash.
         if rec.policy.durable && !rec.relaunch && !self.tick_durable(&rec, &agents, report).await? {
             return Ok(());
@@ -3384,8 +3409,14 @@ impl RoutineRunner for Runner {
             }
         }
         // A task in the agent's Space thread, delivered at once (a busy
-        // agent skips the slot).
-        match self.0.fire_schedule(routine).await {
+        // agent skips the slot). On a task of its own: past the routine's time
+        // limit the scheduler stops waiting, but a delivery must not stop
+        // between posting the task and recording who has it.
+        let (agents, routine) = (self.0.clone(), routine.clone());
+        let fired = tokio::spawn(async move { agents.fire_schedule(&routine).await })
+            .await
+            .unwrap_or_else(|e| Err(Error::Agent(format!("the delivery stopped: {e}"))));
+        match fired {
             Ok(Ok(d)) => RoutineFiring::Started { run_id: d.run_id },
             Ok(Err(reason)) => RoutineFiring::Refused { reason },
             Err(Error::Agent(m)) if m.contains("middle of a turn") => {

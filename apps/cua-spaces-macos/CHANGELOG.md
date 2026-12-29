@@ -1,5 +1,175 @@
 # Changelog
 
+## [0.46.27](https://github.com/trycua/cua/compare/cua-spaces-v0.46.26...cua-spaces-v0.46.27) (2026-12-29)
+
+
+### Bug Fixes
+
+* **agents:** keep every message to an agent run and serve files with odd dates ([#11083](https://github.com/trycua/cua/issues/11083)) ([12455dd](https://github.com/trycua/cua/commit/12455dd2d4b153038f6c23d696b3ee37e8701d8a))
+* **cua-cli:** build command futures on the heap, not in the dispatcher's stack frame ([#11073](https://github.com/trycua/cua/issues/11073)) ([b181fad](https://github.com/trycua/cua/commit/b181fade9eac52b3645035dc56529c1f9275f0b2))
+* **cua-spaces:** keep sharing, alerts and lists true when answers are late or fail ([#11098](https://github.com/trycua/cua/issues/11098)) ([379e66e](https://github.com/trycua/cua/commit/379e66e9325c46714417a4ccfc121d9cb1e86ff7))
+* **cua:** harden CI runner pools, PCM audio bounds and provider credential storage ([#11072](https://github.com/trycua/cua/issues/11072)) ([98cdc26](https://github.com/trycua/cua/commit/98cdc2657eeebfa68ce629abb0772ff5b839b137))
+
+## [0.46.26](https://github.com/trycua/cua/compare/cua-spaces-v0.46.25...cua-spaces-v0.46.26) (2026-12-29)
+
+
+### Bug Fixes
+
+* **agents:** harden agent runs, setup, chat listing and push delivery ([#11050](https://github.com/trycua/cua/issues/11050)) ([4052f3a](https://github.com/trycua/cua/commit/4052f3a73a397e81c07b0f36aadf261be2b5e053))
+* **cua-auth:** never follow redirects with account credentials ([#11062](https://github.com/trycua/cua/issues/11062)) ([f08f238](https://github.com/trycua/cua/commit/f08f23848fb72b2678cb5c960520feb485fec4e6))
+* **cua-cli,cua-compat:** stop two tests that failed now and then on busy Linux runners ([#11060](https://github.com/trycua/cua/issues/11060)) ([f5c2f55](https://github.com/trycua/cua/commit/f5c2f559919075d0648fd3fb87a5bcfc1a0dacfc))
+* **cua-cli:** keep sandbox commands off one giant stack frame, end port test race ([#11063](https://github.com/trycua/cua/issues/11063)) ([361aa2d](https://github.com/trycua/cua/commit/361aa2d6e7a43999f20ee627469ed4995fe02fd8))
+* **cua-keyvault,cua-auth:** keep saved files, device keys, sign-outs and long lists intact ([#11043](https://github.com/trycua/cua/issues/11043)) ([6075152](https://github.com/trycua/cua/commit/607515289b7374cc432fab2a3d692288521ffc49))
+* **cua-mesh,cua-share,cua-daemon-core:** end stale shares and access, bound what peers and agents can hold ([#11048](https://github.com/trycua/cua/issues/11048)) ([aa4c7b7](https://github.com/trycua/cua/commit/aa4c7b737b7b4efc3bbd795c0de0b17c14b161c1))
+* **cua-spaces,cua-keyvault:** refuse endless Space lifetimes and carry teleport choices through the Keyvault ([#11061](https://github.com/trycua/cua/issues/11061)) ([fcc0e38](https://github.com/trycua/cua/commit/fcc0e38545cc6d88423272b5cff2c06cbc76227d))
+* **cua-spacesd-server,cua-spaces:** free ended teleport uploads at once and never hold up the Space list for team names ([#11045](https://github.com/trycua/cua/issues/11045)) ([33b721e](https://github.com/trycua/cua/commit/33b721e14291e00ce4483a14787371b797219205))
+* **cua-spacesd:** keep shared files, held input and doctor cleanup safe ([#11065](https://github.com/trycua/cua/issues/11065)) ([42eea96](https://github.com/trycua/cua/commit/42eea96cfaa08e95b9cfe5dec32c65cbb6685e36))
+* **cua-spaces:** enforce agent permissions and keep telemetry on exit ([#11057](https://github.com/trycua/cua/issues/11057)) ([34b6968](https://github.com/trycua/cua/commit/34b6968264c9d7a5e9a55038c00df715b2ec2cf7))
+* **cua-vmm,cua-repo-cache,cua-host:** bound waits, disk use and logs, and escape ids ([#11058](https://github.com/trycua/cua/issues/11058)) ([aa9e875](https://github.com/trycua/cua/commit/aa9e87532932554811ed23771bfc57f492fbbb7b))
+* **cua:** harden sandbox lifetimes, state files, addresses and teleport ([#11051](https://github.com/trycua/cua/issues/11051)) ([8483b03](https://github.com/trycua/cua/commit/8483b03543a3876582c8cd99245074aaee6b9643))
+* **cua:** harden the media transport, client and viewer ([#11052](https://github.com/trycua/cua/issues/11052)) ([50d62c5](https://github.com/trycua/cua/commit/50d62c58721c9770e29e1be6f5b90f9d020380ea))
+* **cua:** keep hosts, sessions and process input working through faults ([#11054](https://github.com/trycua/cua/issues/11054)) ([b5abefc](https://github.com/trycua/cua/commit/b5abefcd63f6aa983cff60a6c6076fd132ea4dc2))
+* harden cua-spaces-cli and cua-logging against data loss, leaks and hangs ([#11066](https://github.com/trycua/cua/issues/11066)) ([b0e8c82](https://github.com/trycua/cua/commit/b0e8c829f0fdb2b0535cbbe7db516024cbf8a620))
+* harden cua-volume, cua-teleport and cua-byoc against data loss, leaks and orphans ([#11049](https://github.com/trycua/cua/issues/11049)) ([2f8b6a2](https://github.com/trycua/cua/commit/2f8b6a2dbfaa141a941a51bdff6ee31629f6a4c7))
+* **transcript:** make the Rust and Swift renderers follow the terminal in five cases ([#11044](https://github.com/trycua/cua/issues/11044)) ([58d79cd](https://github.com/trycua/cua/commit/58d79cde49e2363694ddcbc084b55c662ebb3c45))
+
+## [0.46.25](https://github.com/trycua/cua/compare/cua-spaces-v0.46.24...cua-spaces-v0.46.25) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-compat,cua-connections:** keep keys apart and state whole in the E2B, Daytona and Modal gateway ([#11026](https://github.com/trycua/cua/issues/11026)) ([af1a749](https://github.com/trycua/cua/commit/af1a74954d48daa8b1295b2e12b677513e487292))
+* **cua-host,cua-telemetry,cua-crash,cua-icon-cache:** keep credentials, opt-outs and other processes safe ([#11018](https://github.com/trycua/cua/issues/11018)) ([0b9adbe](https://github.com/trycua/cua/commit/0b9adbe7ff60059c3b9aee42b748f226cecebe14))
+* **cua-netgw:** bound what a guest can use, apply changes to open connections and end cleanly ([#11037](https://github.com/trycua/cua/issues/11037)) ([9bc038f](https://github.com/trycua/cua/commit/9bc038fb075312c06761fde029e3e3a64635c5e4))
+* **cua-spaces-macos,spaces-sdk-swift:** keep accounts, streams, teleports and subprocesses from acting on stale state ([#11019](https://github.com/trycua/cua/issues/11019)) ([820f69c](https://github.com/trycua/cua/commit/820f69c530dc33179e0a25c87d3e812c2d99deb2))
+* harden the microVM init, transcript renderer and spacesd doctor ([#11025](https://github.com/trycua/cua/issues/11025)) ([87e6cbc](https://github.com/trycua/cua/commit/87e6cbc5bcbc9409e2e623dca223a4473426facf))
+
+## [0.46.24](https://github.com/trycua/cua/compare/cua-spaces-v0.46.23...cua-spaces-v0.46.24) (2026-12-28)
+
+
+### Bug Fixes
+
+* **agents:** harden agent setup, chat history and agent runs ([#11008](https://github.com/trycua/cua/issues/11008)) ([1ab9dbb](https://github.com/trycua/cua/commit/1ab9dbbcf0f0396c48a8c84b23c4a5a517c12cfd))
+* **cluster:** keep cancels, results and credentials safe in the job runner and pool coordinator ([#11007](https://github.com/trycua/cua/issues/11007)) ([988e5e5](https://github.com/trycua/cua/commit/988e5e5a06ce49791551cc1656c3b5b646f23631))
+* **cua-auth:** keep tokens and machine keys safe from hostile answers and races ([#10985](https://github.com/trycua/cua/issues/10985)) ([88d9fa2](https://github.com/trycua/cua/commit/88d9fa2e1b5b468b58e7478224184ba6bf42466b))
+* **cua-daemon:** keep child budgets, VM records and local sockets safe from hostile input and races ([#11001](https://github.com/trycua/cua/issues/11001)) ([b9d8d90](https://github.com/trycua/cua/commit/b9d8d90f5ad62e67b4f8a5176c747ecf58424823))
+* **cua-hotspot:** keep one connection from holding up or exhausting the peer ([#10981](https://github.com/trycua/cua/issues/10981)) ([fd85bfe](https://github.com/trycua/cua/commit/fd85bfe376ab9f6e66393785df569aa9f8f254dc))
+* **cua-keyvault, cua-home:** close gaps in Keyvault consent, storage and site grouping ([#10990](https://github.com/trycua/cua/issues/10990)) ([f9a73d3](https://github.com/trycua/cua/commit/f9a73d37cdc5879171fdd1c0bf106f8fce21b672))
+* **cua-mesh,cua-byoc:** harden peers, cloud share rules and stored state ([#11002](https://github.com/trycua/cua/issues/11002)) ([2167711](https://github.com/trycua/cua/commit/2167711fa85326c8598cbb360e696a45eafc25a5))
+* **cua-spaces-app-core:** gate teleport confirm on site list, pin approvals and redact secrets ([#11004](https://github.com/trycua/cua/issues/11004)) ([d28ffbb](https://github.com/trycua/cua/commit/d28ffbba9f07e08e8f11c30b26b20aff3c11c187))
+* **cua-spaces, cua-sdk:** bound what a Space can cost this host and keep keys out of logs and redirects ([#11009](https://github.com/trycua/cua/issues/11009)) ([d202e34](https://github.com/trycua/cua/commit/d202e34cf06ed3f19e3882e677be3bac4c57f06e))
+* **cua-spaces:** bound and check what a Space or a browser profile hands us ([#10992](https://github.com/trycua/cua/issues/10992)) ([f98ce18](https://github.com/trycua/cua/commit/f98ce18a83386a8db97f551eca821c504f2b7fc5))
+* **cua-spaces:** drop answers that arrive too late and wait for people ([#11011](https://github.com/trycua/cua/issues/11011)) ([01358d3](https://github.com/trycua/cua/commit/01358d3a5d3e583b98379666fd913f8f13f24c17))
+* **cua-viewer:** recover from stalled servers and bound media input ([#10994](https://github.com/trycua/cua/issues/10994)) ([5292436](https://github.com/trycua/cua/commit/529243667397abaec5f178035920cc041aed98c6))
+* **cua-vmm, cua-sandbox-core:** bound guest and network input, close proxies fully, keep tokens local ([#11005](https://github.com/trycua/cua/issues/11005)) ([40cd540](https://github.com/trycua/cua/commit/40cd540eb7e0c819f50c9bb862fb93f66795204b))
+* **cua-volume,cua-share:** harden share lifetimes, key compare, sync and replication ([#10996](https://github.com/trycua/cua/issues/10996)) ([4b25e9d](https://github.com/trycua/cua/commit/4b25e9dc123ecf122762ffe450d678a230b3627f))
+* **cua:** bound media, push and repo cache input from remote hosts ([#11012](https://github.com/trycua/cua/issues/11012)) ([b899d18](https://github.com/trycua/cua/commit/b899d1872e214a99f082274049f670adc7a3bfdc))
+* **cua:** bound Space responses in cua-spacesd-client and html5 viewer ([#10998](https://github.com/trycua/cua/issues/10998)) ([d634f93](https://github.com/trycua/cua/commit/d634f93eeb4337328d45f21f89e4447bf2db051f))
+* **teleport:** keep session secrets private while they are captured and sent ([#10986](https://github.com/trycua/cua/issues/10986)) ([39124b7](https://github.com/trycua/cua/commit/39124b7f792fdeede7d92398eac6152795eb24cf))
+
+## [0.46.23](https://github.com/trycua/cua/compare/cua-spaces-v0.46.22...cua-spaces-v0.46.23) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-keyvault:** keep power cuts from locking the vault and refuse unreadable rollback counters ([#10959](https://github.com/trycua/cua/issues/10959)) ([d1ed3cb](https://github.com/trycua/cua/commit/d1ed3cbe1c04be3c286ceb3b831f7aaa87dc32f2))
+* **cua-spaces:** ask before every delete, let the user time updates and keep agents apart ([#10941](https://github.com/trycua/cua/issues/10941)) ([e1cd0ce](https://github.com/trycua/cua/commit/e1cd0ce91584baf04f56c28f3f04be8e1dc398e6))
+* **cua-spacesd:** open private and team shares for people with non-ASCII names ([#10965](https://github.com/trycua/cua/issues/10965)) ([9180791](https://github.com/trycua/cua/commit/918079137b49707727cb9dd8cc19f2084c8426e0))
+* **cua-spaces:** keep shell profiles and saved settings, confirm shares and cancel closed joins ([#10947](https://github.com/trycua/cua/issues/10947)) ([4130d32](https://github.com/trycua/cua/commit/4130d327ada9255a38536fa7b06a37f7125347cd))
+* **cua-vmm:** identify VM processes, lock state changes and survive interrupted checkpoints ([#10942](https://github.com/trycua/cua/issues/10942)) ([c1a9985](https://github.com/trycua/cua/commit/c1a9985e2ddfd58b8b90c6bb4b3dc40c58a0b151))
+* **cua-vmm:** keep VM admission sums from wrapping and check WHPX setup by code ([#10952](https://github.com/trycua/cua/issues/10952)) ([78676f6](https://github.com/trycua/cua/commit/78676f699feff0a6c8663adaa2356c4c9d61e4b4))
+* **spaces-macos:** bundle cua 0.36.8 in Cua Spaces ([#10951](https://github.com/trycua/cua/issues/10951)) ([bad816c](https://github.com/trycua/cua/commit/bad816c62c8a8ae861fcce16984b6648a7c261b3))
+
+## [0.46.22](https://github.com/trycua/cua/compare/cua-spaces-v0.46.21...cua-spaces-v0.46.22) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-auth:** drop outdated staged keychain copies on every write ([#10934](https://github.com/trycua/cua/issues/10934)) ([c20ddc7](https://github.com/trycua/cua/commit/c20ddc7c08f8856a20e2654fa6921d01129999cd))
+* **cua-vmm:** keep container egress rules, files and secrets apart and safe ([#10927](https://github.com/trycua/cua/issues/10927)) ([9874a1e](https://github.com/trycua/cua/commit/9874a1ee78fb01db26fd6e3f29c28ba499493c8b))
+
+## [0.46.21](https://github.com/trycua/cua/compare/cua-spaces-v0.46.20...cua-spaces-v0.46.21) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-agent-setup:** lock the setup state and swap skills in whole ([#10913](https://github.com/trycua/cua/issues/10913)) ([01484bd](https://github.com/trycua/cua/commit/01484bdc3d1867cdd111e6dbb2a245e368fa12f0))
+* **cua-keyvault:** bound Windows peer checks and keep no items from a refused approval ([#10914](https://github.com/trycua/cua/issues/10914)) ([995d280](https://github.com/trycua/cua/commit/995d2803d930ed0d51c02caa91412874411c0237))
+* **cua-netgw:** judge reverse DNS by the rules, follow the host's name servers and bound the event log ([#10917](https://github.com/trycua/cua/issues/10917)) ([d35b565](https://github.com/trycua/cua/commit/d35b56596d9d0320bb63ee40fef388bf8ff5662c))
+* **cua-teleport:** bound bundles and uploads, and clean up staged sessions ([#10915](https://github.com/trycua/cua/issues/10915)) ([518091e](https://github.com/trycua/cua/commit/518091ec2c45e8c48a0dad23ec66fe3e53d2d568))
+* **cua-vmm:** bound microVM output, publish images atomically and harden checkpoints ([#10908](https://github.com/trycua/cua/issues/10908)) ([e692855](https://github.com/trycua/cua/commit/e6928556a2dbec60e379673ec63e613c088ce608))
+* **cua-volume:** keep versions in the store, audit events visible and scanned copies exact ([#10916](https://github.com/trycua/cua/issues/10916)) ([b447726](https://github.com/trycua/cua/commit/b44772687115bdd9eccc94fa5eb24c56934d6e37))
+* **cua:** keep provider tokens from web pages and local forwards alive ([#10907](https://github.com/trycua/cua/issues/10907)) ([97534bb](https://github.com/trycua/cua/commit/97534bb166f0735be36334857a8d38ccf8729bc7))
+* **daemon:** scope env credentials, keep encoded paths and bound MCP sessions ([#10891](https://github.com/trycua/cua/issues/10891)) ([7f9460a](https://github.com/trycua/cua/commit/7f9460ae85f4dcef3ddd26571105baed6193a807))
+* **lume:** keep pulled images on NAT and verify manifest digests ([#10905](https://github.com/trycua/cua/issues/10905)) ([d1d0521](https://github.com/trycua/cua/commit/d1d0521bccab89d0bdac259425e5d37e733724b1))
+
+## [0.46.20](https://github.com/trycua/cua/compare/cua-spaces-v0.46.19...cua-spaces-v0.46.20) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-auth:** keep sign-out and account switches from being undone ([#10899](https://github.com/trycua/cua/issues/10899)) ([d6a5123](https://github.com/trycua/cua/commit/d6a5123fb73c6eb791e74caa8e7fa19a28c855e6))
+* **cua-cli:** confirm AWS host teardown and keep the captioning key off argv ([#10885](https://github.com/trycua/cua/issues/10885)) ([4b9e058](https://github.com/trycua/cua/commit/4b9e0583a15e83a24357357cc03155fcae0d6085))
+* **cua-compat:** pin tsx and the Modal client runtime to locked hashes ([#10890](https://github.com/trycua/cua/issues/10890)) ([4e95e99](https://github.com/trycua/cua/commit/4e95e9960d8307a71fa80ce154c0aa3daca0c1e3))
+* **cua-netgw:** make allowed names work under none, recheck dials and cap flows ([#10896](https://github.com/trycua/cua/issues/10896)) ([6b9b9d4](https://github.com/trycua/cua/commit/6b9b9d4df06ab3c565018aeff6742e851b3cd323))
+* **cua-repo-cache:** keep the repo cache read-only and apart from job caches ([#10882](https://github.com/trycua/cua/issues/10882)) ([f606d05](https://github.com/trycua/cua/commit/f606d053e96049c3f6bd264fbe8cbf04d5d677c1))
+* **cua-spaces-web:** read Markdown in linear time and keep local data per account ([#10906](https://github.com/trycua/cua/issues/10906)) ([938efb2](https://github.com/trycua/cua/commit/938efb2f9284af7754e22ea5c706eade161bcebd))
+* **cua-vmm:** pin the SSH host key of the Hyper-V runtime VM ([#10898](https://github.com/trycua/cua/issues/10898)) ([5a93df0](https://github.com/trycua/cua/commit/5a93df019961964fe4c13b0be6969e2d396388c8))
+* **cua-vmm:** verify who serves the Windows engine pipe and cap dockerd.log ([#10902](https://github.com/trycua/cua/issues/10902)) ([8eeb261](https://github.com/trycua/cua/commit/8eeb2612100091bc714c9cf92549a77b93dd995f))
+* **cua:** never delete QEMU disk layers a VM may still need ([#10894](https://github.com/trycua/cua/issues/10894)) ([5850612](https://github.com/trycua/cua/commit/5850612f8c3ee4379161f4c646c53a7c7aadd639))
+* **cua:** verify downloaded tools against pinned SHA-256 digests ([#10886](https://github.com/trycua/cua/issues/10886)) ([38eedc1](https://github.com/trycua/cua/commit/38eedc11aeeb2b870ff61cf58d74f39b6cf59aaf))
+* **cua:** verify the host service, gVisor, Lume and CI installs against pinned identities ([#10887](https://github.com/trycua/cua/issues/10887)) ([c3195c3](https://github.com/trycua/cua/commit/c3195c3a26f2623a7849e0ab8f87fc22c7384488))
+
+## [0.46.19](https://github.com/trycua/cua/compare/cua-spaces-v0.46.18...cua-spaces-v0.46.19) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-spaces,cua-daemon-core,cua-share:** tighten viewer proxy, exit, share and snapshot source checks ([#10879](https://github.com/trycua/cua/issues/10879)) ([f362b15](https://github.com/trycua/cua/commit/f362b15dcd58ad58f32fdbcc2970eefd7bdbb19d))
+
+## [0.46.18](https://github.com/trycua/cua/compare/cua-spaces-v0.46.17...cua-spaces-v0.46.18) (2026-12-28)
+
+
+### Bug Fixes
+
+* **spaces:** harden desktop links, page policy and the TypeScript HTTP transport ([#10875](https://github.com/trycua/cua/issues/10875)) ([a8329ac](https://github.com/trycua/cua/commit/a8329acc0a08aff051e932fd7ef373b036466c17))
+
+## [0.46.17](https://github.com/trycua/cua/compare/cua-spaces-v0.46.16...cua-spaces-v0.46.17) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-cli,cua-spacesd-client:** stop the trajectory viewer without killing by pid, keep downloads private ([#10862](https://github.com/trycua/cua/issues/10862)) ([8fc9dd2](https://github.com/trycua/cua/commit/8fc9dd2896f78c14663fbc4e4b0335289dc5c411))
+* **cua-compat:** isolate builds, storage and credentials between gateway users ([#10873](https://github.com/trycua/cua/issues/10873)) ([b82e967](https://github.com/trycua/cua/commit/b82e967b9c1ee58b3b67783ee9150b16ad141241))
+* **cua-spaces:** keep every saved routine and never fire one twice ([#10847](https://github.com/trycua/cua/issues/10847)) ([2616b99](https://github.com/trycua/cua/commit/2616b995e7c3800eeb5e7600425c2dc08f9ef854))
+* **cua-spaces:** send only approved teleport items and open them where they landed ([#10857](https://github.com/trycua/cua/issues/10857)) ([a82c0c2](https://github.com/trycua/cua/commit/a82c0c2c4a5d02bf5c4a560000a0069b14150373))
+* **cua:** delete the Space when a thread fails to start, and ask before an unencrypted teleport ([#10855](https://github.com/trycua/cua/issues/10855)) ([08e85a0](https://github.com/trycua/cua/commit/08e85a0dd2776193917ae55ff038dd089f0e61ab))
+* **cua:** enforce sealed delivery for request_site_login and harden TOFU pin validation ([#10819](https://github.com/trycua/cua/issues/10819)) ([4730a08](https://github.com/trycua/cua/commit/4730a08ecfe8fdae618d2f5be54a40e96930942c))
+* **cua:** keep shared-host jobs apart from the host's owner and each other ([#10856](https://github.com/trycua/cua/issues/10856)) ([244e949](https://github.com/trycua/cua/commit/244e9495eed235e59786319974d82562091cbed3))
+* **daemon:** scope service credentials and contain redirects ([#10864](https://github.com/trycua/cua/issues/10864)) ([ba73a43](https://github.com/trycua/cua/commit/ba73a43243cd39c331e3f0ee47f3f2d004d30bdc))
+* **pi-durable:** isolate Spaces per log, enforce epoch fencing, and harden recovery ([#10851](https://github.com/trycua/cua/issues/10851)) ([35a1339](https://github.com/trycua/cua/commit/35a1339ec0f90d91dc8595385fa64fba37eba5d8))
+
+## [0.46.16](https://github.com/trycua/cua/compare/cua-spaces-v0.46.15...cua-spaces-v0.46.16) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-agent-setup:** verify config backups before trusting them ([#10816](https://github.com/trycua/cua/issues/10816)) ([9a09d83](https://github.com/trycua/cua/commit/9a09d83dc4961ce2fedeaab3490e5e8f462a9e2e))
+* **cua-cli:** authenticate the cua skills record WebSocket ([#10827](https://github.com/trycua/cua/issues/10827)) ([300f009](https://github.com/trycua/cua/commit/300f00945e11ee5fa1837e27a0fa2441fda5bf47))
+* **cua-cli:** reconnect sb port-forward when the daemon stops or restarts ([#10826](https://github.com/trycua/cua/issues/10826)) ([30b1d6f](https://github.com/trycua/cua/commit/30b1d6fd99945b90a313d82ae39b685e331faf4b)), closes [#10727](https://github.com/trycua/cua/issues/10727)
+* **cua-cli:** require Host, Origin, and token validation for local trajectory viewer server ([#10821](https://github.com/trycua/cua/issues/10821)) ([2b391a4](https://github.com/trycua/cua/commit/2b391a45e69bf58b86a8dadf7fba0186a4f946e0))
+* **cua-keyvault:** check the passphrase for real when it stands in for the owner ([#10824](https://github.com/trycua/cua/issues/10824)) ([f87a27e](https://github.com/trycua/cua/commit/f87a27e025190efdbf44e54f2e1f87d35a8cd221))
+* **cua-spaces:** enforce caller isolation on shared-host Space creation, images, forks, cancels, and trees ([#10764](https://github.com/trycua/cua/issues/10764)) ([88fdfd1](https://github.com/trycua/cua/commit/88fdfd1a2dd160758d779220f0da180b832fc54d))
+* **cua-vmm:** never delete the Windows Linux runtime's disk during setup ([#10829](https://github.com/trycua/cua/issues/10829)) ([56fbf4d](https://github.com/trycua/cua/commit/56fbf4dd9e4facf9ae2d7c27ac6dbc5c61147791))
+* **cua-volume:** authenticate local mounts and enforce atomic rename flags ([#10801](https://github.com/trycua/cua/issues/10801)) ([d67ef0c](https://github.com/trycua/cua/commit/d67ef0c1422c4cff7fb1daedf6f8f6430f95313a))
+* **lume:** require bearer auth on HTTP server and move daemon logs to private user directories ([#10796](https://github.com/trycua/cua/issues/10796)) ([f8189f9](https://github.com/trycua/cua/commit/f8189f949942bb3990f4668c1a326484d96cfce6))
+* **sandbox:** preserve machine identity across Space restarts ([#10820](https://github.com/trycua/cua/issues/10820)) ([689fe07](https://github.com/trycua/cua/commit/689fe077a480c9a7d40cf1ec96670d0329a05015)), closes [#10781](https://github.com/trycua/cua/issues/10781)
+* **spaces-macos:** bundle cua 0.36.7 in Cua Spaces ([#10812](https://github.com/trycua/cua/issues/10812)) ([6ba4e58](https://github.com/trycua/cua/commit/6ba4e580b4b48cba1ff3f4491f20de9226423e8b))
+* **spaces-macos:** preserve local volume data on uninstall and verify cua-spacesd Developer ID signature ([#10818](https://github.com/trycua/cua/issues/10818)) ([2eefbe4](https://github.com/trycua/cua/commit/2eefbe454db8ce907bd9d115d8bab80de4f2a45f))
+* **spaces:** lock and atomically write agent-home grants.json across Desktop and macOS apps ([#10810](https://github.com/trycua/cua/issues/10810)) ([b7672ac](https://github.com/trycua/cua/commit/b7672ace8443c47fc340066440d3766064b055da))
+* **spaces:** restrict cloud budget changes to the local user ([#10797](https://github.com/trycua/cua/issues/10797)) ([64a0a2f](https://github.com/trycua/cua/commit/64a0a2f9968bf137b97840a28ead22c0e151f8a6))
+* **spaces:** sync local clipboard before forwarding paste in app viewers ([#10834](https://github.com/trycua/cua/issues/10834)) ([a6ed7fa](https://github.com/trycua/cua/commit/a6ed7fa06c7d8badcd3433d66b1b99bbc31d16f6)), closes [#10800](https://github.com/trycua/cua/issues/10800)
+
 ## [0.46.15](https://github.com/trycua/cua/compare/cua-spaces-v0.46.14...cua-spaces-v0.46.15) (2026-12-28)
 
 

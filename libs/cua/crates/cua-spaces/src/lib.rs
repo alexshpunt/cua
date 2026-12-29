@@ -60,6 +60,7 @@
 pub mod app_icon;
 /// A hash-chained audit log (the share audit).
 pub mod audit;
+mod bounded;
 pub mod build;
 pub mod child_creates;
 pub mod children;
@@ -190,7 +191,8 @@ pub use relay::{RelayAccount, RelayMachine};
 pub use route::{ChannelRoute, Transport};
 pub use sharing::{BulkResult, SpaceSharing, TeamShare};
 pub use space::{
-    SPACESD_FEATURE, ServiceSource, Space, SpaceInfo, SpacePower, SpaceResize, SpaceService,
+    IssueEndpoint, SPACESD_FEATURE, ServiceSource, Space, SpaceInfo, SpacePower, SpaceResize,
+    SpaceService,
 };
 pub use spaces::{
     CreatePhase, CreateProgress, DEFAULT_PROBE_TIMEOUT, PendingSpace, ProgressSink,

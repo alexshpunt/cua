@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::acl::{self, Context, Grant, Mode, Principal};
 use crate::audit::AuditLog;
-use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo};
+use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo, has_version_id};
 use crate::fs::FsBackend;
 use crate::path::{self, Area};
 use crate::{Error, Result, new_id, now_ms, scan};
@@ -235,14 +235,9 @@ impl Drive {
             };
             let dst = format!("{new}{rel}");
             let internal = is_internal(rel);
-            if b.head(&dst).await?.is_some() {
+            let Some(meta) = move_to_free_name(b.as_ref(), &m.key, &dst).await? else {
                 continue;
-            }
-            let meta = b.copy(&m.key, &dst).await?;
-            match b.delete(&m.key, Condition::None).await {
-                Ok(()) | Err(Error::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
+            };
             self.notify(Change::Put(meta));
             self.notify(Change::Delete(m.key));
             if !internal {
@@ -281,8 +276,8 @@ impl Drive {
         T: Serialize + for<'de> Deserialize<'de>,
     {
         let path = self.inner.state.join(file);
-        fs::create_dir_all(&self.inner.state)?;
         cua_home::guard_write(&path)?;
+        crate::create_private_dir(&self.inner.state)?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -321,6 +316,18 @@ impl Drive {
         expires_ms: Option<u64>,
         note: &str,
     ) -> Result<Grant> {
+        let (who, key) = self.confirm_grant(principal, prefix, mode, expires_ms)?;
+        self.store_grant(who, key, mode, expires_ms, note)
+    }
+
+    /// Asks the user, who is there, for a grant. Nothing is granted yet.
+    fn confirm_grant(
+        &self,
+        principal: &str,
+        prefix: &str,
+        mode: Mode,
+        expires_ms: Option<u64>,
+    ) -> Result<(Principal, String)> {
         let (who, key) = acl::validate_grant(principal, prefix, mode)?;
         let reason = format!(
             "Let {} {} {}{}",
@@ -345,7 +352,7 @@ impl Drive {
             .presence
             .confirm(&reason)
             .map_err(Error::NotConfirmed)?;
-        self.store_grant(who, key, mode, expires_ms, note)
+        Ok((who, key))
     }
 
     /// A grant the daemon makes by itself while it moves an existing Space
@@ -485,23 +492,22 @@ impl Drive {
         Ok(req)
     }
 
-    /// Approves a request (the user, with presence): it becomes a grant.
+    /// Approves a request (the user, with presence): it becomes a grant. One
+    /// that was declined or approved while the user was asked does not.
     pub fn approve(&self, request_id: &str, expires_ms: Option<u64>) -> Result<Grant> {
         let req = self
             .requests()?
             .into_iter()
             .find(|r| r.id == request_id)
             .ok_or_else(|| Error::NotFound(format!("request {request_id}")))?;
-        let g = self.grant(
-            &req.principal,
-            &req.prefix,
-            req.mode,
-            expires_ms,
-            &req.reason,
-        )?;
-        self.with_json::<AccessRequest, _>("requests.json", |all| {
-            all.retain(|r| r.id != request_id);
-            Ok(())
+        let (who, key) = self.confirm_grant(&req.principal, &req.prefix, req.mode, expires_ms)?;
+        let g = self.with_json::<AccessRequest, _>("requests.json", |all| {
+            let i = all
+                .iter()
+                .position(|r| r.id == request_id)
+                .ok_or_else(|| Error::NotFound(format!("request {request_id}")))?;
+            all.remove(i);
+            self.store_grant(who, key, req.mode, expires_ms, &req.reason)
         })?;
         self.log(
             "user",
@@ -540,6 +546,39 @@ impl Drive {
     }
 }
 
+/// Moves `key` to `dst` unless something is there, following a write that
+/// lands on `key` meanwhile. `None`: `dst` is taken, or `key` is gone.
+async fn move_to_free_name(b: &dyn Backend, key: &str, dst: &str) -> Result<Option<ObjectMeta>> {
+    const TRIES: usize = 16;
+    let mut copied: Option<ObjectMeta> = None;
+    for _ in 0..TRIES {
+        let Some(src) = b.head(key).await? else {
+            return Ok(copied);
+        };
+        let cond = match &copied {
+            None => Condition::IfNoneMatch,
+            Some(m) => Condition::IfMatch(m.etag.clone()),
+        };
+        let meta = match b.copy_version(&src, dst, cond).await {
+            Ok(meta) => meta,
+            Err(Error::Precondition(_)) => {
+                let there = b.head(dst).await?.map(|m| m.etag);
+                if there.is_some() && there != copied.as_ref().map(|m| m.etag.clone()) {
+                    return Ok(copied);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        match b.delete(key, Condition::IfMatch(src.etag)).await {
+            Ok(()) | Err(Error::NotFound(_)) => return Ok(Some(meta)),
+            Err(Error::Precondition(_)) => copied = Some(meta),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Backend(format!("{key} keeps changing")))
+}
+
 /// A blocking reader over a version's ranges (for the streaming scanner).
 struct RangeReader {
     backend: Arc<dyn Backend>,
@@ -564,10 +603,90 @@ impl std::io::Read for RangeReader {
             )
             .map_err(std::io::Error::other)?;
         let n = bytes.len();
+        if n == 0 {
+            // Not the end: the rest would go unscanned.
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         buf[..n].copy_from_slice(&bytes);
         self.pos += n as u64;
         Ok(n)
     }
+}
+
+/// The bytes a scan passed, in a file of the drive's own: what goes into an
+/// agent home is what was scanned, whatever happens to the source meanwhile.
+struct Scanned(PathBuf);
+
+impl Drop for Scanned {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl Scanned {
+    /// Copies `source` to a new private file in `dir`, scanning each byte on
+    /// its way.
+    async fn take(
+        dir: PathBuf,
+        source: impl std::io::Read + Send + 'static,
+    ) -> Result<(Scanned, Option<scan::Finding>)> {
+        blocking_scan(move || {
+            fs::create_dir_all(&dir)?;
+            forget_abandoned(&dir);
+            let path = dir.join(new_id());
+            cua_home::guard_write(&path)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let out = opts.open(&path)?;
+            let taken = Scanned(path);
+            let found = scan::scan_reader(Tee { source, out })?;
+            Ok((taken, found))
+        })
+        .await
+    }
+}
+
+/// Removes what a process that died during a [`Scanned::take`] left behind.
+fn forget_abandoned(dir: &Path) {
+    const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > ABANDONED) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Reads from `source`, writing what it read to `out`.
+struct Tee<R> {
+    source: R,
+    out: fs::File,
+}
+
+impl<R: std::io::Read> std::io::Read for Tee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Write as _;
+        let n = self.source.read(buf)?;
+        self.out.write_all(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+async fn blocking_scan<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Backend(e.to_string()))?
 }
 
 /// One principal's checked view of the drive.
@@ -800,20 +919,40 @@ impl Session {
         if !matches!(path::area(key), Area::Agent(_)) {
             return Ok(());
         }
-        if let Some(f) = scan::scan(bytes).into_iter().next() {
-            self.drive.log(
-                &self.who(),
-                "secret_blocked",
-                key,
-                &format!("{} on line {}", f.kind, f.line),
-            );
-            return Err(Error::SecretDetected {
-                path: key.to_string(),
-                kind: f.kind.into(),
-                line: f.line,
-            });
+        self.block(key, scan::scan(bytes).into_iter().next())
+    }
+
+    /// Refuses the write of `key` when the scanner `found` something.
+    fn block(&self, key: &str, found: Option<scan::Finding>) -> Result<()> {
+        let Some(f) = found else {
+            return Ok(());
+        };
+        self.drive.log(
+            &self.who(),
+            "secret_blocked",
+            key,
+            &format!("{} on line {}", f.kind, f.line),
+        );
+        Err(Error::SecretDetected {
+            path: key.to_string(),
+            kind: f.kind.into(),
+            line: f.line,
+        })
+    }
+
+    /// Where [`Scanned`] keeps its files.
+    fn scan_dir(&self) -> PathBuf {
+        self.drive.inner.state.join("scanning")
+    }
+
+    /// Refuses `key` as a new name when a machine sharing the drive could
+    /// not hold it ([`path::check_portable`]). A file that already has such
+    /// a name can still be written.
+    pub(crate) async fn check_new_name(&self, key: &str) -> Result<()> {
+        match path::check_portable(key) {
+            Err(e) if self.drive.backend().head(key).await?.is_none() => Err(e),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Writes a file. `cond` makes it create-only or compare-and-swap.
@@ -837,6 +976,7 @@ impl Session {
             )));
         }
         self.require(&key, Mode::ReadWrite, "write")?;
+        self.check_new_name(&key).await?;
         self.scan_or_block(&key, &bytes)?;
         let m = self.drive.backend().put(&key, bytes, cond).await?;
         if log && !self.quiet() {
@@ -849,7 +989,8 @@ impl Session {
 
     /// Checks a batch of writes like [`Session::write`] (access, reserved
     /// names, the secret scanner) and writes the ones that pass in one
-    /// backend call. Returns the files the scanner kept out: `(path, kind)`.
+    /// backend call. Returns the files kept out for a secret in them or for
+    /// their name: `(path, why)`.
     pub(crate) async fn write_many_quiet(
         &self,
         items: Vec<(String, Vec<u8>)>,
@@ -864,6 +1005,14 @@ impl Session {
                 )));
             }
             self.require(&key, Mode::ReadWrite, "write")?;
+            match self.check_new_name(&key).await {
+                Ok(()) => {}
+                Err(e @ Error::Invalid(_)) => {
+                    blocked.push((path, e.to_string()));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             match self.scan_or_block(&key, &bytes) {
                 Ok(()) => ok.push((key, bytes)),
                 Err(Error::SecretDetected { kind, .. }) => blocked.push((path, kind)),
@@ -974,28 +1123,16 @@ impl Session {
             )));
         }
         self.require(&key, Mode::ReadWrite, "write")?;
-        if matches!(path::area(&key), Area::Agent(_)) {
-            let file = local.to_path_buf();
-            let found = tokio::task::spawn_blocking(move || {
-                scan::scan_reader(std::io::BufReader::new(fs::File::open(file)?))
-            })
-            .await
-            .map_err(|e| Error::Backend(e.to_string()))??;
-            if let Some(f) = found {
-                self.drive.log(
-                    &self.who(),
-                    "secret_blocked",
-                    &key,
-                    &format!("{} on line {}", f.kind, f.line),
-                );
-                return Err(Error::SecretDetected {
-                    path: key,
-                    kind: f.kind.into(),
-                    line: f.line,
-                });
-            }
-        }
-        let m = self.drive.backend().put_file(&key, local, cond).await?;
+        self.check_new_name(&key).await?;
+        let backend = self.drive.backend();
+        let m = if matches!(path::area(&key), Area::Agent(_)) {
+            // `local` may be a file an agent has open.
+            let (scanned, found) = Scanned::take(self.scan_dir(), fs::File::open(local)?).await?;
+            self.block(&key, found)?;
+            backend.put_file(&key, &scanned.0, cond).await?
+        } else {
+            backend.put_file(&key, local, cond).await?
+        };
         if !self.quiet() {
             self.drive
                 .log(&self.who(), "write", &key, &format!("{} bytes", m.size));
@@ -1041,6 +1178,7 @@ impl Session {
         }
         let marker = format!("{folder}{FOLDER_MARKER}");
         self.require(&marker, Mode::ReadWrite, "write")?;
+        self.check_new_name(&marker).await?;
         let m = self.drive.backend().put(&marker, body, cond).await?;
         if !self.quiet() {
             self.drive.log(&self.who(), "mkdir", folder, "");
@@ -1113,7 +1251,7 @@ impl Session {
 
     /// Copies a file inside the drive (a server-side copy on S3). The
     /// secret scanner runs on the source when the copy lands in an agent
-    /// home it was not already in.
+    /// home it was not already in, and what it scanned is what is copied.
     pub async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
         self.copy_checked(from, to, false).await
     }
@@ -1133,14 +1271,22 @@ impl Session {
         }
         self.require(&src, Mode::Read, "read")?;
         self.require(&dst, Mode::ReadWrite, "write")?;
+        self.check_new_name(&dst).await?;
         let backend = self.drive.backend();
-        if let Area::Agent(a) = path::area(&dst)
-            && path::area(&src) != Area::Agent(a)
-        {
-            let meta = backend
-                .head(&src)
-                .await?
-                .ok_or_else(|| Error::NotFound(src.clone()))?;
+        let cond = if only_new {
+            Condition::IfNoneMatch
+        } else {
+            Condition::None
+        };
+        let meta = backend
+            .head(&src)
+            .await?
+            .ok_or_else(|| Error::NotFound(src.clone()))?;
+        let scan = match path::area(&dst) {
+            Area::Agent(a) => path::area(&src) != Area::Agent(a),
+            _ => false,
+        };
+        let m = if scan {
             let reader = RangeReader {
                 backend: backend.clone(),
                 key: src.clone(),
@@ -1149,27 +1295,28 @@ impl Session {
                 pos: 0,
                 handle: tokio::runtime::Handle::current(),
             };
-            let found = tokio::task::spawn_blocking(move || scan::scan_reader(reader))
-                .await
-                .map_err(|e| Error::Backend(e.to_string()))??;
-            if let Some(f) = found {
-                self.drive.log(
-                    &self.who(),
-                    "secret_blocked",
-                    &dst,
-                    &format!("{} on line {}", f.kind, f.line),
-                );
-                return Err(Error::SecretDetected {
-                    path: dst,
-                    kind: f.kind.into(),
-                    line: f.line,
-                });
+            if has_version_id(&meta.version) {
+                // A version never changes, so the store can copy it.
+                let found = blocking_scan(move || Ok(scan::scan_reader(reader)?)).await?;
+                self.block(&dst, found)?;
+                backend.copy_version(&meta, &dst, cond).await?
+            } else {
+                // Without versions the source may be rewritten at any time.
+                let (scanned, found) = Scanned::take(self.scan_dir(), reader).await?;
+                self.block(&dst, found)?;
+                if backend
+                    .head(&src)
+                    .await?
+                    .is_none_or(|m| m.etag != meta.etag)
+                {
+                    return Err(Error::Precondition(format!(
+                        "{src} changed while it was copied"
+                    )));
+                }
+                backend.put_file(&dst, &scanned.0, cond).await?
             }
-        }
-        let m = if only_new {
-            backend.copy_new(&src, &dst).await?
         } else {
-            backend.copy(&src, &dst).await?
+            backend.copy_version(&meta, &dst, cond).await?
         };
         if !self.quiet() {
             self.drive
@@ -1300,6 +1447,49 @@ mod tests {
         }
     }
 
+    /// The user declines the request (in another window, say) while the
+    /// prompt of an approval is still up, or approves it there as well.
+    struct Meanwhile {
+        drive: Mutex<Option<Drive>>,
+        approve: bool,
+    }
+
+    impl Presence for Meanwhile {
+        fn confirm(&self, _: &str) -> std::result::Result<(), String> {
+            // Once: the inner approval's own prompt is just confirmed.
+            let drive = self.drive.lock().unwrap().take();
+            if let Some(d) = drive {
+                let id = d.requests().unwrap()[0].id.clone();
+                if self.approve {
+                    d.approve(&id, None).unwrap();
+                } else {
+                    d.deny(&id).unwrap();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_request_settled_during_the_prompt_is_not_granted_again() {
+        for approve in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let there = Arc::new(Meanwhile {
+                drive: Mutex::default(),
+                approve,
+            });
+            let d = Drive::open_local(dir.path()).with_presence(there.clone());
+            *there.drive.lock().unwrap() = Some(d.clone());
+            let ada = Context::agent("ada", None);
+            let r = d
+                .request_access(&ada, "agents/bob/", Mode::Read, "")
+                .unwrap();
+            assert_eq!(d.approve(&r.id, None).unwrap_err().tag(), "not_found");
+            assert_eq!(d.grants().unwrap().len(), usize::from(approve));
+            assert!(d.requests().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn grants_need_presence() {
         let dir = tempfile::tempdir().unwrap();
@@ -1339,6 +1529,206 @@ mod tests {
             .unwrap();
         assert_eq!(
             ada.write("agents/ada/.cua-lease", b"x".to_vec(), Condition::None)
+                .await
+                .unwrap_err()
+                .tag(),
+            "invalid_argument"
+        );
+    }
+
+    /// A store whose content of `public/src` changes to a secret the moment
+    /// the scan has read it. With `versions` off, it has no version ids.
+    struct Swapping {
+        store: FsBackend,
+        versions: bool,
+        swapped: std::sync::atomic::AtomicBool,
+    }
+
+    fn leak() -> Vec<u8> {
+        format!("key {}{}", "AKIA", "ABCDEFGHIJKLMNOP").into_bytes()
+    }
+
+    impl Swapping {
+        fn show(&self, m: ObjectMeta) -> ObjectMeta {
+            let version = if self.versions {
+                m.version
+            } else {
+                String::new()
+            };
+            ObjectMeta { version, ..m }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Swapping {
+        fn kind(&self) -> &'static str {
+            "swapping"
+        }
+        async fn put(&self, k: &str, b: Vec<u8>, c: Condition) -> Result<ObjectMeta> {
+            Ok(self.show(self.store.put(k, b, c).await?))
+        }
+        async fn get(&self, k: &str, v: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+            let (b, m) = self.store.get(k, v).await?;
+            Ok((b, self.show(m)))
+        }
+        async fn head(&self, k: &str) -> Result<Option<ObjectMeta>> {
+            Ok(self.store.head(k).await?.map(|m| self.show(m)))
+        }
+        async fn list(&self, p: &str) -> Result<Vec<ObjectMeta>> {
+            self.store.list(p).await
+        }
+        async fn delete(&self, k: &str, c: Condition) -> Result<()> {
+            self.store.delete(k, c).await
+        }
+        async fn versions(&self, k: &str) -> Result<Vec<VersionInfo>> {
+            self.store.versions(k).await
+        }
+        async fn get_range(&self, k: &str, v: &str, o: u64, l: u64) -> Result<Vec<u8>> {
+            let v = Some(v).filter(|v| !v.is_empty());
+            let (b, _) = self.store.get(k, v).await?;
+            let start = (o as usize).min(b.len());
+            let end = (start + l as usize).min(b.len());
+            if !self.swapped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.store.put(k, leak(), Condition::None).await?;
+            }
+            Ok(b[start..end].to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_into_an_agent_home_is_what_was_scanned() {
+        for versions in [true, false] {
+            for only_new in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = FsBackend::new(dir.path().join("data"));
+                store
+                    .put("public/src", b"clean".to_vec(), Condition::None)
+                    .await
+                    .unwrap();
+                let backend = Swapping {
+                    store: store.clone(),
+                    versions,
+                    swapped: Default::default(),
+                };
+                let d = Drive::new(Arc::new(backend), dir.path().join("state"));
+                let s = d.session(Context::user());
+                let (from, to) = ("public/src", "agents/ada/dst");
+                let copied = if only_new {
+                    s.copy_new(from, to).await
+                } else {
+                    s.copy(from, to).await
+                };
+                assert_eq!(store.get(from, None).await.unwrap().0, leak());
+                if versions {
+                    copied.unwrap();
+                    assert_eq!(store.get(to, None).await.unwrap().0, b"clean");
+                } else {
+                    assert_eq!(copied.unwrap_err().tag(), "precondition_failed");
+                    assert!(store.head(to).await.unwrap().is_none());
+                    let left = fs::read_dir(dir.path().join("state/scanning")).unwrap();
+                    assert_eq!(left.count(), 0, "nothing is left behind");
+                }
+                // What is there now is scanned as well.
+                let e = s.copy(from, to).await.unwrap_err();
+                assert_eq!(e.tag(), "secret_detected");
+            }
+        }
+    }
+
+    /// A file that changes once the store starts to take it (an agent's
+    /// spool): the store gets the bytes the scanner saw.
+    #[tokio::test]
+    async fn a_file_written_into_an_agent_home_is_what_was_scanned() {
+        struct Late {
+            store: FsBackend,
+            local: PathBuf,
+        }
+        #[async_trait::async_trait]
+        impl Backend for Late {
+            fn kind(&self) -> &'static str {
+                "late"
+            }
+            async fn put(&self, k: &str, b: Vec<u8>, c: Condition) -> Result<ObjectMeta> {
+                self.store.put(k, b, c).await
+            }
+            async fn put_file(&self, k: &str, f: &Path, c: Condition) -> Result<ObjectMeta> {
+                fs::write(&self.local, leak())?;
+                self.store.put_file(k, f, c).await
+            }
+            async fn get(&self, k: &str, v: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+                self.store.get(k, v).await
+            }
+            async fn head(&self, k: &str) -> Result<Option<ObjectMeta>> {
+                self.store.head(k).await
+            }
+            async fn list(&self, p: &str) -> Result<Vec<ObjectMeta>> {
+                self.store.list(p).await
+            }
+            async fn delete(&self, k: &str, c: Condition) -> Result<()> {
+                self.store.delete(k, c).await
+            }
+            async fn versions(&self, k: &str) -> Result<Vec<VersionInfo>> {
+                self.store.versions(k).await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBackend::new(dir.path().join("data"));
+        let local = dir.path().join("spool");
+        fs::write(&local, b"clean").unwrap();
+        let late = Late {
+            store: store.clone(),
+            local: local.clone(),
+        };
+        let d = Drive::new(Arc::new(late), dir.path().join("state"));
+        let s = d.session(Context::user());
+        s.write_file("agents/ada/a", &local, Condition::None)
+            .await
+            .unwrap();
+        assert_eq!(store.get("agents/ada/a", None).await.unwrap().0, b"clean");
+        let e = s
+            .write_file("agents/ada/a", &local, Condition::None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.tag(), "secret_detected");
+        let left = fs::read_dir(dir.path().join("state/scanning")).unwrap();
+        assert_eq!(left.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_name_every_machine_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = drive(dir.path());
+        let s = d.session(Context::user());
+        let local = dir.path().join("f");
+        fs::write(&local, b"x").unwrap();
+        s.write("public/a", b"x".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        for k in ["public/C:x", "public/nul.txt", "public/a\\b"] {
+            let refused = [
+                s.write(k, vec![], Condition::None).await.err(),
+                s.write_file(k, &local, Condition::None).await.err(),
+                s.copy("public/a", k).await.err(),
+                s.copy_new("public/a", k).await.err(),
+                s.mkdir(k).await.err(),
+            ];
+            for e in refused {
+                assert_eq!(e.expect(k).tag(), "invalid_argument", "{k}");
+            }
+        }
+        // In a batch only that file is kept out.
+        let (written, blocked) = s
+            .write_many_quiet(vec![
+                ("public/b".into(), vec![]),
+                ("public/12:30".into(), vec![]),
+            ])
+            .await
+            .unwrap_or_default();
+        if !cfg!(windows) {
+            assert_eq!((written.len(), blocked.len()), (1, 1), "{blocked:?}");
+        }
+        assert_eq!(
+            s.restore("public/a", "C:\\Users\\me\\.ssh\\id_ed25519")
                 .await
                 .unwrap_err()
                 .tag(),
@@ -1819,6 +2209,96 @@ mod tests {
         .unwrap();
         assert!(kid.read("public/rules.md", None).await.is_ok());
         assert!(stranger.read("public/rules.md", None).await.is_err());
+    }
+
+    /// Writes to a file the moment it has been copied, once.
+    struct Busy {
+        store: FsBackend,
+        written: std::sync::atomic::AtomicBool,
+        /// Where the write lands: the file moved, or its new name.
+        at: &'static str,
+    }
+
+    impl Busy {
+        async fn write(&self) -> Result<()> {
+            if !self.written.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let late = b"late".to_vec();
+                self.store.put(self.at, late, Condition::None).await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Busy {
+        fn kind(&self) -> &'static str {
+            "busy"
+        }
+        async fn put(&self, k: &str, b: Vec<u8>, c: Condition) -> Result<ObjectMeta> {
+            self.store.put(k, b, c).await
+        }
+        async fn get(&self, k: &str, v: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+            self.store.get(k, v).await
+        }
+        async fn head(&self, k: &str) -> Result<Option<ObjectMeta>> {
+            let found = self.store.head(k).await?;
+            if k == self.at && found.is_none() {
+                self.write().await?;
+            }
+            Ok(found)
+        }
+        async fn list(&self, p: &str) -> Result<Vec<ObjectMeta>> {
+            self.store.list(p).await
+        }
+        async fn delete(&self, k: &str, c: Condition) -> Result<()> {
+            self.store.delete(k, c).await
+        }
+        async fn versions(&self, k: &str) -> Result<Vec<VersionInfo>> {
+            self.store.versions(k).await
+        }
+        async fn copy_version(
+            &self,
+            src: &ObjectMeta,
+            to: &str,
+            c: Condition,
+        ) -> Result<ObjectMeta> {
+            // A name taken at the last moment.
+            if self.at == to {
+                self.write().await?;
+            }
+            let m = self.store.copy_version(src, to, c).await?;
+            self.write().await?;
+            Ok(m)
+        }
+    }
+
+    /// A file written while its Space's folder moves is neither lost with
+    /// the old name nor lost under the new one.
+    #[tokio::test]
+    async fn moving_a_space_folder_keeps_what_is_written_meanwhile() {
+        const OLD: &str = "spaces/local-work/a.txt";
+        const NEW: &str = "spaces/local-work--0a0a0a0a/a.txt";
+        for (at, old, new) in [(OLD, None, "late"), (NEW, Some("first"), "late")] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsBackend::new(dir.path().join("data"));
+            let first = b"first".to_vec();
+            store.put(OLD, first, Condition::None).await.unwrap();
+            let busy = Busy {
+                store: store.clone(),
+                written: Default::default(),
+                at,
+            };
+            let d = Drive::new(Arc::new(busy), dir.path().join("state"));
+            d.migrate_space_folder("local:work", "local:work--0a0a0a0a")
+                .await
+                .unwrap();
+            let read = async |key| match store.get(key, None).await {
+                Ok((b, _)) => Some(String::from_utf8(b).unwrap()),
+                Err(_) => None,
+            };
+            assert_eq!(read(OLD).await.as_deref(), old, "{at}");
+            assert_eq!(read(NEW).await.as_deref(), Some(new), "{at}");
+        }
     }
 
     #[tokio::test]

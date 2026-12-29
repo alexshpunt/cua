@@ -29,26 +29,138 @@ pub(crate) enum TargetedPopupCheck {
 }
 
 const MAX_POPUP_HIT_DEPTH: usize = 16;
+/// Safety TTL for cached WindowServer connection-id -> POSIX pid mappings.
+const CONNECTION_PID_CACHE_TTL: Duration = ON_SCREEN_CACHE_TTL;
+
+#[derive(Clone, Copy)]
+struct CachedConnectionPid {
+    pid: i32,
+    started_at: Instant,
+}
+
+#[derive(Default)]
+struct ConnectionPidCache {
+    all_generation: u64,
+    clear_seq: u64,
+    entries: HashMap<u32, CachedConnectionPid>,
+}
+
+fn connection_pid_cache() -> &'static Mutex<ConnectionPidCache> {
+    static CACHE: OnceLock<Mutex<ConnectionPidCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ConnectionPidCache::default()))
+}
+
+pub(super) fn clear_connection_pid_cache() {
+    let mut guard = connection_pid_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clear_seq = guard.clear_seq.wrapping_add(1);
+    guard.entries.clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connection_pid_cached_with(
+    cid: u32,
+    cache: &Mutex<ConnectionPidCache>,
+    capacity: usize,
+    ttl: Duration,
+    current_all_generation: impl Fn() -> u64,
+    now: impl Fn() -> Instant,
+    lookup: impl FnOnce(u32) -> Option<i32>,
+) -> Option<i32> {
+    if cid == 0 {
+        return None;
+    }
+    let gen_before = current_all_generation();
+    let (clear_seq, cached) = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.all_generation != gen_before {
+            guard.entries.clear();
+            guard.all_generation = gen_before;
+        }
+        (guard.clear_seq, guard.entries.get(&cid).copied())
+    };
+    if let Some(entry) = cached {
+        if now()
+            .checked_duration_since(entry.started_at)
+            .is_some_and(|age| age < ttl)
+        {
+            return Some(entry.pid);
+        }
+    }
+    let started_at = now();
+    let pid = lookup(cid).filter(|&p| p > 0)?;
+    if current_all_generation() != gen_before {
+        return None;
+    }
+    if capacity > 0 && !ttl.is_zero() {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.clear_seq == clear_seq
+            && guard.all_generation == gen_before
+            && !guard
+                .entries
+                .get(&cid)
+                .is_some_and(|existing| existing.started_at > started_at)
+        {
+            if guard.entries.len() >= capacity && !guard.entries.contains_key(&cid) {
+                guard.entries.clear();
+            }
+            guard
+                .entries
+                .insert(cid, CachedConnectionPid { pid, started_at });
+        }
+    }
+    Some(pid)
+}
+
+fn cached_connection_pid(cid: u32) -> Option<i32> {
+    connection_pid_cached_with(
+        cid,
+        connection_pid_cache(),
+        CONNECTION_PID_CACHE_CAPACITY,
+        CONNECTION_PID_CACHE_TTL,
+        cache::window_cache_all_generation,
+        Instant::now,
+        crate::input::skylight::connection_pid,
+    )
+}
+
+/// `kCGDockWindowLevel`: the WindowServer layer of macOS's Dock backing window.
+pub(crate) const DOCK_WINDOW_LAYER: i32 = 20;
+
+/// True when WindowServer reports `window` on screen with strictly positive
+/// alpha (`NaN` fails closed to `false`).
+pub(crate) fn is_visible_window(window: &WindowDescription) -> bool {
+    window.is_on_screen && window.alpha > 0.0
+}
 
 /// Check whether an interactive same-app popup or menu sits above `target` at
 /// `(x, y)` using `SLSFindWindowAndOwner` and targeted `describe_window` only
-/// for intervening windows above `target`. Returns
-/// [`TargetedPopupCheck::FallbackRequired`] whenever hit-testing is
-/// unavailable, repeats an id, hits the depth cap, or fails to reach `target`,
-/// so callers fail closed to [`same_app_surface_over_in`] over a full scan.
+/// for intervening windows above `target`. Skips `describe_window` when the
+/// reported owner connection resolves cleanly to a different positive pid, and
+/// fails closed to `describe_window` when the owner connection is `0` or
+/// cannot be resolved. Returns [`TargetedPopupCheck::FallbackRequired`]
+/// whenever hit-testing is unavailable, repeats an id, hits the depth cap, or
+/// fails to reach `target`, so callers fail closed to
+/// [`same_app_surface_over_in`] over a full scan.
 pub(crate) fn same_app_surface_over_targeted(
     pid: i32,
     target: u32,
     x: f64,
     y: f64,
 ) -> TargetedPopupCheck {
+    let _ = cache::ensure_window_description_observers();
     same_app_surface_over_targeted_with(
         pid,
         target,
         x,
         y,
-        crate::session::has_graphic_access(),
-        |below| crate::input::skylight::window_at_point_below(x, y, below),
+        |below| crate::input::skylight::window_at_point_and_owner_below(x, y, below),
+        cached_connection_pid,
         crate::cursor::overlay::is_overlay_window,
         describe_window,
     )
@@ -60,18 +172,19 @@ fn same_app_surface_over_targeted_with(
     target: u32,
     x: f64,
     y: f64,
-    has_graphic_access: bool,
-    mut hit_below: impl FnMut(u32) -> Option<u32>,
+    mut hit_below: impl FnMut(u32) -> Option<(u32, u32)>,
+    mut owner_pid_for_connection: impl FnMut(u32) -> Option<i32>,
     is_overlay: impl Fn(u32) -> bool,
     mut describe: impl FnMut(u32) -> Option<WindowDescription>,
 ) -> TargetedPopupCheck {
-    if !has_graphic_access || !x.is_finite() || !y.is_finite() || target == kCGNullWindowID {
+    if !x.is_finite() || !y.is_finite() || target == kCGNullWindowID {
         return TargetedPopupCheck::FallbackRequired;
     }
     let mut seen = [kCGNullWindowID; MAX_POPUP_HIT_DEPTH];
     let mut below = kCGNullWindowID;
     for depth in 0..MAX_POPUP_HIT_DEPTH {
-        let Some(hit) = hit_below(below).filter(|&id| id != kCGNullWindowID) else {
+        let Some((hit, out_owner)) = hit_below(below).filter(|&(id, _)| id != kCGNullWindowID)
+        else {
             return TargetedPopupCheck::FallbackRequired;
         };
         if seen[..depth].contains(&hit) {
@@ -84,6 +197,14 @@ fn same_app_surface_over_targeted_with(
         if is_overlay(hit) {
             below = hit;
             continue;
+        }
+        if out_owner != 0 {
+            if let Some(owner_pid) = owner_pid_for_connection(out_owner) {
+                if owner_pid > 0 && owner_pid != pid {
+                    below = hit;
+                    continue;
+                }
+            }
         }
         let Some(desc) = describe(hit) else {
             return TargetedPopupCheck::FallbackRequired;
@@ -113,21 +234,44 @@ pub(crate) fn same_app_surface_over_in(
     x: f64,
     y: f64,
 ) -> Option<WindowDescription> {
-    let probe = PopupProbe {
+    same_app_surface_over_in_with(
+        windows,
         pid,
         target,
         x,
         y,
-        has_graphic_access: crate::session::has_graphic_access(),
-    };
-    resolve_surface_over(
-        windows,
-        probe,
+        crate::session::has_graphic_access,
         || appkit_mouse_hit(windows, pid, target, x, y),
         |below| crate::input::skylight::window_at_point_below(x, y, below),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn same_app_surface_over_in_with(
+    windows: &[WindowDescription],
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+    has_graphic_access: impl FnOnce() -> bool,
+    run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
+    skylight_hit_below: impl FnMut(u32) -> Option<u32>,
+) -> Option<WindowDescription> {
+    let fallback = surface_over_in(windows, pid, target, x, y)?;
+    resolve_hit_over(
+        windows,
+        HitProbe {
+            target,
+            has_graphic_access: has_graphic_access(),
+        },
+        fallback,
+        |window| popup_candidate_at(window, pid, x, y),
+        run_appkit,
+        skylight_hit_below,
+    )
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct PopupProbe {
     pid: i32,
@@ -165,10 +309,7 @@ fn resolve_hit_over(
     run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
     mut skylight_hit_below: impl FnMut(u32) -> Option<u32>,
 ) -> Option<WindowDescription> {
-    if !probe.has_graphic_access {
-        return Some(fallback);
-    }
-    let hit = match run_appkit() {
+    let hit = match probe.has_graphic_access.then(run_appkit).flatten() {
         Some(result) => result,
         None => {
             mouse_hit_matching(windows, probe.target, matches, &mut skylight_hit_below).cloned()
@@ -183,21 +324,20 @@ fn resolve_hit_over(
 /// thread-safe hit-test when AppKit cannot run (e.g. no `NSApp` or no pumped
 /// main queue), and failing closed to the geometric popup candidate whenever
 /// hit-testing cannot confirm pass-through.
+#[cfg(test)]
 fn resolve_surface_over(
     windows: &[WindowDescription],
     probe: PopupProbe,
     run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
     skylight_hit_below: impl FnMut(u32) -> Option<u32>,
 ) -> Option<WindowDescription> {
-    let fallback = surface_over_in(windows, probe.pid, probe.target, probe.x, probe.y)?;
-    resolve_hit_over(
+    same_app_surface_over_in_with(
         windows,
-        HitProbe {
-            target: probe.target,
-            has_graphic_access: probe.has_graphic_access,
-        },
-        fallback,
-        |window| popup_candidate_at(window, probe.pid, probe.x, probe.y),
+        probe.pid,
+        probe.target,
+        probe.x,
+        probe.y,
+        || probe.has_graphic_access,
         run_appkit,
         skylight_hit_below,
     )
@@ -302,8 +442,7 @@ fn surface_over_in(
 fn popup_candidate_at(window: &WindowDescription, pid: i32, x: f64, y: f64) -> bool {
     let b = &window.bounds;
     window.pid == pid
-        && window.is_on_screen
-        && window.alpha > 0.0
+        && is_visible_window(window)
         && (window.layer != 0 || window.title.trim().is_empty())
         && b.width >= 2.0
         && b.height >= 2.0
@@ -347,7 +486,7 @@ fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
 }
 
 fn is_visible_other_window(window: &WindowDescription, own_pid: i32) -> bool {
-    window.pid != own_pid && window.is_on_screen && window.alpha > 0.0
+    window.pid != own_pid && is_visible_window(window)
 }
 
 /// The frontmost visible window of another process at a point, from a
@@ -615,20 +754,21 @@ mod tests {
             covered_by(&modal)
         );
 
-        // Fail closed when headless, when AppKit returns None, or when SkyLight is inconsistent.
         let headless = CoverProbe {
             has_graphic_access: false,
             ..probe
         };
+        let no_appkit = || panic!("AppKit must not run without graphic access");
         assert_eq!(
-            covering_in(
-                &with_own,
-                headless,
-                || panic!("AppKit must not run without graphic access"),
-                |_| panic!("SkyLight must not run without graphic access"),
-            ),
-            covered_by(&dimmer)
+            covering_in(&with_dimmer, headless, no_appkit, |_| Some(probe.target)),
+            Cover::Uncovered
         );
+        for hit in [None, Some(999)] {
+            assert_eq!(
+                covering_in(&with_dimmer, headless, no_appkit, |_| hit),
+                covered_by(&dimmer)
+            );
+        }
         assert_eq!(
             covering_in(
                 &with_dimmer,
@@ -804,13 +944,12 @@ mod tests {
             ..gui
         };
 
-        // Without graphic access, neither AppKit nor SkyLight runs; fail closed.
-        let res = resolve_surface_over(
-            &windows,
-            headless,
-            || panic!("AppKit must not run without graphic access"),
-            |_| panic!("SkyLight must not run without graphic access"),
+        let no_appkit = || panic!("AppKit must not run without graphic access");
+        assert_eq!(
+            resolve_surface_over(&windows, headless, no_appkit, |_| Some(10)),
+            None
         );
+        let res = resolve_surface_over(&windows, headless, no_appkit, |_| None);
         assert_eq!(res, Some(overlay.clone()));
 
         // No geometric popup candidate: neither backend runs.
@@ -943,8 +1082,8 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
-                |below| (below == 0).then_some(10),
+                |below| (below == 0).then_some((10, 0)),
+                |_| panic!("must not resolve owner for target hit"),
                 |_| false,
                 |_| panic!("must not describe target on immediate hit"),
             ),
@@ -959,12 +1098,12 @@ mod tests {
             10,
             50.0,
             50.0,
-            true,
             |below| match below {
-                0 => Some(20),
+                0 => Some((20, 0)),
                 20 => panic!("must stop before target once popup is found"),
                 _ => None,
             },
+            |_| None,
             |_| false,
             |id| {
                 described.push(id);
@@ -982,14 +1121,14 @@ mod tests {
             10,
             50.0,
             50.0,
-            true,
             |below| match below {
-                0 => Some(90),
-                90 => Some(91),
-                91 => Some(92),
-                92 => Some(10),
+                0 => Some((90, 0)),
+                90 => Some((91, 0)),
+                91 => Some((92, 0)),
+                92 => Some((10, 0)),
                 _ => None,
             },
+            |_| None,
             |id| id == 90,
             |id| {
                 described.push(id);
@@ -1003,29 +1142,14 @@ mod tests {
         assert!(matches!(res, TargetedPopupCheck::Clear));
         assert_eq!(described, vec![91, 92]);
 
-        // Headless, non-finite coords, zero target, None hit, duplicate id,
-        // None describe, and depth overflow all return FallbackRequired.
-        assert!(matches!(
-            same_app_surface_over_targeted_with(
-                42,
-                10,
-                50.0,
-                50.0,
-                false,
-                |_| panic!("headless must not call hit_below"),
-                |_| false,
-                |_| None,
-            ),
-            TargetedPopupCheck::FallbackRequired
-        ));
         assert!(matches!(
             same_app_surface_over_targeted_with(
                 42,
                 0,
                 50.0,
                 50.0,
-                true,
-                |_| Some(0),
+                |_| Some((0, 0)),
+                |_| None,
                 |_| false,
                 |_| None
             ),
@@ -1037,20 +1161,7 @@ mod tests {
                 10,
                 f64::NAN,
                 50.0,
-                true,
-                |_| Some(10),
-                |_| false,
-                |_| None
-            ),
-            TargetedPopupCheck::FallbackRequired
-        ));
-        assert!(matches!(
-            same_app_surface_over_targeted_with(
-                42,
-                10,
-                50.0,
-                50.0,
-                true,
+                |_| Some((10, 0)),
                 |_| None,
                 |_| false,
                 |_| None
@@ -1063,12 +1174,25 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
+                |_| None,
+                |_| None,
+                |_| false,
+                |_| None
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                50.0,
+                50.0,
                 |below| match below {
-                    0 => Some(50),
-                    50 => Some(50),
+                    0 => Some((50, 0)),
+                    50 => Some((50, 0)),
                     _ => None,
                 },
+                |_| None,
                 |_| false,
                 |_| Some(make(50, 99, 0, "Foreign")),
             ),
@@ -1080,8 +1204,8 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
-                |below| (below == 0).then_some(50),
+                |below| (below == 0).then_some((50, 0)),
+                |_| None,
                 |_| false,
                 |_| None,
             ),
@@ -1093,8 +1217,8 @@ mod tests {
                 999,
                 50.0,
                 50.0,
-                true,
-                |below| Some(below + 1),
+                |below| Some((below + 1, 0)),
+                |_| None,
                 |_| false,
                 |id| Some(make(id, 99, 0, "Foreign")),
             ),
@@ -1117,5 +1241,369 @@ mod tests {
             |window| popup_candidate_at(window, pid, x, y),
             hit_below,
         )
+    }
+
+    #[test]
+    fn same_app_surface_over_targeted_filters_foreign_out_owner_and_fails_closed() {
+        let make = |id, pid, layer, title: &str| WindowDescription {
+            window_id: id,
+            pid,
+            app_name: "App".into(),
+            title: title.into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+
+        let mut described = Vec::new();
+        let mut resolved = Vec::new();
+        let res = same_app_surface_over_targeted_with(
+            42,
+            10,
+            50.0,
+            50.0,
+            |below| match below {
+                0 => Some((91, 500)),
+                91 => Some((92, 501)),
+                92 => Some((93, 502)),
+                93 => Some((94, 0)),
+                94 => Some((95, 503)),
+                95 => Some((10, 501)),
+                _ => None,
+            },
+            |cid| {
+                resolved.push(cid);
+                match cid {
+                    500 => Some(99),
+                    501 => Some(42),
+                    502 => None,
+                    503 => Some(-1),
+                    _ => None,
+                }
+            },
+            |_| false,
+            |id| {
+                described.push(id);
+                match id {
+                    91 => panic!("must skip describe for foreign out_owner pid"),
+                    92 => Some(make(92, 42, 0, "Titled Sibling")),
+                    93 => Some(make(93, 99, 101, "")),
+                    94 => Some(make(94, 99, 101, "")),
+                    95 => Some(make(95, 99, 101, "")),
+                    _ => None,
+                }
+            },
+        );
+        assert!(matches!(res, TargetedPopupCheck::Clear));
+        assert_eq!(resolved, vec![500, 501, 502, 503]);
+        assert_eq!(described, vec![92, 93, 94, 95]);
+
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                50.0,
+                50.0,
+                |_| Some((50, 500)),
+                |_| Some(99),
+                |_| false,
+                |_| panic!("must not describe duplicate foreign window"),
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                999,
+                50.0,
+                50.0,
+                |below| Some((below + 1, 500)),
+                |_| Some(99),
+                |_| false,
+                |_| panic!("must not describe foreign windows before depth cap"),
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+
+        assert_eq!(CONNECTION_PID_CACHE_TTL, Duration::from_secs(2));
+        let cache = Mutex::new(ConnectionPidCache::default());
+        let all_gen = std::cell::Cell::new(1u64);
+        let t0 = Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        assert_eq!(
+            connection_pid_cached_with(
+                0,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| panic!("cid == 0 must not call lookup")
+            ),
+            None
+        );
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| None
+            ),
+            None
+        );
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| Some(0)
+            ),
+            None
+        );
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    clock.set(t0 + Duration::from_millis(1500));
+                    Some(99)
+                }
+            ),
+            Some(99)
+        );
+        clock.set(t0 + CONNECTION_PID_CACHE_TTL - Duration::from_millis(1));
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || {
+                    assert!(cache.try_lock().is_ok());
+                    clock.get()
+                },
+                |_| panic!("cached cid must not re-query before TTL")
+            ),
+            Some(99)
+        );
+        clock.set(t0 + CONNECTION_PID_CACHE_TTL);
+        let mut expired_requeried = false;
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    expired_requeried = true;
+                    Some(199)
+                }
+            ),
+            Some(199)
+        );
+        assert!(expired_requeried);
+        clock.set(t0);
+        let mut skew_requeried = false;
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    skew_requeried = true;
+                    Some(299)
+                }
+            ),
+            Some(299)
+        );
+        assert!(skew_requeried);
+        clock.set(t0 + CONNECTION_PID_CACHE_TTL);
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| panic!("newer entry must not be overwritten by older lookup")
+            ),
+            Some(199)
+        );
+
+        assert_eq!(
+            connection_pid_cached_with(
+                501,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| Some(100)
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            connection_pid_cached_with(
+                502,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| Some(101)
+            ),
+            Some(101)
+        );
+        assert!(cache.lock().unwrap().entries.len() <= 2);
+
+        assert_eq!(
+            connection_pid_cached_with(
+                503,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    all_gen.set(2);
+                    Some(102)
+                }
+            ),
+            None
+        );
+        let mut called = false;
+        assert_eq!(
+            connection_pid_cached_with(
+                503,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    called = true;
+                    Some(103)
+                }
+            ),
+            Some(103)
+        );
+        assert!(called);
+
+        all_gen.set(3);
+        let mut called_after = false;
+        assert_eq!(
+            connection_pid_cached_with(
+                503,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    called_after = true;
+                    Some(104)
+                }
+            ),
+            Some(104)
+        );
+        assert!(called_after);
+    }
+
+    #[test]
+    fn same_app_surface_over_in_skips_graphic_access_when_no_popup_candidate() {
+        let target = chrome_main();
+        let foreign = surface(11, 99, "", MENU_WINDOW_LAYER, 100., 50.);
+        let titled = surface(12, 42, "Sibling", 0, 100., 50.);
+        let popup = surface(13, 42, "", MENU_WINDOW_LAYER, 100., 50.);
+        let clear_windows = [foreign, titled, target.clone()];
+
+        assert_eq!(
+            same_app_surface_over_in_with(
+                &clear_windows,
+                42,
+                10,
+                150.,
+                80.,
+                || panic!("has_graphic_access must not run when surface_over_in is None"),
+                || panic!("AppKit must not run when surface_over_in is None"),
+                |_| panic!("SkyLight must not run when surface_over_in is None"),
+            ),
+            None
+        );
+
+        let with_popup = [popup.clone(), target.clone()];
+        assert_eq!(
+            same_app_surface_over_in_with(
+                &with_popup,
+                42,
+                10,
+                150.,
+                400.,
+                || panic!("has_graphic_access must not run when point misses popup"),
+                || panic!("AppKit must not run when point misses popup"),
+                |_| panic!("SkyLight must not run when point misses popup"),
+            ),
+            None
+        );
+
+        let mut checked = 0;
+        assert_eq!(
+            same_app_surface_over_in_with(
+                &with_popup,
+                42,
+                10,
+                150.,
+                80.,
+                || {
+                    checked += 1;
+                    false
+                },
+                || panic!("AppKit must not run without graphic access"),
+                |_| Some(10),
+            ),
+            None
+        );
+        assert_eq!(checked, 1);
+
+        assert_eq!(
+            same_app_surface_over_in_with(
+                &with_popup,
+                42,
+                10,
+                150.,
+                80.,
+                || {
+                    checked += 1;
+                    true
+                },
+                || Some(Some(target)),
+                |_| panic!("SkyLight must not run after AppKit returned a result"),
+            ),
+            None
+        );
+        assert_eq!(checked, 2);
     }
 }

@@ -192,10 +192,6 @@ fn macos_mount_shares(mounts: &[crate::Mount]) -> Result<Vec<SharedDir>> {
     Ok(out)
 }
 
-/// Official installer (same one the docs and the Python SDK point to).
-pub const INSTALL_URL: &str =
-    "https://raw.githubusercontent.com/trycua/cua/main/libs/lume/scripts/install.sh";
-
 /// Configuration for [`LumeRuntime`].
 #[derive(Clone, Debug)]
 pub struct LumeConfig {
@@ -210,8 +206,6 @@ pub struct LumeConfig {
     pub url: String,
     /// Start `lume serve` when the API is unreachable.
     pub spawn_serve: bool,
-    /// Run the official installer when the `lume` binary is missing.
-    pub allow_install: bool,
     /// State for Linux disk conversions and seeds (default `~/.cua/vmm/lume`).
     pub root: PathBuf,
     /// How long to wait for a booted VM to report an IP.
@@ -232,7 +226,6 @@ impl Default for LumeConfig {
                 std::env::var("LUME_API").ok().as_deref(),
             )),
             spawn_serve: true,
-            allow_install: false,
             root: default_root(),
             ip_timeout: Duration::from_secs(300),
             pull_timeout: Duration::from_secs(3600),
@@ -284,14 +277,11 @@ fn read_gateway(dir: &std::path::Path) -> Option<LumeGateway> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-/// Writes [`GATEWAY_FILE`] into `dir` atomically via a temporary file and
-/// rename (matching [`crate::netgw::write_rules_named`]) so concurrent readers
+/// Writes [`GATEWAY_FILE`] into `dir` atomically (matching [`crate::netgw::write_rules_named`]) so concurrent readers
 /// never see a half-written record.
 fn write_gateway(dir: &std::path::Path, gw: &LumeGateway) -> Result<()> {
     let path = dir.join(GATEWAY_FILE);
-    let tmp = dir.join(format!("{GATEWAY_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(gw)?)?;
-    std::fs::rename(&tmp, &path)
+    host::write_atomic(&path, &serde_json::to_vec_pretty(gw)?)
         .map_err(|e| VmmError::other(format!("write the gateway record {}: {e}", path.display())))
 }
 
@@ -1326,45 +1316,12 @@ impl LumeRuntime {
             Some(b) => b,
             // Nothing to ask: the pinned, signed Lume, into cua's own dir.
             None if source.allows_builtin() => builtin::ensure().await?,
-            None if source == builtin::LumeSource::System && !self.cfg.allow_install => {
+            // `runtime.lume = system` downloads nothing.
+            None => {
                 return Err(VmmError::missing(
                     "Lume",
                     "macOS Spaces are set to use this Mac's own Lume, and it is not installed. \
                      Choose Built-in for macOS VMs in Settings (or `cua config set runtime.lume builtin`)",
-                ));
-            }
-            // The official installer is Stable's (`lume`, its LaunchAgent and
-            // port): Local never runs it over a Stable install.
-            None if self.cfg.allow_install && !self.cfg.channel.is_local() => {
-                install_lume().await?;
-                if self.client.reachable().await {
-                    return Ok(()); // installer's LaunchAgent started it
-                }
-                self.bin().ok_or_else(|| {
-                    VmmError::missing(
-                        self.cfg.channel.lume_bin_name(),
-                        format!(
-                            "installer finished but `{}` is not on PATH",
-                            self.cfg.channel.lume_bin_name()
-                        ),
-                    )
-                })?
-            }
-            None if self.cfg.channel.is_local() => {
-                return Err(VmmError::missing(
-                    self.cfg.channel.lume_bin_name(),
-                    format!(
-                        "install it with Lume's install-local.sh, or let cua use its built-in Lume (`cua config set runtime.lume builtin`); `{}` is not on PATH",
-                        self.cfg.channel.lume_bin_name()
-                    ),
-                ));
-            }
-            None => {
-                return Err(VmmError::missing(
-                    "lume",
-                    format!(
-                        "install it with `/bin/bash -c \"$(curl -fsSL {INSTALL_URL})\"` or enable allow_install to let cua do it"
-                    ),
                 ));
             }
         };
@@ -2262,6 +2219,11 @@ impl LumeRuntime {
                 )));
             }
             if vm.status != "pulling" {
+                // Also for a base from before: one that failed this check
+                // and could not be removed must not pass on the next try.
+                if let Some((_, want)) = lume_tag_and_digest(pinned) {
+                    self.check_pulled_digest(reference, want, base_name).await?;
+                }
                 OwnedVms::default().touch(base_name);
                 return Ok(CheckpointInfo::now(
                     base_name,
@@ -2460,19 +2422,12 @@ impl LumeRuntime {
     /// Lume pulled `tag` into `base_name`, which is named for digest `want`.
     /// When the tag has moved since (or the reference pinned an older
     /// digest), the pull fetched another image: the base is removed rather
-    /// than kept under `want`'s name for every later clone to inherit. A
-    /// Lume that recorded no digest cannot be checked.
+    /// than kept under `want`'s name for every later clone to inherit. So is
+    /// a base Lume recorded no digest for: nothing shows it is `want`.
     async fn check_pulled_digest(&self, tag: &str, want: &str, base_name: &str) -> Result<()> {
-        let Some(got) = lease::pulled_digest(&host::home_dir(), base_name) else {
-            tracing::warn!(
-                base_name,
-                want,
-                "Lume recorded no manifest digest for the pulled base; it is not checked"
-            );
-            return Ok(());
-        };
+        let got = lease::pulled_digest(&host::home_dir(), base_name);
         // Registries may spell a digest's hex in upper case.
-        if got.eq_ignore_ascii_case(want) {
+        if got.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(want)) {
             return Ok(());
         }
         let note = match self.client.delete(base_name).await {
@@ -2484,11 +2439,17 @@ impl LumeRuntime {
                 " (the pulled base {base_name} could not be removed: {e}; `lume delete {base_name}`)"
             ),
         };
-        Err(VmmError::DigestMoved {
-            tag: tag.into(),
-            want: want.into(),
-            got,
-            note,
+        Err(match got {
+            Some(got) => VmmError::DigestMoved {
+                tag: tag.into(),
+                want: want.into(),
+                got,
+                note,
+            },
+            None => VmmError::Other(format!(
+                "Lume recorded no manifest digest for {tag}, so the image cannot be verified as \
+                 {want}; update Lume and try again{note}"
+            )),
         })
     }
 
@@ -2992,39 +2953,6 @@ fn map_status(s: &str) -> Status {
         "suspended" | "paused" => Status::Paused,
         other => Status::Unknown(other.into()),
     }
-}
-
-/// Run the official Lume installer (explicit opt-in only).
-pub async fn install_lume() -> Result<()> {
-    let curl = host::which("curl")
-        .ok_or_else(|| VmmError::missing("curl", "needed to download the Lume installer"))?;
-    let script = host::run(curl, &["-fsSL", INSTALL_URL]).await?;
-    tracing::info!("running the Lume installer");
-    let out = crate::exec::run_with_stdin(
-        "/bin/bash",
-        &["-s".into()],
-        Some(script.as_bytes()),
-        Some(Duration::from_secs(600)),
-    )
-    .await?;
-    out.check("lume installer")?;
-    // The installer's LaunchAgent logs to /tmp; record that cua installed
-    // it, so `cua cache prune` caps those logs (a user's own install is
-    // left alone).
-    let marker = lume_installed_marker();
-    if let Some(d) = marker.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let _ = std::fs::write(&marker, host::now_secs().to_string());
-    Ok(())
-}
-
-/// Marker file: this cua home installed Lume ([`install_lume`]).
-pub fn lume_installed_marker() -> PathBuf {
-    host::cua_home()
-        .join("vmm")
-        .join("lume")
-        .join("installed-by-cua")
 }
 
 /// Logs the Lume installer's LaunchAgent writes (`lume serve` as a daemon).
@@ -4542,6 +4470,29 @@ mod tests {
 
     use super::*;
 
+    /// The built-in Lume ([`builtin::ensure`]: pinned, checksum and signer
+    /// checked) is the only Lume cua installs: nothing here fetches a script
+    /// or feeds one to a shell.
+    #[test]
+    fn no_lume_install_runs_a_downloaded_script() {
+        for (name, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("builtin.rs", include_str!("builtin.rs")),
+        ] {
+            let code = src.split("\nmod tests {").next().unwrap();
+            for bad in [
+                "install.sh",
+                "raw.githubusercontent.com",
+                "\"/bin/bash\"",
+                "which(\"curl\")",
+            ] {
+                assert!(!code.contains(bad), "{name} has {bad}");
+            }
+        }
+        assert!(builtin::URL.contains(&format!("/lume-v{}/", builtin::VERSION)));
+        assert_eq!(builtin::SHA256.len(), 64);
+    }
+
     fn runtime_for(channel: CuaChannel, url: &str) -> LumeRuntime {
         LumeRuntime::new(LumeConfig {
             channel,
@@ -5276,6 +5227,48 @@ mod tests {
         );
     }
 
+    /// A base pinned to a digest that Lume recorded no digest for is removed
+    /// and refused, both right after its pull and when it is there already.
+    #[tokio::test]
+    async fn a_pinned_base_without_a_recorded_digest_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tag = "registry.example/test/macos:unrecorded";
+        let want = format!("sha256:{}", "c".repeat(64));
+        let pinned = format!("{tag}@{want}");
+        let base = base_vm_name(&pinned);
+        let (url, seen) = fake_lume_vms(
+            vec![mac_vm(&base, "stopped", false, "aa:00:00:00:00:01")],
+            &[],
+        )
+        .await;
+        let rt = rt_at(url, dir.path());
+        let deleted = [format!("DELETE /lume/vms/{base}")];
+
+        OwnedVms::default().mark(&base, OwnedKind::Base, Some(&pinned));
+        let err = rt.check_pulled_digest(tag, &want, &base).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert!(
+            msg.contains("no manifest digest") && msg.contains(&want),
+            "{msg}"
+        );
+        assert_eq!(posts(&seen), deleted);
+        assert!(!OwnedVms::default().list().iter().any(|r| r.name == base));
+
+        seen.lock().unwrap().clear();
+        let err = rt
+            .pull_base(&ImageSource::oci(&pinned), &base, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert_eq!(posts(&seen), deleted, "removed, and not pulled or used");
+
+        // A reference that pins no digest has nothing to check.
+        rt.pull_base(&ImageSource::oci(tag), &base, None, None)
+            .await
+            .unwrap();
+    }
+
     /// A checkpoint of a running macOS VM keeps its memory: save, clone
     /// with the state, resume the source from its own state. A fork of a
     /// checkpoint with a state carries the state.
@@ -5979,6 +5972,25 @@ mod tests {
             let err = exec.login().unwrap_err();
             assert!(err.to_string().contains("forwards no SSH port"), "{err}");
         }
+    }
+
+    #[test]
+    fn gateway_records_written_at_once_do_not_break_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = LumeGateway {
+            network: "gateway:/a".into(),
+            ports: [(22, 50022)].into(),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_gateway(dir.path(), &gw).unwrap();
+                        assert!(read_gateway(dir.path()).is_some());
+                    }
+                });
+            }
+        });
     }
 
     #[test]

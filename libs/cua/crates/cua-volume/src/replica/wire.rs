@@ -24,6 +24,10 @@ use crate::backend::{Condition, ObjectMeta, VersionInfo};
 /// Largest frame accepted.
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 
+/// The most content one reply carries, with room for its JSON in the frame.
+/// More is read in ranges.
+pub const MAX_CONTENT: usize = MAX_FRAME - 16 * 1024;
+
 /// Which link of the pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,6 +147,10 @@ pub struct Pending {
     /// Offset and length of an inline body in the frame's data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<(u64, u64)>,
+    /// A write made now, not one saved while the owner was away: with no
+    /// condition it replaces the head, whatever that is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
 }
 
 /// What the owner did with one pending change.

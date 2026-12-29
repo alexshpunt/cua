@@ -1,43 +1,22 @@
 // Hook for making agent requests
 // Adapted from cloud/src/website/app/hooks/playground/useAgentRequest.ts
 
-import { useRef, useCallback } from 'react';
+import { useRef, useCallback, useEffect } from 'react';
 import { usePlayground, useChat, useChatDispatch } from './usePlayground';
 import { classifyTrajectoryError, usePlaygroundTelemetry } from '../telemetry';
 import type { ComputerInfo } from '../adapters/types';
-import type { AgentMessage, ChatAction, Computer, Model, UserMessage } from '../types';
-import { getComputerId, isVM, isCustomComputer } from '../types';
+import type { AgentRun, UnresolvedStep } from '../context/agentRuns';
+import type { AgentMessage, ChatAction, Computer, UserMessage } from '../types';
+import { getComputerId, getComputerName, isVM } from '../types';
 import {
   AgentRequestRejectedError,
   createAgentResponse,
   type AgentResponse,
 } from '../utils/agentClient';
 import { requireSecureAgentUrl } from '../utils/endpointUrl';
+import { getErrorMessage } from '../utils/errors';
 
 type Messages = (UserMessage | AgentMessage)[];
-
-/**
- * One run of the agent loop. The chat, model and computer are fixed when it starts, so switching
- * chats or computers while it runs cannot redirect it or change which credentials it uses.
- */
-interface AgentRun {
-  id: number;
-  chatId: string;
-  model: Model;
-  computer: ComputerInfo;
-  abortController: AbortController;
-  startTime: number;
-  iterationCount: number;
-  stopReason: 'manual' | 'timeout' | null;
-}
-
-/** A step that was sent but whose outcome never came back. */
-interface UnresolvedStep {
-  idempotencyKey: string;
-  messages: Messages;
-  modelId: string;
-  computerId: string;
-}
 
 const OUTCOME_UNKNOWN_NOTE =
   'The agent may already have carried out this step. Check the screen before you try again.';
@@ -49,26 +28,46 @@ function matchesComputerId(info: ComputerInfo, id: string): boolean {
 }
 
 /**
- * The record a chat's requests use for both their destination and their credentials.
+ * The listed record a chat's requests use for both their destination and their credentials, or
+ * undefined if the computer is no longer listed.
  * Matches via getComputerId (vmId for cloud VMs, matching useSelectedComputer) first, falling back
  * to computer.id for non-custom records keyed by database id.
- * There is no port-guessing fallback: sandboxes no longer run an in-guest agent server.
+ * The URL saved in the chat is never used: the user may have removed that computer since.
  * TODO(cua-sdk): drive the sandbox through @trycua/cua.
  */
-function resolveChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo {
+function findChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo | undefined {
   const computerId = getComputerId(computer);
   return (
     (computerId ? computers.find((c) => matchesComputerId(c, computerId)) : undefined) ??
     (computerId !== computer.id && computer.id
       ? computers.find((c) => !c.isCustom && c.id === computer.id)
-      : undefined) ?? {
-      id: computerId || computer.id,
-      name: computer.name,
-      vncUrl: isVM(computer) ? (computer.vncUrl ?? '') : '',
-      agentUrl: isCustomComputer(computer) ? computer.url : '',
-      status: 'running',
-    }
+      : undefined)
   );
+}
+
+/** Most agent steps one message or retry may run, unless `maxAgentSteps` says otherwise. */
+export const DEFAULT_MAX_AGENT_STEPS = 100;
+
+/** Longest one agent step may take, including retries while the server is busy. */
+export const REQUEST_TIMEOUT_SECONDS = 60;
+
+// Anything but a positive integer (0, NaN, Infinity) would switch the limit off or block every run
+function resolveMaxSteps(maxSteps: number | undefined): number {
+  return maxSteps !== undefined && Number.isSafeInteger(maxSteps) && maxSteps > 0
+    ? maxSteps
+    : DEFAULT_MAX_AGENT_STEPS;
+}
+
+/** Wait for an adapter, which cannot be cancelled, but no longer than until the run is aborted. */
+function untilAborted<T>(result: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(result)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 /**
@@ -78,7 +77,13 @@ function resolveChatComputer(computer: Computer, computers: ComputerInfo[]): Com
  * @returns Object with sendMessage, stopResponse, and retry handlers
  */
 export function useAgentRequest() {
-  const { adapters, state, dispatch: playgroundDispatch } = usePlayground();
+  const {
+    adapters,
+    state,
+    dispatch: playgroundDispatch,
+    agentRuns,
+    maxAgentSteps,
+  } = usePlayground();
   const chatState = useChat();
   const chatDispatch = useChatDispatch();
   const {
@@ -88,26 +93,20 @@ export function useAgentRequest() {
     trackTrajectoryStopped,
   } = usePlaygroundTelemetry();
 
-  // Active runs and unresolved steps by chat id: a ChatProvider can be reused for another chat
-  // while an earlier chat's run is still going.
-  const runsRef = useRef(new Map<string, AgentRun>());
-  const latestRunIdRef = useRef(new Map<string, number>());
-  const nextRunIdRef = useRef(0);
-  const unresolvedStepsRef = useRef(new Map<string, UnresolvedStep>());
-
   // Keep a ref to the latest chat state to avoid stale closure issues
   // Update synchronously during render (not in useEffect) to ensure it's always current
   const chatStateRef = useRef(chatState);
   chatStateRef.current = chatState;
 
-  // Update the local chat state, unless it now belongs to a different chat
+  // Runs started by an earlier instance of this hook report to whichever one shows the chat now
+  useEffect(
+    () => agentRuns.attachView(chatState.id, chatDispatch),
+    [agentRuns, chatState.id, chatDispatch]
+  );
+
   const dispatchToChat = useCallback(
-    (chatId: string, action: ChatAction) => {
-      if (chatStateRef.current.id === chatId) {
-        chatDispatch(action);
-      }
-    },
-    [chatDispatch]
+    (chatId: string, action: ChatAction) => agentRuns.dispatchToChat(chatId, action),
+    [agentRuns]
   );
 
   // Helper to set generating state globally
@@ -133,16 +132,31 @@ export function useAgentRequest() {
     [dispatchToChat, playgroundDispatch]
   );
 
+  // Report whether the latest save worked, so the user knows when a chat would not survive a reload
+  const reportSave = useCallback(
+    (error?: unknown) => {
+      playgroundDispatch({
+        type: 'SET_PERSISTENCE_ERROR',
+        payload: error === undefined ? null : getErrorMessage(error),
+      });
+    },
+    [playgroundDispatch]
+  );
+
   // Persist messages via adapter
   const persistMessages = useCallback(
     async (chatId: string, messages: Messages) => {
       try {
-        await adapters.persistence.saveMessages(chatId, messages as AgentMessage[]);
+        await agentRuns.enqueueSave(chatId, () =>
+          adapters.persistence.saveMessages(chatId, messages as AgentMessage[])
+        );
+        reportSave();
       } catch (error) {
         console.error('Failed to persist messages:', error);
+        reportSave(error);
       }
     },
-    [adapters.persistence]
+    [adapters.persistence, agentRuns, reportSave]
   );
 
   // Persist title via adapter
@@ -151,13 +165,17 @@ export function useAgentRequest() {
       try {
         const chat = state.chats.find((c) => c.id === chatId);
         if (chat) {
-          await adapters.persistence.saveChat({ ...chat, name: title });
+          await agentRuns.enqueueSave(chatId, () =>
+            adapters.persistence.saveChat({ ...chat, name: title })
+          );
+          reportSave();
         }
       } catch (error) {
         console.error('Failed to persist title:', error);
+        reportSave(error);
       }
     },
-    [adapters.persistence, state.chats]
+    [adapters.persistence, agentRuns, state.chats, reportSave]
   );
 
   const showError = useCallback(
@@ -170,21 +188,37 @@ export function useAgentRequest() {
   // Clear a run's progress state. Does nothing if the run has already ended.
   const endRun = useCallback(
     (run: AgentRun) => {
-      if (runsRef.current.get(run.chatId) !== run) return;
-      runsRef.current.delete(run.chatId);
+      if (!agentRuns.end(run)) return;
       setGlobalGenerating(run.chatId, false);
       dispatchToChat(run.chatId, { type: 'SET_WAITING', payload: false });
       dispatchToChat(run.chatId, { type: 'SET_RETRY_STATE', payload: null });
     },
-    [dispatchToChat, setGlobalGenerating]
+    [agentRuns, dispatchToChat, setGlobalGenerating]
+  );
+
+  const stopRun = useCallback(
+    (chatId: string, reason: 'manual' | 'timeout') => {
+      const run = agentRuns.abort(chatId, reason);
+      if (run) endRun(run);
+    },
+    [agentRuns, endRun]
   );
 
   // Send one agent step and return its reply
   const sendStep = useCallback(
     async (run: AgentRun, messages: Messages): Promise<AgentResponse> => {
-      const { chatId, model, computer } = run;
+      const { chatId, model } = run;
       const { signal } = run.abortController;
 
+      // Ask the adapter each time: the computer may have been removed since the chat was saved, in
+      // another tab, or while this run was going.
+      const computers = await untilAborted(adapters.computer.listComputers(), signal);
+      const computer = findChatComputer(run.computer, computers);
+      if (!computer) {
+        throw new Error(
+          `The sandbox "${getComputerName(run.computer)}" has been removed, so the request was not sent. Select another sandbox to continue.`
+        );
+      }
       if (!computer.agentUrl) {
         throw new Error(
           'This computer has no agent endpoint. Configure an agent URL (a server exposing POST /responses).'
@@ -192,8 +226,10 @@ export function useAgentRequest() {
       }
       const agentUrl = requireSecureAgentUrl(computer.agentUrl);
 
-      const inferenceConfig = await adapters.inference.getConfig(computer);
-      signal.throwIfAborted();
+      const inferenceConfig = await untilAborted(
+        adapters.inference.getConfig(computer, model),
+        signal
+      );
 
       // The inference API URL goes in env, not as the agent server URL
       const env: Record<string, string> = { ...inferenceConfig.env };
@@ -206,7 +242,7 @@ export function useAgentRequest() {
 
       // Repeating an unresolved step keeps its key, so a server that supports idempotency keys can
       // recognize it. Any other step gets a new one.
-      const unresolved = unresolvedStepsRef.current.get(chatId);
+      const unresolved = agentRuns.unresolvedSteps.get(chatId);
       const step: UnresolvedStep =
         unresolved?.messages === messages &&
         unresolved.modelId === model.id &&
@@ -218,7 +254,7 @@ export function useAgentRequest() {
               modelId: model.id,
               computerId: computer.id,
             };
-      unresolvedStepsRef.current.set(chatId, step);
+      agentRuns.unresolvedSteps.set(chatId, step);
 
       try {
         const response = await createAgentResponse(
@@ -238,7 +274,7 @@ export function useAgentRequest() {
             apiKey: inferenceConfig.apiKey,
             signal,
             onRetry: (attempt, maxRetries) => {
-              if (runsRef.current.get(chatId) !== run) return;
+              if (agentRuns.get(chatId) !== run) return;
               dispatchToChat(chatId, {
                 type: 'SET_RETRY_STATE',
                 payload: { attempt, maxRetries },
@@ -247,28 +283,25 @@ export function useAgentRequest() {
           }
         );
         signal.throwIfAborted();
-        if (
-          runsRef.current.get(chatId) === run &&
-          unresolvedStepsRef.current.get(chatId) === step
-        ) {
-          unresolvedStepsRef.current.delete(chatId);
+        if (agentRuns.get(chatId) === run && agentRuns.unresolvedSteps.get(chatId) === step) {
+          agentRuns.unresolvedSteps.delete(chatId);
         }
         return response;
       } catch (error) {
         if (
           error instanceof AgentRequestRejectedError &&
-          runsRef.current.get(chatId) === run &&
-          unresolvedStepsRef.current.get(chatId) === step
+          agentRuns.get(chatId) === run &&
+          agentRuns.unresolvedSteps.get(chatId) === step
         ) {
-          unresolvedStepsRef.current.delete(chatId);
+          agentRuns.unresolvedSteps.delete(chatId);
         }
         throw error;
       }
     },
-    [adapters.inference, dispatchToChat]
+    [adapters.computer, adapters.inference, agentRuns, dispatchToChat]
   );
 
-  // Run the agent loop until the agent replies with a message, fails, or is stopped
+  // Run the agent loop until the agent replies with a message, fails, is stopped, or runs out of steps
   const runAgent = useCallback(
     async (run: AgentRun, initialMessages: Messages) => {
       const { chatId, model } = run;
@@ -280,20 +313,33 @@ export function useAgentRequest() {
           playgroundDispatch({ type: 'RESET_REQUEST_START_TIME', payload: { chatId } });
           dispatchToChat(chatId, { type: 'SET_RETRY_STATE', payload: null });
 
-          const res = await sendStep(run, messages);
+          // Enforced here and not by the countdown on screen, which stops when another chat is open
+          const timer = setTimeout(() => {
+            if (agentRuns.get(chatId) === run) stopRun(chatId, 'timeout');
+          }, REQUEST_TIMEOUT_SECONDS * 1000);
+          let res: AgentResponse;
+          try {
+            res = await sendStep(run, messages);
+          } finally {
+            clearTimeout(timer);
+          }
           run.iterationCount += 1;
 
-          if (res?.status === 'failed' && res.error) {
+          // A failure can come without a reason: servers send the text of the exception, which can
+          // be empty. Going on would send the failed step again, up to the step limit.
+          const failed = res.status === 'failed';
+          if (failed || !res.output) {
             trackTrajectoryFailed({ model, errorType: 'agent_error' });
             endRun(run);
-            if (!runsRef.current.has(chatId) && latestRunIdRef.current.get(chatId) === run.id) {
-              showError(chatId, res.error);
+            if (!agentRuns.isSuperseded(run)) {
+              showError(
+                chatId,
+                res.error ||
+                  (failed
+                    ? 'The agent failed without giving a reason.'
+                    : 'The agent sent no reply.')
+              );
             }
-            return;
-          }
-
-          if (!res?.output) {
-            endRun(run);
             return;
           }
 
@@ -310,15 +356,26 @@ export function useAgentRequest() {
             endRun(run);
             return;
           }
+
+          if (run.iterationCount >= run.maxSteps) {
+            trackTrajectoryFailed({ model, errorType: 'step_limit' });
+            endRun(run);
+            if (!agentRuns.isSuperseded(run)) {
+              showError(
+                chatId,
+                `Stopped at the limit of ${run.maxSteps} steps before the agent finished. Try again to let it continue.`
+              );
+            }
+            return;
+          }
         }
       } catch (error) {
         endRun(run);
-        const isSuperseded =
-          runsRef.current.has(chatId) || latestRunIdRef.current.get(chatId) !== run.id;
+        const isSuperseded = agentRuns.isSuperseded(run);
 
         if (run.stopReason === 'manual') {
-          if (!isSuperseded && unresolvedStepsRef.current.get(chatId)?.messages === messages) {
-            unresolvedStepsRef.current.delete(chatId);
+          if (!isSuperseded && agentRuns.unresolvedSteps.get(chatId)?.messages === messages) {
+            agentRuns.unresolvedSteps.delete(chatId);
           }
           trackTrajectoryStopped({ model });
           return;
@@ -326,11 +383,11 @@ export function useAgentRequest() {
 
         console.error('Agent request error:', error);
         const timedOut = run.stopReason === 'timeout';
-        let message = error instanceof Error ? error.message : 'Unknown error';
+        let message = getErrorMessage(error);
         if (timedOut) {
           message = 'Request timed out.';
         }
-        if (unresolvedStepsRef.current.get(chatId)?.messages === messages) {
+        if (agentRuns.unresolvedSteps.get(chatId)?.messages === messages) {
           message = `${message.replace(/\.$/, '')}. ${OUTCOME_UNKNOWN_NOTE}`;
         }
 
@@ -345,7 +402,9 @@ export function useAgentRequest() {
       playgroundDispatch,
       dispatchToChat,
       sendStep,
+      agentRuns,
       endRun,
+      stopRun,
       showError,
       setMessages,
       persistMessages,
@@ -357,42 +416,44 @@ export function useAgentRequest() {
 
   // Start a run for the current chat. Returns null, with an error shown, if it is not ready.
   const startRun = useCallback((): AgentRun | null => {
-    const { id: chatId, model, computer } = chatStateRef.current;
+    const { id: chatId, model, computer, messages } = chatStateRef.current;
 
     if (!model || !computer) {
       const missing = model ? 'sandbox' : 'model';
-      console.warn(`[useAgentRequest] No ${missing} selected. Chat state:`, {
-        chatId,
-        model,
-        computer,
-      });
+      console.warn(`[useAgentRequest] No ${missing} selected.`);
       showError(chatId, `Please select a ${missing} before sending a message.`);
       return null;
     }
 
-    const run: AgentRun = {
-      id: ++nextRunIdRef.current,
+    if (agentRuns.isUnloaded({ id: chatId, messages })) {
+      showError(
+        chatId,
+        'The saved messages in this chat have not loaded, so nothing was sent. Open the chat again to load them.'
+      );
+      return null;
+    }
+
+    const run = agentRuns.start({
       chatId,
       model,
-      computer: resolveChatComputer(computer, state.computers),
+      computer,
+      maxSteps: resolveMaxSteps(maxAgentSteps),
       abortController: new AbortController(),
       startTime: Date.now(),
       iterationCount: 0,
       stopReason: null,
-    };
-    runsRef.current.set(chatId, run);
-    latestRunIdRef.current.set(chatId, run.id);
+    });
     dispatchToChat(chatId, { type: 'SET_ERROR', payload: null });
     setGlobalGenerating(chatId, true);
     dispatchToChat(chatId, { type: 'SET_WAITING', payload: true });
     return run;
-  }, [state.computers, dispatchToChat, setGlobalGenerating, showError]);
+  }, [agentRuns, maxAgentSteps, dispatchToChat, setGlobalGenerating, showError]);
 
   const handleSendMessage = useCallback(async () => {
     const { currentInput, computer, messages, id: chatId } = chatStateRef.current;
 
     // One run per chat: a second one would act on the same screen at the same time
-    if (!currentInput.trim() || runsRef.current.has(chatId)) return;
+    if (!currentInput.trim() || agentRuns.get(chatId)) return;
 
     const run = startRun();
     if (!run) return;
@@ -429,6 +490,7 @@ export function useAgentRequest() {
 
     await runAgent(run, updatedMessages);
   }, [
+    agentRuns,
     chatDispatch,
     setMessages,
     persistMessages,
@@ -438,32 +500,21 @@ export function useAgentRequest() {
     trackMessageSent,
   ]);
 
-  const stopRun = useCallback(
-    (reason: 'manual' | 'timeout') => {
-      const run = runsRef.current.get(chatStateRef.current.id);
-      if (!run) return;
-      run.stopReason = reason;
-      if (reason === 'manual') {
-        unresolvedStepsRef.current.delete(run.chatId);
-      }
-      run.abortController.abort();
-      endRun(run);
-    },
-    [endRun]
+  const handleStopResponse = useCallback(
+    () => stopRun(chatStateRef.current.id, 'manual'),
+    [stopRun]
   );
-
-  const handleStopResponse = useCallback(() => stopRun('manual'), [stopRun]);
-  const handleTimeout = useCallback(() => stopRun('timeout'), [stopRun]);
+  const handleTimeout = useCallback(() => stopRun(chatStateRef.current.id, 'timeout'), [stopRun]);
 
   const handleRetry = useCallback(async () => {
     const { messages, id: chatId } = chatStateRef.current;
 
-    if (!messages || messages.length === 0 || runsRef.current.has(chatId)) return;
+    if (!messages || messages.length === 0 || agentRuns.get(chatId)) return;
 
     const run = startRun();
     if (!run) return;
     await runAgent(run, messages);
-  }, [startRun, runAgent]);
+  }, [agentRuns, startRun, runAgent]);
 
   return {
     handleSendMessage,

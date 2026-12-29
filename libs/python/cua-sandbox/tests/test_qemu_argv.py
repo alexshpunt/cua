@@ -3,7 +3,10 @@ explicit formats, escaped paths, no shell."""
 
 from __future__ import annotations
 
+import dataclasses
+import gzip
 import hashlib
+import json
 import os
 import re
 import stat
@@ -25,7 +28,7 @@ from cua_sandbox.runtime import qemu
 from cua_sandbox.runtime._qemu_process import QemuProcesses
 from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime, QEMUWSL2Runtime
 
-from ._disks import FakeProcesses, qcow2
+from ._disks import FakeProcesses, fake_qemu_img_create, qcow2
 
 NASTY = "a,file=b,$(id);'x"
 BAD_NAMES = ["", "a,b", "a b", "$(id)", "a;b", "../a", "-a", ".a", "a/b", "a'b", "a\n", "x" * 65]
@@ -90,12 +93,13 @@ def host(monkeypatch, tmp_path):
             except RuntimeError as exc:
                 err = str(exc)
         elif "create" in cmd:
-            Path(cmd[-2]).write_bytes(qcow2())
+            fake_qemu_img_create(cmd)
         return subprocess.CompletedProcess(cmd, 1 if err else 0, out, err)
 
     monkeypatch.setenv("CUA_SANDBOX_LEGACY_QEMU", "1")
     monkeypatch.setenv("CUA_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(overlay, "_qemu_img", lambda: "qemu-img")
     monkeypatch.setattr("platform.system", lambda: "Linux")
     monkeypatch.setattr("platform.machine", lambda: "x86_64")
     monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_bin", lambda self: "qemu-system-x86_64")
@@ -103,7 +107,7 @@ def host(monkeypatch, tmp_path):
     monkeypatch.setattr(QemuProcesses, "_signal", lambda self, pid, force: procs.signal(pid))
     monkeypatch.setattr(sandbox_state, "save", lambda name, **kw: states.update({name: kw}))
     monkeypatch.setattr(sandbox_state, "load", lambda name: states.get(name))
-    monkeypatch.setattr(sandbox_state, "update", lambda name, **kw: None)
+    monkeypatch.setattr(sandbox_state, "update", lambda name, **kw: states[name].update(kw))
     monkeypatch.setattr(sandbox_state, "delete", lambda name: None)
 
     async def ready(self, info, timeout=120):
@@ -111,6 +115,12 @@ def host(monkeypatch, tmp_path):
 
     monkeypatch.setattr(QEMUBaremetalRuntime, "is_ready", ready)
     monkeypatch.setattr(QEMUBaremetalRuntime, "_send_boot_key", ready)
+
+    async def loaded(*_args):
+        return None
+
+    monkeypatch.setattr(QEMUBaremetalRuntime, "_restore_snapshot", loaded)
+    monkeypatch.setattr(QEMUBaremetalRuntime, "_drop_snapshot", loaded)
     return procs
 
 
@@ -120,6 +130,11 @@ def _disk(tmp_path: Path, name: str = f"{NASTY}.qcow2") -> Path:
     return disk
 
 
+def _without_launch_paths(cmd: list[str]) -> list[str]:
+    """``cmd`` without the socket and the pidfile, which are new for every launch."""
+    return [arg for i, arg in enumerate(cmd) if cmd[i - 1] not in ("-qmp", "-pidfile")]
+
+
 @pytest.mark.parametrize("os_type", ["linux", "windows", "android"])
 @pytest.mark.parametrize("suffix", [".qcow2", ".iso"])
 async def test_baremetal_start_and_resume(host, monkeypatch, tmp_path, os_type, suffix):
@@ -127,15 +142,23 @@ async def test_baremetal_start_and_resume(host, monkeypatch, tmp_path, os_type, 
     firmware.write_bytes(b"code")
     monkeypatch.setattr(qemu, "_locate_uefi_firmware", lambda _dir: (firmware, firmware))
     disk = _disk(tmp_path, f"{NASTY}{suffix}")
-    image = Image.from_file(str(disk), os_type=os_type)
-    runtime = QEMUBaremetalRuntime()
-    await runtime.start(image, "vm", ephemeral=False)
-    await runtime.resume(image, "vm")
+    image = Image.from_file(str(disk), os_type=os_type).expose(8080)
+    runtime = QEMUBaremetalRuntime(extra_args=["-rtc", "base=utc"])
+    started = await runtime.start(image, "vm", ephemeral=False, enable_kvm=False)
+    sandbox_state.update("vm", status="suspended")
+    # Another process resumes it: all it has is the state file.
+    resumed = await QEMUBaremetalRuntime().resume(image, "vm")
+    assert dataclasses.replace(resumed, qmp_port=started.qmp_port) == started
     assert len(host.launched) == len(set(host.sockets)) == 2
     for cmd in host.launched:
         check_argv(cmd)
         assert "-qmp" in cmd and "-pidfile" in cmd
-    assert any(f"file={opt_value(disk)}," in arg for arg in host.launched[0])
+    first, second = (_without_launch_paths(cmd) for cmd in host.launched)
+    assert second == [*first, "-S"]
+    if suffix == ".iso":
+        assert any(f"file={opt_value(disk)}," in arg for arg in first)
+    else:
+        assert not any(opt_value(disk) in arg for arg in first)
     await runtime.stop("vm")
     assert not any(socket.parent.exists() for socket in host.sockets)
 
@@ -166,13 +189,38 @@ async def test_wsl2_start(host, monkeypatch, tmp_path, os_type):
     await runtime.start(Image.from_file(str(disk), os_type=os_type), "vm")
     [cmd] = host.launched
     check_argv(cmd)
-    assert f"file={opt_value(disk)},format=qcow2,if=virtio" in cmd
+    [drive] = [arg for arg in cmd if arg.endswith(",format=qcow2,if=virtio")]
+    assert "/sessions/vm-" in drive and opt_value(disk) not in drive
     assert cmd[-2:] == ["-device", "x y;$(id)"]
     await runtime.stop("vm")
     assert host.commands == {} and len(host.signalled) == 1
     # Programs run directly: a file name is always one argument of its own.
-    assert all(c[:2] == ["wsl", "--exec"] for c in host.all)
+    assert all(c[:2] == ["wsl", "--exec"] or c[1] == "create" for c in host.all)
     assert not {"bash", "sh", "-c"} & {arg for c in host.all for arg in c}
+
+
+@pytest.mark.parametrize("ephemeral", [True, False])
+@pytest.mark.parametrize("via", ["from_file", "disk_path"])
+@pytest.mark.parametrize("runtime_class", [QEMUBaremetalRuntime, QEMUWSL2Runtime])
+async def test_a_callers_disk_is_only_a_backing_file(host, tmp_path, runtime_class, via, ephemeral):
+    disk = _disk(tmp_path)
+    original = disk.read_bytes()
+    if via == "from_file":
+        image, opts = Image.from_file(str(disk), os_type="linux"), {}
+    else:
+        image, opts = Image.linux(kind="vm"), {"disk_path": str(disk)}
+    runtime = runtime_class(**({"use_sdk": False} if runtime_class is QEMUBaremetalRuntime else {}))
+    for _ in range(2):  # a name that is used again gets a new overlay
+        await runtime.start(image, "vm", ephemeral=ephemeral, **opts)
+    drives = [cmd[cmd.index("-drive") + 1] for cmd in host.launched]
+    assert len(set(drives)) == 2
+    for drive in drives:
+        booted = Path(re.search(r"file=(.*),format=qcow2", drive)[1].replace(",,", ","))
+        assert booted.parent == overlay.images_dir().resolve() / "sessions"
+        backing = Path(overlay.read_header(booted).backing)
+        assert backing != booted and backing.samefile(disk)
+    await runtime.stop("vm")
+    assert disk.read_bytes() == original
 
 
 @pytest.mark.parametrize("name", BAD_NAMES)
@@ -555,40 +603,264 @@ def test_a_finished_build_is_private_and_used_again(host, builder):
 # -- pull_qemu_image ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("good", [True, False])
-def test_a_pulled_disk_is_checked_before_it_is_kept(monkeypatch, tmp_path, good):
-    import sys
-    from types import ModuleType, SimpleNamespace
+REPO = "example/n"
 
-    from cua_sandbox.registry.media_types import QEMU_DISK
 
-    from ._disks import overlay_of
+@pytest.fixture
+def registry(monkeypatch, tmp_path):
+    """A registry on this machine that the real oras client talks to."""
+    import re
+    import threading
+    from functools import partial
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
 
+    import oras.provider
+
+    store = SimpleNamespace(blobs={}, manifests={}, requests=[])
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def reply(self, status, body=b"", **headers):
+            self.send_response(status)
+            for key, value in {"Content-Length": str(len(body)), **headers}.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def handle_request(self):
+            data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            url = urlsplit(self.path)
+            store.requests.append((self.command, url.path))
+            match = re.fullmatch(rf"/v2/{REPO}/(blobs|manifests)/(.*)", url.path)
+            if not match:
+                return self.reply(404)
+            kind, key = match.groups()
+            if self.command == "POST":
+                return self.reply(202, Location=f"/v2/{REPO}/blobs/uploads/1")
+            if self.command == "PUT":
+                if kind == "blobs":
+                    key = parse_qs(url.query)["digest"][0]
+                getattr(store, kind)[key] = data
+                return self.reply(201)
+            found = getattr(store, kind).get(key)
+            return self.reply(404) if found is None else self.reply(200, found)
+
+        do_GET = do_HEAD = do_POST = do_PUT = handle_request
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # no registry logins of this user
     monkeypatch.setenv("CUA_HOME", str(tmp_path / "home"))
     monkeypatch.setattr("cua_sandbox.registry.cache.CACHE_ROOT", tmp_path / "cache")
-    data = qcow2() if good else overlay_of("/etc/passwd", "raw")
-    manifests = ModuleType("cua_sandbox.registry.manifest")
-    digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
-    manifests.get_manifest = lambda _ref: {"layers": [{"mediaType": QEMU_DISK, "digest": digest}]}
-    monkeypatch.setitem(sys.modules, manifests.__name__, manifests)
-    registry = SimpleNamespace(get_blob=lambda *_: SimpleNamespace(content=data))
-    monkeypatch.setattr("oras.provider.Registry", lambda: registry)
+    monkeypatch.setattr(oras.provider, "Registry", partial(oras.provider.Registry, insecure=True))
+    store.host = f"127.0.0.1:{server.server_port}"
+    store.ref = f"{store.host}/{REPO}"
+    yield store
+    server.shutdown()
+    server.server_close()
+    thread.join()
 
+
+def _sha256(data: bytes) -> str:
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def _publish_disk(registry, data: bytes, reference: str = "t") -> str:
+    """Put a one-layer disk image in the registry; returns its manifest digest."""
+    from cua_sandbox.registry.media_types import QEMU_DISK
+
+    registry.blobs[_sha256(data)] = data
+    layer = {"mediaType": QEMU_DISK, "digest": _sha256(data), "size": len(data)}
+    manifest = json.dumps({"layers": [layer]}).encode()
+    registry.manifests[reference] = registry.manifests[_sha256(manifest)] = manifest
+    return _sha256(manifest)
+
+
+@pytest.mark.parametrize("good", [True, False])
+def test_a_pulled_disk_is_checked_before_it_is_kept(registry, tmp_path, good):
+    from ._disks import overlay_of
+
+    data = qcow2() if good else overlay_of("/etc/passwd", "raw")
+    _publish_disk(registry, data)
     dest = tmp_path / "dest"
     if good:
-        assert qemu_builder.pull_qemu_image("ghcr.io/example/n:t", dest)[1].read_bytes() == data
+        assert qemu_builder.pull_qemu_image(f"{registry.ref}:t", dest)[1].read_bytes() == data
     else:
         with pytest.raises(ValueError, match="backing file"):
-            qemu_builder.pull_qemu_image("ghcr.io/example/n:t", dest)
+            qemu_builder.pull_qemu_image(f"{registry.ref}:t", dest)
         assert list(dest.iterdir()) == []
 
 
-def test_a_damaged_blob_is_refused():
-    from types import SimpleNamespace
+def test_a_pushed_image_can_be_pulled(registry, tmp_path):
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    config = qemu_builder.QEMUImageConfig(guest_os="linux", version="24.04")
+    qemu_builder.push_image(disk, f"{registry.ref}:v1", config)
 
-    registry = SimpleNamespace(get_blob=lambda *_: SimpleNamespace(content=b"short"))
+    pulled_config, pulled = qemu_builder.pull_qemu_image(f"{registry.ref}:v1")
+    assert pulled.read_bytes() == qcow2()
+    assert pulled_config == config
+    assert pulled.is_relative_to(tmp_path / "cache")
+
+    before = len(registry.requests)
+    assert qemu_builder.pull_qemu_image(f"{registry.ref}:v1") == (config, pulled)
+    assert len(registry.requests) == before  # served from the cache
+
+
+def test_a_digest_names_exactly_one_manifest(registry, tmp_path):
+    from cua_sandbox.registry.cache import ImageCache
+
+    digest = _publish_disk(registry, qcow2())
+    _, disk = qemu_builder.pull_qemu_image(f"{registry.ref}:ignored@{digest}")
+    assert disk.read_bytes() == qcow2()
+    assert ("GET", f"/v2/{REPO}/manifests/{digest}") in registry.requests
+    [image] = ImageCache().list_images()
+    assert image["tag"] == digest and Path(image["path"]) == disk.parent
+
+    other = "sha256:" + "0" * 64
+    registry.manifests[other] = registry.manifests[digest]
     with pytest.raises(RuntimeError, match="is damaged"):
-        qemu_builder._get_blob(registry, "ghcr.io/example/n", "sha256:" + "0" * 64)
+        qemu_builder.pull_qemu_image(f"{registry.ref}@{other}")
+    assert len(ImageCache().list_images()) == 1
+
+
+def test_a_missing_image_is_an_http_error(registry):
+    import requests
+
+    with pytest.raises(requests.HTTPError, match="404"):
+        qemu_builder.pull_qemu_image(f"{registry.ref}:missing")
+
+
+def test_a_digest_cannot_be_pushed_to(registry, tmp_path):
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    with pytest.raises(ValueError, match="not to a digest"):
+        qemu_builder.push_image(disk, f"{registry.ref}@{_sha256(b'')}")
+    assert registry.requests == []
+
+
+def test_an_invalid_reference_reaches_neither_the_registry_nor_the_disk(registry, tmp_path):
+    dest = tmp_path / "dest"
+    with pytest.raises(ValueError, match="Invalid image reference"):
+        qemu_builder.pull_qemu_image(f"{registry.host}/example/../n:t", dest)
+    assert registry.requests == [] and not dest.exists()
+
+
+def _publish_parts(registry, *parts, **changes) -> None:
+    """Put a disk of gzip layers in the registry: (number, total, content)."""
+    from cua_sandbox.registry.media_types import QEMU_DISK_GZIP
+
+    layers = []
+    for number, total, content in parts:
+        blob = gzip.compress(content)
+        registry.blobs[_sha256(blob)] = blob
+        layer = {
+            "mediaType": QEMU_DISK_GZIP,
+            "digest": _sha256(blob),
+            "size": changes.get("size", len(blob)),
+            "annotations": {
+                "org.trycua.qemu.part.number": str(number),
+                "org.trycua.qemu.part.total": str(total),
+                "org.trycua.qemu.uncompressed-size": str(changes.get("unpacked", len(content))),
+            },
+        }
+        layers.append(layer)
+    registry.manifests["t"] = json.dumps({"layers": layers}).encode()
+
+
+def test_a_damaged_blob_is_refused(registry, tmp_path):
+    _publish_disk(registry, qcow2())
+    registry.blobs[_sha256(qcow2())] = b"short"
+    with pytest.raises(RuntimeError, match="is damaged"):
+        qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+    assert list((tmp_path / "dest").iterdir()) == []
+
+
+def test_a_layer_that_unpacks_to_more_than_it_states_is_refused(registry, tmp_path):
+    import tracemalloc
+
+    bomb = qcow2() + bytes(64 << 20)
+    _publish_parts(registry, (1, 1, bomb), unpacked=len(qcow2()))
+    del bomb
+    tracemalloc.start()
+    try:
+        with pytest.raises(RuntimeError, match="does not have the"):
+            qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+        assert tracemalloc.get_traced_memory()[1] < 16 << 20
+    finally:
+        tracemalloc.stop()
+    assert list((tmp_path / "dest").iterdir()) == []
+
+
+def test_a_disk_is_not_held_in_memory(registry, tmp_path):
+    import tracemalloc
+
+    disk = qcow2() + bytes(64 << 20)
+    _publish_parts(registry, (1, 1, disk))
+    tracemalloc.start()
+    try:
+        _, pulled = qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+        assert tracemalloc.get_traced_memory()[1] < 16 << 20
+    finally:
+        tracemalloc.stop()
+    assert pulled.read_bytes() == disk
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [({"size": 5}, "larger than 5 bytes"), ({"size": None}, "no valid size")],
+)
+def test_a_blob_is_no_larger_than_its_descriptor(registry, tmp_path, changes, message):
+    _publish_parts(registry, (1, 1, qcow2()), **changes)
+    with pytest.raises(RuntimeError, match=message):
+        qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+
+
+def test_a_disk_that_does_not_fit_is_not_downloaded(registry, tmp_path):
+    _publish_parts(registry, (1, 1, qcow2()), unpacked=10**17)
+    with pytest.raises(RuntimeError, match="needs 100000000000000000 bytes"):
+        qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+    assert not [path for _, path in registry.requests if "/blobs/" in path]
+
+
+@pytest.mark.parametrize("numbers", [(1,), (1, 3), (1, 1), (2, 3)])
+def test_a_disk_with_a_missing_or_repeated_part_is_refused(registry, tmp_path, numbers):
+    _publish_parts(registry, *((n, 2, qcow2() + bytes([n])) for n in numbers))
+    with pytest.raises(RuntimeError, match="is incomplete"):
+        qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+
+
+def test_the_parts_are_put_in_order(registry, tmp_path):
+    _publish_parts(registry, (2, 2, b"end"), (1, 2, qcow2()))
+    _, pulled = qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+    assert pulled.read_bytes() == qcow2() + b"end"
+
+
+def test_a_broken_connection_is_tried_again(registry, tmp_path, monkeypatch):
+    import requests
+
+    _publish_disk(registry, qcow2())
+    real = requests.Response.iter_content
+    broken = []
+
+    def iter_content(self, size):
+        if "/blobs/" in self.url and not broken:
+            broken.append(self.url)
+            yield b"QFI"
+            raise requests.exceptions.ChunkedEncodingError("reset")
+        yield from real(self, size)
+
+    monkeypatch.setattr(requests.Response, "iter_content", iter_content)
+    _, pulled = qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+    assert broken and pulled.read_bytes() == qcow2()
 
 
 def test_the_package_never_kills_by_pattern():

@@ -36,12 +36,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-/// Reserved dispatch argument marking window-relative pixels as native
-/// window pixels. Dispatch strips every caller-supplied underscore argument,
-/// so only [`crate::tool::ToolRegistry::invoke_with_native_window_pixels`]
-/// (an in-process Rust API) can set it.
-pub const NATIVE_WINDOW_PIXELS_ARG: &str = "_native_window_pixels";
-
 /// How many retired reads a runtime remembers.
 const RETIRED_READS: usize = 256;
 /// Printed texts remembered per window, across windows, and for how long.
@@ -55,6 +49,15 @@ const VIEWS_PER_WINDOW: usize = 4;
 /// Longest owner chain followed when deciding whether a window is owned by a
 /// snapshot's window (dialog over dialog over main window).
 const MAX_OWNER_DEPTH: usize = 8;
+
+/// Identity of a retained row. Dispatch and recording resolve the same address.
+#[derive(Clone, Copy, Debug)]
+pub struct ElementAddress<'a> {
+    pub pid: i32,
+    pub token: &'a str,
+    pub window_id: Option<u64>,
+    pub session: Option<&'a str>,
+}
 
 pub trait SnapshotPayload: Send + Sync + 'static {
     type Element;
@@ -291,7 +294,7 @@ struct State<S> {
     retired: VecDeque<u32>,
     seen: BTreeMap<Place, Seen>,
     windows: HashMap<(i32, u64), WindowTree>,
-    last_revision: u64,
+
     clock: u64,
 }
 
@@ -302,7 +305,7 @@ impl<S> Default for State<S> {
             retired: VecDeque::new(),
             seen: BTreeMap::new(),
             windows: HashMap::new(),
-            last_revision: 0,
+
             clock: 0,
         }
     }
@@ -330,6 +333,14 @@ impl<S> State<S> {
             .filter(|(_, read)| read.session.as_deref() == session)
             .map(|(current, _)| current)
             .collect()
+    }
+
+    // Suggest the caller's own snapshots first, falling back to any live read.
+    fn suggested(&self, pid: i32, session: Option<&str>) -> Vec<Current> {
+        match self.current_of(pid, session) {
+            own if own.is_empty() => self.current(pid).map(|(read, _)| read).collect(),
+            own => own,
+        }
     }
 
     /// The snapshots `session` holds for `pid`, in the shape every stale
@@ -518,6 +529,7 @@ pub type WindowOwnerResolver = Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>;
 
 pub struct Observations<S: SnapshotPayload> {
     runtime_scope: String,
+    revision: Arc<std::sync::atomic::AtomicU64>,
     inner: Mutex<State<S>>,
     window_owner: RwLock<Option<WindowOwnerResolver>>,
     first_reads: Mutex<ColdStartTracker>,
@@ -533,12 +545,21 @@ impl<S: SnapshotPayload> Observations<S> {
     pub fn new() -> Self {
         Self {
             runtime_scope: current_runtime_scope(),
+            revision: Default::default(),
             inner: Mutex::default(),
             window_owner: RwLock::new(None),
             first_reads: Mutex::default(),
         }
     }
 
+    pub(crate) fn scoped(id: &str, revision: Arc<std::sync::atomic::AtomicU64>) -> Arc<Self> {
+        let mut store = Self::new();
+        store.revision = revision;
+        store.runtime_scope = id.to_owned();
+        let store = Arc::new(store);
+        register_runtime_store(&store);
+        store
+    }
     /// Which windows had the longer budget of a first walk.
     pub(crate) fn first_reads(&self) -> MutexGuard<'_, ColdStartTracker> {
         self.first_reads
@@ -721,15 +742,15 @@ impl<S: SnapshotPayload> Observations<S> {
 
     /// The native-image / delivered-image scale for a window-relative pixel
     /// action: 1.0 for a trusted in-process call whose pixels are already
-    /// native ([`NATIVE_WINDOW_PIXELS_ARG`]), otherwise the scale of the
+    /// native ([`crate::command::Pixels::Native`]), otherwise the scale of the
     /// session's current screenshot of the window (refused without one).
     pub fn screenshot_scale(
         &self,
         pid: i32,
         window_id: Option<u64>,
-        call: &crate::call::Call,
+        call: &crate::command::Call,
     ) -> Result<f64, ObservationRefusal> {
-        if call.pixels == crate::call::Pixels::Native {
+        if call.pixels == crate::command::Pixels::Native {
             return Ok(1.0);
         }
         self.screenshot_context(pid, window_id, call.session())
@@ -794,7 +815,7 @@ impl<S: SnapshotPayload> Observations<S> {
         else {
             return TokenOwner::default();
         };
-        let session = args.get("_session_id").and_then(Value::as_str);
+        let session = self.session_for(args.get("session").and_then(Value::as_str));
         TokenOwner {
             pid: Some(read.pid),
             current: state.named_current(read.pid, session),
@@ -813,53 +834,42 @@ impl<S: SnapshotPayload> Observations<S> {
             .ok_or_else(|| ToolResult::error("Missing required integer field: pid. Pass pid, or pass an element_token from the current get_window_state (a token names its own pid)."))
     }
 
-    pub fn token_pid_resolver(self: &Arc<Self>) -> crate::window_target::TokenPidResolver {
-        let store = self.clone();
-        Arc::new(move |args| store.token_owner(args))
+    pub(crate) fn snapshot_window(&self, pid: i64, handle: &str) -> Option<u64> {
+        self.window_for_snapshot(i32::try_from(pid).ok()?, parse_snapshot_handle(handle)?)
     }
 
-    pub fn snapshot_window_resolver(
-        self: &Arc<Self>,
-    ) -> crate::window_target::SnapshotWindowResolver {
-        let store = self.clone();
-        Arc::new(move |pid, handle| {
-            let id = parse_snapshot_handle(handle)?;
-            store.window_for_snapshot(i32::try_from(pid).ok()?, id)
-        })
+    fn session_for<'a>(&'a self, requested: Option<&'a str>) -> Option<&'a str> {
+        if self.runtime_scope == "legacy" {
+            requested
+        } else {
+            Some(&self.runtime_scope)
+        }
     }
 
-    pub fn resolve(
+    pub(crate) fn invalid_token(
         &self,
         pid: i32,
-        args: &Value,
-    ) -> Result<ResolvedElement<S::Element>, ToolResult> {
-        Ok(self.locate(pid, args)?)
+        session: Option<&str>,
+        value: &Value,
+    ) -> ObservationRefusal {
+        refusal::malformed_token(
+            value,
+            &self.state().suggested(pid, self.session_for(session)),
+        )
     }
 
-    /// The element a call's token names.
-    pub(crate) fn locate(
+    pub(crate) fn locate_token(
         &self,
-        pid: i32,
-        args: &Value,
+        address: ElementAddress<'_>,
     ) -> Result<ResolvedElement<S::Element>, ObservationRefusal> {
-        let token_value = match args.get("element_token") {
-            None | Some(Value::Null) => return Ok(ResolvedElement::None),
-            Some(value) => value,
-        };
-        let window_arg = args["window_id"].as_u64();
-        let session = args.get("_session_id").and_then(Value::as_str);
+        let ElementAddress {
+            pid,
+            token,
+            window_id: window_arg,
+            session,
+        } = address;
+        let session = self.session_for(session);
         let state = self.state();
-        // The snapshots a refusal suggests: the caller's own, else any.
-        let suggested = || match state.current_of(pid, session) {
-            own if own.is_empty() => state.current(pid).map(|(current, _)| current).collect(),
-            own => own,
-        };
-        // A token that is not a string (the row sent as the number `39`, an
-        // object) is refused, not read as "no token": an untargeted fallback
-        // would then act on whatever holds focus and report success.
-        let Some(token) = token_value.as_str() else {
-            return Err(refusal::malformed_token(token_value, &suggested()));
-        };
         let (id, row) = match parse_token(token) {
             // A full token names its snapshot by id, whichever session read it.
             Some(named) => named,
@@ -871,9 +881,21 @@ impl<S: SnapshotPayload> Observations<S> {
             None => match token.trim().parse::<usize>() {
                 Ok(row) => match row_snapshot(&state, pid, session, window_arg) {
                     Ok(id) => (id, row),
-                    Err(miss) => return Err(refusal::bare_row(pid, row, &suggested(), miss)),
+                    Err(miss) => {
+                        return Err(refusal::bare_row(
+                            pid,
+                            row,
+                            &state.suggested(pid, session),
+                            miss,
+                        ))
+                    }
                 },
-                Err(_) => return Err(refusal::malformed_token(token_value, &suggested())),
+                Err(_) => {
+                    return Err(refusal::malformed_token(
+                        &Value::from(token),
+                        &state.suggested(pid, session),
+                    ))
+                }
             },
         };
         let Some((read, rows)) = state.live(id).filter(|(read, _)| read.pid == pid) else {
@@ -976,7 +998,7 @@ impl<S: SnapshotPayload> ReadLog for Observations<S> {
     fn revise(&self, window: (i32, u64), view: &ViewKey, markdown: &str) -> u64 {
         let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(markdown);
         let mut state = self.state();
-        let next = next_revision(state.last_revision);
+
         let tree = state.window(window);
         let at = tree.views.iter().position(|(key, _)| key == view);
         let previous = at.and_then(|at| tree.views.remove(at));
@@ -987,8 +1009,19 @@ impl<S: SnapshotPayload> ReadLog for Observations<S> {
         match tree.revision {
             Some(revision) if previous.is_none_or(|(_, before)| before == hash) => revision,
             _ => {
+                let mut next = 0;
+                self.revision
+                    .fetch_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |last| {
+                            next = next_revision(last);
+                            Some(next)
+                        },
+                    )
+                    .unwrap();
                 tree.revision = Some(next);
-                state.last_revision = next;
+
                 next
             }
         }
@@ -1090,7 +1123,7 @@ fn runtime_stores() -> &'static RuntimeStores {
 }
 
 fn current_runtime_scope() -> String {
-    crate::tool::current_dispatch_runtime_scope().unwrap_or_else(|| "legacy".into())
+    crate::wire::current_dispatch_runtime_scope().unwrap_or_else(|| "legacy".into())
 }
 
 fn downcast<S: SnapshotPayload>(store: Arc<dyn ReadLog>) -> Option<Arc<Observations<S>>> {

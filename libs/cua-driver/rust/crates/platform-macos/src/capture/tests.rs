@@ -169,6 +169,123 @@ fn a_failure_names_every_backend_unless_the_time_ran_out() {
     assert_eq!(late.fault().unwrap().reason, Some("timed_out"));
 }
 
+#[test]
+fn a_skipped_shared_display_attempt_is_reported_without_marking_timeout() {
+    let attempts = vec![
+        shared_display::skip_attempt(
+            shared_display::SkipReason::Occluded(shared_display::OcclusionReason::Window {
+                layer: 0,
+            }),
+            1,
+        ),
+        ShotAttempt {
+            backend: Screencapturekit.name(),
+            ms: 20,
+            outcome: Error,
+            retake: false,
+            detail: Some("not listed".to_owned()),
+        },
+    ];
+    let failed = failure(7, false, &attempts, Duration::from_millis(21));
+    let failed = failed.fault().unwrap();
+    assert_eq!(failed.reason, None);
+    assert_eq!(
+        failed.detail,
+        "window 7 capture failed: shared_display: occluded: layer 0; screencapturekit: not listed"
+    );
+}
+
+#[test]
+fn shared_display_timeout_skips_native_fallback_and_marks_timed_out() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let recorder = ShotRecorder::new();
+    let stage = recorder.begin(shared_display::BACKEND_NAME);
+    assert_eq!(
+        recorder.active_backend(),
+        Some(shared_display::BACKEND_NAME)
+    );
+    let skip = shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 5_000);
+    recorder.record(skip.clone());
+    drop(stage);
+    assert_eq!(recorder.active_backend(), None);
+
+    let (taken, attempts) = route_after_shared_display::<&str>(
+        false,
+        true,
+        deadline,
+        || start,
+        Some(skip),
+        |backend, _| panic!("native backend {backend:?} must not run after shared_display timeout"),
+        &recorder,
+    );
+    assert!(taken.is_none());
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
+    assert_eq!(attempts[0].outcome, SkippedBudget);
+    assert_eq!(recorder.attempts().len(), 1);
+    let refused = failure(7, false, &attempts, Duration::from_millis(5_000));
+    assert_eq!(refused.fault().unwrap().reason, Some("timed_out"));
+}
+
+#[test]
+fn shared_display_non_timeout_skip_falls_back_to_screencapturekit_with_remaining_deadline() {
+    use shared_display::{OcclusionReason, SkipReason};
+
+    let cases = [
+        (
+            SkipReason::Occluded(OcclusionReason::Window { layer: 0 }),
+            AttemptOutcome::Skipped,
+        ),
+        (SkipReason::Stale, AttemptOutcome::Skipped),
+        (SkipReason::WorkerStalled, Stalled),
+        (SkipReason::WorkerFailed, Error),
+    ];
+    for (reason, expected_outcome) in cases {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(5);
+        let after_skip = start + Duration::from_millis(12);
+        let recorder = ShotRecorder::new();
+        let skip = shared_display::skip_attempt(reason, 12);
+        recorder.record(skip.clone());
+        let mut observed_deadline = None;
+        let (taken, attempts) = route_after_shared_display(
+            false,
+            true,
+            deadline,
+            || after_skip,
+            Some(skip.clone()),
+            |backend, given_deadline| {
+                assert_eq!(backend, Screencapturekit);
+                observed_deadline = Some(given_deadline);
+                Ok("sck")
+            },
+            &recorder,
+        );
+        assert_eq!(taken, Some("sck"));
+        assert_eq!(observed_deadline, Some(deadline));
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
+        assert_eq!(attempts[0].outcome, expected_outcome);
+        assert_eq!(attempts[1].backend, Screencapturekit.name());
+        assert_eq!(attempts[1].outcome, Done);
+        assert_eq!(recorder.attempts().len(), 2);
+
+        let native_errors = vec![
+            skip,
+            ShotAttempt {
+                backend: Screencapturekit.name(),
+                ms: 15,
+                outcome: Error,
+                retake: false,
+                detail: Some("window closed".to_owned()),
+            },
+        ];
+        let failed = failure(7, false, &native_errors, Duration::from_millis(27));
+        assert_eq!(failed.fault().unwrap().reason, None);
+    }
+}
+
 /// The bounds of a window that hangs over the edge of its display don't tell
 /// how large a capture is, but the screenshot the caller aims by does.
 #[test]
@@ -1142,4 +1259,362 @@ fn sck_retries_once_after_synthetic_cancel_abort_for_joined_waiter() {
     );
     assert_eq!(starts.load(Ordering::Acquire), 2);
     wait_until_coordinator_idle(&gate, &coordinator);
+}
+
+#[test]
+fn describe_window_within_skips_expired_and_null_and_bounds_stalled_lookup() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let gate = open_gate();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // Null window id resolves immediately without acquiring the gate or calling describe.
+    let c = Arc::clone(&calls);
+    assert_eq!(
+        describe_window_within(
+            &gate,
+            0,
+            Instant::now() + Duration::from_secs(5),
+            move |_, _| {
+                c.fetch_add(1, Ordering::SeqCst);
+                panic!("null window id must not invoke describe");
+            }
+        ),
+        Bounded::Ready(None)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!gate.is_in_flight());
+
+    // Already-expired deadline returns TimedOut promptly without calling describe.
+    let expired = Instant::now() - Duration::from_millis(1);
+    let c = Arc::clone(&calls);
+    let started = Instant::now();
+    assert_eq!(
+        describe_window_within(&gate, 42, expired, move |_, _| {
+            c.fetch_add(1, Ordering::SeqCst);
+            panic!("expired deadline must not invoke describe");
+        }),
+        Bounded::TimedOut
+    );
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!gate.is_in_flight());
+
+    // Ready(Some) and Ready(None) forward both window id and deadline.
+    let expected = test_window_description(42);
+    let expected_clone = expected.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        describe_window_within(&gate, 42, deadline, move |id, until| {
+            assert_eq!(id, 42);
+            assert_eq!(until, deadline);
+            Bounded::Ready(Some(expected_clone))
+        }),
+        Bounded::Ready(Some(expected.clone()))
+    );
+    assert_eq!(
+        describe_window_within(&gate, 42, deadline, |_, _| Bounded::Ready(None)),
+        Bounded::Ready(None)
+    );
+    wait_until_gate_open(&gate);
+
+    // A stalled lookup returns TimedOut at deadline and blocks follow-ups from piling up.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let c = Arc::clone(&calls);
+    let started = Instant::now();
+    assert_eq!(
+        windows::describe_window_coalesced_within(42, Some(expired)),
+        Bounded::TimedOut
+    );
+
+    let stall_result = describe_window_within(
+        &gate,
+        42,
+        started + Duration::from_millis(150),
+        move |_, _| {
+            c.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            Bounded::Ready(Some(test_window_description(42)))
+        },
+    );
+    assert_eq!(stall_result, Bounded::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stalled worker started");
+    assert!(gate.is_in_flight());
+
+    let follow_started = Instant::now();
+    let c = Arc::clone(&calls);
+    let follow_result = describe_window_within(
+        &gate,
+        43,
+        follow_started + Duration::from_secs(5),
+        move |_, _| {
+            c.fetch_add(1, Ordering::SeqCst);
+            panic!("follow-up must fail fast while prior lookup is stalled");
+        },
+    );
+    assert_eq!(follow_result, Bounded::TimedOut);
+    assert!(follow_started.elapsed() < Duration::from_millis(500));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Once the stalled worker exits, the gate reopens and a later lookup succeeds.
+    release_tx.send(()).unwrap();
+    wait_until_gate_open(&gate);
+    let recovered = expected.clone();
+    assert_eq!(
+        describe_window_within(
+            &gate,
+            42,
+            Instant::now() + Duration::from_secs(5),
+            move |_, _| { Bounded::Ready(Some(recovered)) }
+        ),
+        Bounded::Ready(Some(expected))
+    );
+    wait_until_gate_open(&gate);
+}
+
+#[test]
+fn finalize_capture_preserves_attempts_when_post_failure_describe_times_out() {
+    let attempt = |backend: ShotBackend, outcome, detail: &str| ShotAttempt {
+        backend: backend.name(),
+        ms: 10,
+        outcome,
+        retake: false,
+        detail: Some(detail.to_owned()),
+    };
+
+    // Expired deadline after a timed-out route skips describe and preserves all attempts.
+    let gate = open_gate();
+    let timed_out_attempts = vec![
+        attempt(Screencapturekit, Timeout, "timed out after 5000 ms"),
+        attempt(Screencapture, SkippedBudget, "capture deadline expired"),
+        attempt(Skylight, SkippedBudget, "capture deadline expired"),
+    ];
+    let expired = Instant::now() - Duration::from_millis(1);
+    let started = Instant::now();
+    let (read, verified) = finalize_capture(
+        7,
+        false,
+        None,
+        timed_out_attempts.clone(),
+        || Duration::from_millis(5_001),
+        || describe_window_within(&gate, 7, expired, |_, _| panic!("must not invoke describe")),
+    );
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(verified, None);
+    assert_eq!(read.attempts, timed_out_attempts);
+    let refusal = read.shot.as_ref().err().expect("expected refusal");
+    assert!(refusal.is(RefusalCode::CaptureUnavailable));
+    assert_eq!(refusal.fault().unwrap().reason, Some("timed_out"));
+
+    // Non-timeout backend errors followed by TimedOut describe preserve the errors (not WindowNotFound).
+    let error_attempts = vec![
+        attempt(Screencapturekit, Error, "not listed"),
+        attempt(Skylight, Error, "blank"),
+    ];
+    let (read, verified) = finalize_capture(
+        7,
+        true,
+        None,
+        error_attempts.clone(),
+        || Duration::from_millis(4_999),
+        || Bounded::TimedOut,
+    );
+    assert_eq!(verified, None);
+    assert_eq!(read.attempts, error_attempts);
+    let refusal = read.shot.as_ref().err().expect("expected refusal");
+    assert!(refusal.is(RefusalCode::CaptureUnavailable));
+    let fault = refusal.fault().unwrap();
+    assert_eq!(fault.reason, None);
+    assert_eq!(
+        fault.detail,
+        "window 7 is on another Space; screencapturekit: not listed; skylight: blank"
+    );
+
+    // Ready(Some) keeps the backend failure; Ready(None) reports WindowNotFound while preserving attempts.
+    let (still_present, verified) = finalize_capture(
+        7,
+        false,
+        None,
+        error_attempts.clone(),
+        || Duration::from_millis(50),
+        || Bounded::Ready(Some(test_window_description(7))),
+    );
+    assert_eq!(verified, None);
+    assert_eq!(still_present.attempts, error_attempts);
+    assert!(still_present
+        .shot
+        .as_ref()
+        .err()
+        .expect("expected refusal")
+        .is(RefusalCode::CaptureUnavailable));
+
+    let (gone, verified) = finalize_capture(
+        7,
+        false,
+        None,
+        error_attempts.clone(),
+        || Duration::from_millis(50),
+        || Bounded::Ready(None),
+    );
+    assert_eq!(verified, None);
+    assert_eq!(gone.attempts, error_attempts);
+    assert!(gone
+        .shot
+        .as_ref()
+        .err()
+        .expect("expected refusal")
+        .is(RefusalCode::WindowNotFound));
+}
+
+#[test]
+fn finalize_capture_handles_unplaced_shot_confirmation_and_preverified_shot() {
+    let raw = || RawCapture {
+        image: CapturedImage::Png(b"png".to_vec()),
+        native: (800, 600),
+    };
+    let ok_attempts = vec![ShotAttempt {
+        backend: Screencapture.name(),
+        ms: 40,
+        outcome: Done,
+        retake: false,
+        detail: None,
+    }];
+    let desc = test_window_description(9);
+
+    // Already-verified shot does not call describe.
+    let (read, verified) = finalize_capture(
+        9,
+        false,
+        Some((raw(), Some(desc.clone()))),
+        ok_attempts.clone(),
+        || Duration::from_millis(40),
+        || panic!("pre-verified shot must not invoke describe"),
+    );
+    assert_eq!(verified, Some(desc.clone()));
+    assert_eq!(read.attempts, ok_attempts);
+    let shot = read.shot.expect("pre-verified shot succeeds");
+    assert_eq!(
+        shot.extent,
+        Extent::At(Frame::Points([10.0, 20.0, 800.0, 600.0]))
+    );
+
+    // Unplaced shot confirmed by Ready(Some) succeeds with the confirmed description.
+    let (read, verified) = finalize_capture(
+        9,
+        false,
+        Some((raw(), None)),
+        ok_attempts.clone(),
+        || Duration::from_millis(45),
+        || Bounded::Ready(Some(desc.clone())),
+    );
+    assert_eq!(verified, Some(desc));
+    assert!(read.shot.is_ok());
+
+    // Unplaced shot whose window vanished reports WindowNotFound.
+    let (read, verified) = finalize_capture(
+        9,
+        false,
+        Some((raw(), None)),
+        ok_attempts.clone(),
+        || Duration::from_millis(45),
+        || Bounded::Ready(None),
+    );
+    assert_eq!(verified, None);
+    assert!(read
+        .shot
+        .as_ref()
+        .err()
+        .expect("expected refusal")
+        .is(RefusalCode::WindowNotFound));
+
+    // Unplaced shot whose confirmation times out fails closed (never unconfirmed bounds or WindowNotFound).
+    let (read, verified) = finalize_capture(
+        9,
+        false,
+        Some((raw(), None)),
+        ok_attempts.clone(),
+        || Duration::from_millis(5_000),
+        || Bounded::TimedOut,
+    );
+    assert_eq!(verified, None);
+    assert_eq!(read.attempts, ok_attempts);
+    let refusal = read.shot.as_ref().err().expect("expected refusal");
+    assert!(refusal.is(RefusalCode::CaptureUnavailable));
+    let fault = refusal.fault().unwrap();
+    assert_eq!(fault.reason, Some("timed_out"));
+    assert!(
+        fault
+            .detail
+            .contains("could not be confirmed before the deadline"),
+        "unexpected detail: {}",
+        fault.detail
+    );
+}
+
+#[test]
+fn route_records_each_attempt_incrementally_and_shared_display_timeout_is_budget_skip() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let recorder = ShotRecorder::new();
+    let mut active_during_ask = Vec::new();
+    let (image, attempts) = route_recording(
+        false,
+        true,
+        deadline,
+        || start,
+        |backend, _| {
+            active_during_ask.push((backend.name(), recorder.active_backend()));
+            match backend {
+                Screencapturekit => Err(Miss::new(Error, "not listed")),
+                Skylight => Ok("sky"),
+                Screencapture => panic!("disabled screencapture must not be asked"),
+            }
+        },
+        &recorder,
+    );
+    assert_eq!(image, Some("sky"));
+    assert_eq!(
+        active_during_ask,
+        vec![
+            ("screencapturekit", Some("screencapturekit")),
+            ("skylight", Some("skylight")),
+        ]
+    );
+    assert_eq!(recorder.active_backend(), None);
+    let streamed: Vec<_> = recorder
+        .attempts()
+        .into_iter()
+        .map(|attempt| (attempt.backend, attempt.outcome))
+        .collect();
+    assert_eq!(
+        streamed,
+        vec![
+            ("screencapturekit", Error),
+            ("screencapture", Disabled),
+            ("skylight", Done),
+        ]
+    );
+    assert_eq!(attempts.len(), streamed.len());
+
+    let skip = shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 12);
+    assert_eq!(skip.outcome, SkippedBudget);
+    assert_eq!(skip.detail.as_deref(), Some("timed_out"));
+    let refused = failure(7, false, &[skip], Duration::from_millis(12));
+    assert_eq!(refused.fault().unwrap().reason, Some("timed_out"));
+
+    let stalled = shared_display::skip_attempt(shared_display::SkipReason::WorkerStalled, 0);
+    assert_eq!(stalled.outcome, Stalled);
+    assert_eq!(stalled.detail.as_deref(), Some("worker_stalled"));
+
+    let failed = shared_display::skip_attempt(shared_display::SkipReason::WorkerFailed, 1);
+    assert_eq!(failed.outcome, Error);
+    assert_eq!(failed.detail.as_deref(), Some("worker_failed"));
 }

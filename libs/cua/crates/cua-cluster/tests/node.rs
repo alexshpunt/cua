@@ -4,11 +4,12 @@
 
 mod common;
 
+use std::future::Future as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeExec, spec};
-use cua_cluster::node::{FENCED, NodeConfig, NodeJobs, lease_ref};
+use cua_cluster::node::{FENCED, NodeConfig, NodeJobs, SharedRoom, SharedUse, lease_ref};
 use cua_proto::env::v1::{HostJobRef, ListHostJobsRequest};
 
 fn config(dir: &std::path::Path, cpus: u32) -> NodeConfig {
@@ -382,6 +383,86 @@ async fn a_restart_mid_job_ends_it_with_error() {
     );
     wait_state(&jobs, "mid", "succeeded").await;
     assert_eq!(st.jobs_running, 0);
+}
+
+/// A Space that cannot be removed after a restart holds up neither the other
+/// interrupted jobs nor, after a while, the host.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_removal_after_a_restart_does_not_hold_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = String::new();
+    for (seq, id) in [(1, "stuck"), (2, "other")] {
+        let running = cua_cluster::ledger::JobRecord {
+            job_id: id.into(),
+            attempt: 1,
+            seq,
+            space: format!("{id}-1"),
+            accepted_at_ms: 1,
+            ..Default::default()
+        };
+        ledger += &serde_json::to_string(&running).unwrap();
+        ledger.push('\n');
+    }
+    std::fs::write(dir.path().join("ledger.jsonl"), ledger).unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    wait_state(&jobs, "other", "error").await;
+    assert_eq!(jobs.get("stuck").unwrap().state().as_str(), "running");
+    let early = jobs.run_batch(vec![spec("new", 1, &["echo"])], "s").await;
+    assert_eq!(early[0].outcome, "rejected");
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    wait_state(&jobs, "stuck", "error").await;
+    let late = jobs.run_batch(vec![spec("new", 1, &["echo"])], "s").await;
+    assert_eq!(late[0].outcome, "accepted", "{}", late[0].reason);
+}
+
+/// An executor that panics ends that job with `error` and gives back what
+/// the job held.
+#[tokio::test]
+async fn a_panic_in_the_executor_ends_the_job_and_frees_its_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 1), Arc::new(exec.clone())).unwrap();
+    jobs.run_batch(vec![spec("p", 1, &["panic"])], "s").await;
+    wait_state(&jobs, "p", "error").await;
+    assert_eq!(jobs.status().jobs_running, 0);
+    assert_eq!(exec.seen.lock().unwrap().removed.len(), 1);
+    let next = jobs.run_batch(vec![spec("n", 1, &["echo"])], "s").await;
+    assert_eq!(next[0].outcome, "accepted", "{}", next[0].reason);
+}
+
+/// The disk failed while a job ended, then works again: the host takes jobs
+/// again on its own. Nothing else writes the ledger of a host that refuses
+/// every job.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_takes_jobs_again_once_its_disk_works() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger.jsonl");
+    // A FIFO whose reader is gone: every write fails.
+    let made = std::process::Command::new("mkfifo").arg(&ledger).status();
+    assert!(made.unwrap().success());
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&ledger)
+        .unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    drop(reader);
+    jobs.cancel("gone", 1, "x").await;
+    let r = jobs.run_batch(vec![spec("a", 1, &["echo"])], "s").await;
+    assert_eq!(r[0].outcome, "rejected");
+    assert!(r[0].reason.contains("job ledger"), "{}", r[0].reason);
+    std::fs::write(dir.path().join("fixed"), b"").unwrap();
+    std::fs::rename(dir.path().join("fixed"), &ledger).unwrap();
+    for _ in 0..1000 {
+        if jobs.status().problem.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let r = jobs.run_batch(vec![spec("a", 1, &["echo"])], "s").await;
+    assert_eq!(r[0].outcome, "accepted", "{}", r[0].reason);
 }
 
 /// Job failures keep their kind: a non-zero exit is `failed`, a Space that
@@ -794,4 +875,176 @@ async fn a_lease_is_kept_while_a_member_lives_by_it() {
         std::time::Instant::now() < end,
         "a feed call without a term kept it running"
     );
+}
+
+/// The jobs of the accounts a host is shared with fit in what its owner
+/// leaves them, together; a job's end gives its part back, and the owner's
+/// own jobs neither count nor are limited.
+#[tokio::test]
+async fn jobs_of_other_accounts_stay_within_the_owners_limits_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 16), Arc::new(FakeExec::new())).unwrap();
+    let hang = |id: &str| vec![spec(id, 1, &["hang"])];
+    let two = SharedRoom {
+        jobs: Some(2),
+        ..Default::default()
+    };
+    for (who, id) in [("bob", "p-1"), ("carol", "p-1")] {
+        let a = jobs.run_batch_shared(who, hang(id), "s", &two).await;
+        assert_eq!(a[0].outcome, "accepted", "{a:?}");
+        assert_eq!(a[0].job_id, id);
+    }
+    let used = SharedUse {
+        jobs: 2,
+        memory_mb: 512,
+        macos_vms: 0,
+    };
+    assert_eq!(jobs.shared_use(), used);
+    let a = jobs.run_batch_shared("bob", hang("p-2"), "s", &two).await;
+    assert_eq!(a[0].outcome, "rejected");
+    assert!(a[0].reason.contains("limits the Spaces"), "{}", a[0].reason);
+    let memory = SharedRoom {
+        memory_mb: Some(700),
+        ..Default::default()
+    };
+    let a = jobs
+        .run_batch_shared("bob", hang("p-2"), "s", &memory)
+        .await;
+    assert!(a[0].reason.contains("limits the memory"), "{}", a[0].reason);
+    // A size that would wrap around does not fit either.
+    let mut huge = hang("p-3");
+    huge[0].memory_mb = u64::MAX;
+    let a = jobs
+        .run_batch_shared("bob", huge, "s", &SharedRoom::default())
+        .await;
+    assert_eq!(a[0].outcome, "rejected", "{a:?}");
+    // The owner's.
+    let a = jobs.run_batch_for("ada", hang("p-1"), "s").await;
+    assert_eq!(a[0].outcome, "accepted");
+    assert_eq!(jobs.shared_use(), used);
+    // Bob cancels his: Carol's and the owner's run on, and there is room.
+    jobs.cancel_shared("bob", "p-1", 0, "").await.unwrap();
+    for _ in 0..500 {
+        if jobs.shared_use().jobs == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(jobs.shared_use().jobs, 1);
+    for who in ["carol", "ada"] {
+        assert_eq!(jobs.get_for(who, "p-1", false).unwrap().state, "running");
+    }
+    let a = jobs.run_batch_shared("bob", hang("p-2"), "s", &two).await;
+    assert_eq!(a[0].outcome, "accepted", "{a:?}");
+}
+
+/// The runner refuses what is the owner's whatever its caller checked.
+#[tokio::test]
+async fn the_runner_refuses_the_owners_space_and_services_to_other_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = FakeExec::new();
+    exec.kinds.push("machine".into());
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(exec.clone())).unwrap();
+    let mut machine = spec("p-1", 1, &["echo"]);
+    machine.kind = "machine".into();
+    let mut service = spec("p-2", 1, &["echo"]);
+    service.services = vec!["compat:x".into()];
+    let mut gang = spec("p-3", 1, &["echo"]);
+    gang.env = [("CUA_RANK", "0"), ("CUA_PEERS", "a:1,b:1")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+    let acks = jobs
+        .run_batch_shared(
+            "bob",
+            vec![machine, service, gang, spec("p-4", 1, &["echo"])],
+            "s",
+            &SharedRoom::default(),
+        )
+        .await;
+    let outcomes: Vec<&str> = acks.iter().map(|a| a.outcome.as_str()).collect();
+    assert_eq!(
+        outcomes,
+        ["rejected", "rejected", "rejected", "accepted"],
+        "{acks:?}"
+    );
+    for id in ["p-1", "p-2", "p-3"] {
+        assert_eq!(exec.starts(&format!("bob/{id}")), 0);
+        assert!(jobs.get_for("bob", id, false).is_none());
+    }
+}
+
+/// A cancel's reason is kept, so it is bounded.
+#[tokio::test]
+async fn a_long_cancel_reason_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    let why = "x".repeat(1 << 20);
+    let job = jobs.cancel_shared("bob", "p-1", 1, &why).await.unwrap();
+    assert_eq!(job.error.len(), 1000);
+}
+
+/// A caller that hangs up while its batch is being recorded (an RPC whose
+/// client went away) does not leave the job recorded as running, its
+/// capacity taken, and never started.
+#[tokio::test]
+async fn a_batch_whose_caller_hangs_up_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 1), Arc::new(exec.clone())).unwrap();
+    {
+        let mut call = Box::pin(jobs.run_batch(vec![spec("j1", 1, &["echo", "hi"])], "s"));
+        // Polled once: the batch is on its way to the ledger.
+        std::future::poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    wait_state(&jobs, "j1", "succeeded").await;
+    assert_eq!(exec.starts("j1"), 1);
+    // Its capacity is free again (the host has one CPU).
+    let next = jobs
+        .run_batch(vec![spec("j2", 1, &["echo", "hi"])], "s")
+        .await;
+    assert_eq!(next[0].outcome, "accepted", "{next:?}");
+}
+
+/// Large outputs come over several answers, each one a client can receive: an
+/// answer over the message limit would fail at the same cursor forever.
+#[tokio::test]
+async fn the_feed_never_answers_more_than_a_client_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 16), Arc::new(FakeExec::new())).unwrap();
+    let text = "x".repeat(10 << 20);
+    for i in 0..8 {
+        let mut s = spec(&format!("j{i}"), 1, &["echo", &text]);
+        s.max_output_bytes = 16 << 20;
+        let a = jobs.run_batch(vec![s], "s").await;
+        assert_eq!(a[0].outcome, "accepted", "{}", a[0].reason);
+    }
+    for i in 0..8 {
+        wait_state(&jobs, &format!("j{i}"), "succeeded").await;
+    }
+    let mut got = std::collections::BTreeSet::new();
+    let mut at = 0;
+    for _ in 0..100 {
+        let r = jobs.list(at, 1000, Duration::from_millis(500), true).await;
+        let bytes: usize = r.jobs.iter().map(|j| j.stdout.len()).sum();
+        assert!(
+            bytes < cua_spacesd_client::MAX_MESSAGE_BYTES,
+            "{bytes} bytes in one answer"
+        );
+        assert!(!r.more || r.next_seq > at, "no progress");
+        at = r.next_seq;
+        got.extend(
+            r.jobs
+                .iter()
+                .filter(|j| j.state == "succeeded" && j.stdout.len() == text.len() + 1)
+                .map(|j| j.job_id.clone()),
+        );
+        if got.len() == 8 {
+            return;
+        }
+    }
+    panic!("only {got:?}");
 }

@@ -14,7 +14,7 @@
 //! | Operation | Who |
 //! |-----------|-----|
 //! | status, request_access, await_decision, teleport (token or rule), release own | any verified caller |
-//! | list, describe, audit, grants, rules, pending, disable, revoke, deny, lock, delete | first party |
+//! | list, describe, audit, grants, rules, pending, disable, revoke, deny, lock, delete, verify passphrase | first party |
 //! | init, import, approve, add rule, widen policy, enable, unlock (presence policy), interactive teleport | first party + user presence |
 
 use cua_telemetry::events::{KeyvaultAction, KeyvaultMethod};
@@ -29,6 +29,7 @@ use zeroize::Zeroize;
 use crate::audit::{AuditEntry, AuditEvent, Verification};
 use crate::caller::CallerIdentity;
 use crate::capability::{Action, Capability, Caveat, VerifyContext};
+use crate::confusable::{display_safe, display_site};
 use crate::crypto::{self, SecretKey};
 use crate::model::{
     DEFAULT_GRANT_SECS, DEFAULT_RULE_SECS, Delivery, Grant, ItemKind, ItemMeta, ItemPayload,
@@ -445,6 +446,22 @@ pub enum TargetEnd {
     Unreachable,
 }
 
+/// What the user chose for one delivery, beyond what it carries. The default
+/// is the strict choice, and the one a request that says nothing gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeliveryOptions {
+    /// Ask the Space to close a running instance of the app before importing.
+    pub close_running_app: bool,
+    /// The user saw that this Space cannot take a sealed delivery, so the Cua
+    /// relay could read it, and accepted that for this delivery alone.
+    /// Without it an unsealed delivery over the relay is refused
+    /// ([`Backend::deliver`]). Only a first-party request without a token may
+    /// set it, and it always asks for user presence: a grant or a rule never
+    /// carries it.
+    pub relay_plaintext_ack: bool,
+}
+
 /// Capture and delivery, supplied by the daemon (and by fakes in tests).
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync {
@@ -479,7 +496,9 @@ pub trait Backend: Send + Sync {
     /// Builds one bundle from the entries a codec made of same-provider
     /// records and imports it into `target`; the receiver wipes it on its
     /// own at `expires_ms`. `scope` is `tabs` or `full`. Must refuse when
-    /// the Space it reaches is not `target.id`.
+    /// the Space it reaches is not `target.id`, and must refuse to send over
+    /// the Cua relay what it could not seal to the Space: only the backend
+    /// sees the connection, so the broker cannot check this itself.
     async fn deliver(
         &self,
         target: &Target,
@@ -522,6 +541,40 @@ pub trait Backend: Send + Sync {
         self.deliver_with_progress(target, provider_id, scope, entries, expires_ms, stage)
             .await
     }
+    /// The delivery the broker makes: launching the app or not, with the
+    /// user's [`DeliveryOptions`]. An unsealed delivery over the relay may go
+    /// out only with [`DeliveryOptions::relay_plaintext_ack`]. The default is
+    /// for a backend without these options: it delivers as if none were set,
+    /// so it still refuses that delivery.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_with_options(
+        &self,
+        target: &Target,
+        provider_id: &str,
+        scope: &str,
+        entries: Vec<PayloadEntry>,
+        expires_ms: u64,
+        stage: StageSink,
+        launch: bool,
+        options: DeliveryOptions,
+    ) -> Result<DeliveryOutcome> {
+        let _ = options;
+        if launch {
+            self.deliver_launching(
+                target,
+                provider_id,
+                scope,
+                entries,
+                expires_ms,
+                stage,
+                launch,
+            )
+            .await
+        } else {
+            self.deliver_with_progress(target, provider_id, scope, entries, expires_ms, stage)
+                .await
+        }
+    }
     /// Wipes an earlier import from the Space whose instance id is
     /// `target_id`, whatever it is called now; `NotFound` when that Space is
     /// gone. `None` (a delivery from before ids were kept) goes by the name
@@ -563,6 +616,9 @@ pub trait Backend: Send + Sync {
             "this Keyvault cannot sign in to sites in a Space".into(),
         ))
     }
+    /// The user removed or deleted `space` (its id; `instance` is the
+    /// instance id it had, if any): forgets the key it was recognised by.
+    fn space_removed(&self, _space: &str, _instance: Option<&str>) {}
 }
 
 /// Saved passwords to import from a browser profile.
@@ -608,11 +664,6 @@ pub struct LoginFill {
     pub password: zeroize::Zeroizing<String>,
     /// The tab to fill, when the caller named one.
     pub browser: BrowserRef,
-    /// Lets this fill proceed over a relay connection that predates
-    /// end-to-end sealing (S1), even though the relay could read the
-    /// password in transit. `false` by default: such a Space refuses the
-    /// fill instead, with [`crate::Error::Forbidden`].
-    pub relay_plaintext_ack: bool,
 }
 
 impl std::fmt::Debug for LoginFill {
@@ -660,9 +711,6 @@ pub struct LoginRequest {
     /// The tab to fill.
     #[serde(default)]
     pub browser: BrowserRef,
-    /// See [`LoginFill::relay_plaintext_ack`].
-    #[serde(default)]
-    pub relay_plaintext_ack: bool,
 }
 
 impl std::fmt::Debug for LoginRequest {
@@ -674,7 +722,6 @@ impl std::fmt::Debug for LoginRequest {
             .field("username", &self.username)
             .field("agent", &self.agent)
             .field("browser", &self.browser)
-            .field("relay_plaintext_ack", &self.relay_plaintext_ack)
             .finish()
     }
 }
@@ -697,16 +744,19 @@ pub struct LoginOutcome {
 }
 
 /// `scheme://host[:port]` of an http(s) URL, lowercased, default port
-/// dropped; `None` otherwise.
+/// dropped; `None` otherwise, and for a URL with whitespace or control
+/// characters in its origin, which browsers do not agree on.
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
+    // A browser ends the host at a backslash too: in
+    // `https://evil.example\@github.com` it is `evil.example`.
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let default_port = if scheme == "https" { ":443" } else { ":80" };
@@ -726,13 +776,16 @@ pub fn origin_host(origin: &str) -> String {
     authority.split(':').next().unwrap_or_default().to_string()
 }
 
-/// Whether `host` (or a site name) is `site` or a subdomain of it.
+/// Whether `host` (or a site name) is `site` or a subdomain of it. A suffix
+/// many owners share (`com`, `github.io`) is only itself: a request for it
+/// must not cover everyone under it.
 fn host_in_site(host: &str, site: &str) -> bool {
     let (h, s) = (
         host.trim().to_ascii_lowercase(),
         site.trim().to_ascii_lowercase(),
     );
-    !s.is_empty() && (h == s || h.ends_with(&format!(".{s}")))
+    !s.is_empty()
+        && (h == s || !cua_home::site::is_public_suffix(&s) && h.ends_with(&format!(".{s}")))
 }
 
 /// A request for access, from any caller.
@@ -803,6 +856,29 @@ fn validate_request_paths(req: &AccessRequest) -> Result<()> {
         {
             return Err(Error::Invalid("a selected path is not valid".into()));
         }
+    }
+    Ok(())
+}
+
+/// Longest name a request may carry (its claimed name, its agent, an app, a
+/// site or an item id), in bytes. A host name is at most 253.
+const MAX_REQUEST_NAME_LEN: usize = 256;
+
+/// Bounds the names a request carries: they reach the consent prompt and the
+/// audit log.
+fn validate_request_names(req: &AccessRequest) -> Result<()> {
+    let selected = req.selectors.iter().flat_map(|s| match s {
+        Selector::Item { id } => [Some(id), None],
+        Selector::Site { app, site } => [Some(app), Some(site)],
+        Selector::App { app } => [Some(app), None],
+        Selector::Login { site } => [Some(site), None],
+    });
+    let mut names = selected
+        .flatten()
+        .chain(&req.claimed_name)
+        .chain(&req.agent);
+    if names.any(|n| n.len() > MAX_REQUEST_NAME_LEN) || req.actions.len() > 8 {
+        return Err(Error::Invalid("request too large".into()));
     }
     Ok(())
 }
@@ -997,6 +1073,15 @@ fn describe_carried(meta: &crate::model::Meta, carried: &[String]) -> String {
         labels.push(format!("{} more", carried.len() - SHOWN));
     }
     format!(", again with what is already there: {}", labels.join(", "))
+}
+
+/// What a prompt adds when the user accepted an unsealed relay delivery.
+fn describe_relay(options: DeliveryOptions) -> &'static str {
+    if options.relay_plaintext_ack {
+        ", not sealed: the Cua relay could read it"
+    } else {
+        ""
+    }
 }
 
 /// A teleport request.
@@ -1209,6 +1294,12 @@ pub struct SiteIcon {
 /// The most items one save, delete or lock call takes.
 pub const MAX_ITEMS_PER_SAVE: usize = 100_000;
 
+/// A checked capture, ready to be saved.
+struct Prepared {
+    batch: Vec<(ItemMeta, ItemPayload)>,
+    icons: Vec<(String, String)>,
+}
+
 /// What storing a capture did.
 struct Stored {
     items: Vec<ItemMeta>,
@@ -1231,8 +1322,13 @@ pub struct ImportReport {
     pub unchanged: usize,
 }
 
-/// The most items one [`Broker::list_items`] page returns.
+/// The most items one [`Broker::list_items`] page returns. A page of items
+/// with long names holds fewer, so that it fits [`MAX_LIST_BYTES`].
 pub const MAX_PAGE: usize = 1000;
+
+/// The most JSON one listing returns, leaving room in a frame
+/// ([`crate::ipc::MAX_FRAME`]) for what wraps it.
+const MAX_LIST_BYTES: usize = crate::ipc::MAX_FRAME / 4 * 3;
 
 /// One page of items.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1254,6 +1350,26 @@ pub struct LockOutcome {
     pub skipped: Vec<String>,
 }
 
+/// Checking the passphrase ([`Broker::verify_passphrase`]). Its `Debug` is
+/// redacted and the passphrase is zeroized on drop.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct VerifyPassphraseRequest {
+    /// Passphrase.
+    pub passphrase: String,
+}
+
+impl std::fmt::Debug for VerifyPassphraseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifyPassphraseRequest(<redacted>)")
+    }
+}
+
+impl Drop for VerifyPassphraseRequest {
+    fn drop(&mut self) {
+        self.passphrase.zeroize();
+    }
+}
+
 /// Broker configuration.
 #[derive(Clone, Debug)]
 pub struct BrokerConfig {
@@ -1265,17 +1381,37 @@ pub struct BrokerConfig {
     pub os_protector: bool,
 }
 
+/// What the approver settled on, before anything is saved.
+struct Approval {
+    targets: Vec<String>,
+    target_ids: BTreeMap<String, String>,
+    secs: u64,
+    uses: Option<u32>,
+    /// Grant only these items ([`ApproveOptions::items`]).
+    keep: Option<Vec<String>>,
+}
+
 struct Pending {
     view: PendingView,
     /// The budget bucket this request was charged to (red-team F9).
     budget: String,
 }
 
+/// An answer waiting for its requester.
+struct Decided {
+    /// Fingerprint of the requester, the only one who may collect it.
+    owner: String,
+    decision: Decision,
+    /// Forgotten after this time, Unix ms.
+    until_ms: u64,
+}
+
 #[derive(Default)]
 struct State {
     vault: Option<Vault>,
     pending: BTreeMap<String, Pending>,
-    decided: HashMap<String, (String, Decision)>,
+    /// Answers nobody has collected yet.
+    decided: HashMap<String, Decided>,
     nonces: HashMap<String, u64>,
     requests: HashMap<String, VecDeque<u64>>,
     /// Consent-request timestamps across every caller (global rate limit).
@@ -1290,6 +1426,9 @@ struct State {
     /// Spaces that ended while the vault was locked
     /// ([`Broker::retire_target`]): closed at the next unlock.
     retired: Vec<(Target, TargetEnd)>,
+    /// Copies that arrived in a Space after the vault was locked and could
+    /// not be wiped again: recorded at the next unlock.
+    unrecorded: Vec<Delivery>,
 }
 
 /// The broker.
@@ -1756,9 +1895,14 @@ impl Broker {
             None
         };
         let refs: Vec<&dyn Protector> = boxes.iter().map(|b| b.as_ref()).collect();
-        let dir = self.cfg.dir.clone();
-        let vault = Vault::create(&dir, &refs)?.with_anchor(generation_anchor(&self.cfg))?;
+        // Looked at again under the lock that also creates it: two setups may
+        // both have been confirmed.
         let mut st = self.state.lock().await;
+        if st.vault.is_some() {
+            return Err(Error::Invalid("the Keyvault already exists".into()));
+        }
+        let vault =
+            Vault::create(&self.cfg.dir, &refs)?.with_anchor(generation_anchor(&self.cfg))?;
         st.vault = Some(vault);
         let mut e = ev("vault.create", caller, "ok");
         e.detail = format!("protectors={}", refs.len());
@@ -1767,7 +1911,9 @@ impl Broker {
     }
 
     /// Unlocks with the OS protector (no credential) or a passphrase or
-    /// recovery key. First party.
+    /// recovery key. First party. `Ok` on an already unlocked vault without
+    /// looking at the credential, so it does not prove who is asking: use
+    /// [`Self::verify_passphrase`] for that.
     pub async fn unlock(&self, caller: &CallerIdentity, req: UnlockRequest) -> Result<()> {
         let method = match (&req.passphrase, &req.recovery_key) {
             (Some(_), _) => KeyvaultMethod::Passphrase,
@@ -1820,6 +1966,7 @@ impl Broker {
                 let mut e = ev("vault.unlock", caller, "ok");
                 e.detail = format!("{:?}", protector.kind());
                 Self::audit(&mut st, e);
+                Self::record_late(&mut st);
                 Self::close_retired(&mut st);
                 Ok(())
             }
@@ -1830,6 +1977,38 @@ impl Broker {
                 Err(err)
             }
         }
+    }
+
+    /// Checks the passphrase against the vault's own key material, whether
+    /// the vault is locked or not, and leaves it as it was. This is how an
+    /// app asks for the owner's passphrase. First party; audited.
+    pub async fn verify_passphrase(
+        &self,
+        caller: &CallerIdentity,
+        req: VerifyPassphraseRequest,
+    ) -> Result<()> {
+        policy::require_first_party(caller, "checking the Keyvault passphrase")?;
+        let protector = PassphraseProtector::new(req.passphrase.clone());
+        drop(req);
+        // Held through the key derivation, as in `unlock`, so guesses run one
+        // at a time.
+        let mut st = self.state.lock().await;
+        let v = st
+            .vault
+            .as_ref()
+            .ok_or_else(|| Error::NoVault("the Keyvault is not set up".into()))?;
+        if !v
+            .header()
+            .protectors
+            .iter()
+            .any(|r| r.kind == ProtectorKind::Passphrase)
+        {
+            return Err(Error::Unsupported("this Keyvault has no passphrase".into()));
+        }
+        let r = v.verify(&protector);
+        let decision = if r.is_ok() { "ok" } else { "deny" };
+        Self::audit(&mut st, ev("vault.verify_passphrase", caller, decision));
+        r
     }
 
     /// Unlocks with the OS protector at daemon start, when there is one.
@@ -1847,6 +2026,7 @@ impl Broker {
         }
         let p = self.os_protector()?;
         v.unlock(p.as_ref())?;
+        Self::record_late(&mut st);
         Self::close_retired(&mut st);
         Ok(true)
     }
@@ -2064,12 +2244,17 @@ impl Broker {
             ))
         });
         let total = all.len();
-        let items = all
-            .into_iter()
-            .skip(offset)
-            .take(limit.clamp(1, MAX_PAGE))
-            .map(|i| if names { i.clone() } else { i.redacted() })
-            .collect();
+        let mut items: Vec<ItemMeta> = Vec::new();
+        let mut bytes = 0;
+        for i in all.into_iter().skip(offset).take(limit.clamp(1, MAX_PAGE)) {
+            let i = if names { i.clone() } else { i.redacted() };
+            bytes += serde_json::to_vec(&i)?.len() + 1;
+            // Never empty before the end: callers page by what they got.
+            if bytes > MAX_LIST_BYTES && !items.is_empty() {
+                break;
+            }
+            items.push(i);
+        }
         Ok(ItemPage {
             items,
             total,
@@ -2137,17 +2322,8 @@ impl Broker {
         Ok(self.store_captured(caller, captured).await?.report)
     }
 
-    async fn import_confirmed(
-        &self,
-        caller: &CallerIdentity,
-        spec: ImportSpec,
-    ) -> Result<Vec<ItemMeta>> {
-        let captured = self.capture_confirmed(spec).await?;
-        Ok(self.store_captured(caller, captured).await?.items)
-    }
-
-    /// The capture half of [`Self::import_confirmed`] (after presence):
-    /// checks the selection, then reads it on a blocking thread.
+    /// The capture half of an import (after presence): checks the selection,
+    /// then reads it on a blocking thread. Saves nothing.
     async fn capture_confirmed(&self, spec: ImportSpec) -> Result<Vec<Captured>> {
         if spec.sites.iter().any(|s| s.include_passwords) && !spec.confirm_passwords {
             return Err(Error::Invalid(
@@ -2226,6 +2402,32 @@ impl Broker {
         launch: bool,
         stage: Option<StageSink>,
     ) -> Result<TeleportOutcome> {
+        self.import_and_teleport_with_options(
+            caller,
+            spec,
+            target,
+            save,
+            launch,
+            DeliveryOptions::default(),
+            stage,
+        )
+        .await
+    }
+
+    /// [`Self::import_and_teleport_launching`] with the user's
+    /// [`DeliveryOptions`]. The one presence prompt names an accepted
+    /// unsealed relay delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_and_teleport_with_options(
+        &self,
+        caller: &CallerIdentity,
+        spec: ImportSpec,
+        target: String,
+        save: bool,
+        launch: bool,
+        options: DeliveryOptions,
+        stage: Option<StageSink>,
+    ) -> Result<TeleportOutcome> {
         let tell = |s: TeleportStage| {
             if let Some(f) = &stage {
                 f(s);
@@ -2253,10 +2455,11 @@ impl Broker {
             (carried, again)
         };
         let reason = format!(
-            "Teleport {} to {} [{}]{again} ({})",
+            "Teleport {} to {} [{}]{again}{} ({})",
             describe_spec(&spec),
             target,
             short_id(&bound.id),
+            describe_relay(options),
             caller.display()
         );
         self.confirm(reason).await?;
@@ -2297,6 +2500,7 @@ impl Broker {
                 },
                 stage.clone(),
                 launch,
+                options,
             )
             .await;
         crate::telemetry::teleport(&self.telemetry, caller, &app, started, &result, n);
@@ -2383,6 +2587,14 @@ impl Broker {
         caller: &CallerIdentity,
         captured: Vec<Captured>,
     ) -> Result<Stored> {
+        let prepared = self.prepare_captured(captured).await?;
+        let mut st = self.state.lock().await;
+        Self::store_prepared(&mut st, caller, prepared)
+    }
+
+    /// The half of saving a capture that may wait: checks the items and reads
+    /// their site icons. Saves nothing.
+    async fn prepare_captured(&self, captured: Vec<Captured>) -> Result<Prepared> {
         if captured.len() > MAX_ITEMS_PER_SAVE {
             return Err(Error::Invalid(format!(
                 "{} items in one save; the limit is {MAX_ITEMS_PER_SAVE}",
@@ -2416,8 +2628,17 @@ impl Broker {
         }
         // Site icons, from the browser's own local store (never the network).
         let icons = self.capture_favicons(&batch).await;
-        let mut st = self.state.lock().await;
-        let v = Self::vault_mut(&mut st)?;
+        Ok(Prepared { batch, icons })
+    }
+
+    /// The half that saves, without waiting, so a caller can make it one step
+    /// with what the items are for.
+    fn store_prepared(
+        st: &mut State,
+        caller: &CallerIdentity,
+        Prepared { batch, icons }: Prepared,
+    ) -> Result<Stored> {
+        let v = Self::vault_mut(st)?;
         // Saving the same app again upserts by key: same item, same lock.
         let saved = v.upsert_items(batch)?;
         if let Err(e) = v.set_favicons(icons) {
@@ -2439,7 +2660,7 @@ impl Broker {
             count(UpsertOutcome::Updated),
             count(UpsertOutcome::Unchanged)
         );
-        Self::audit(&mut st, e);
+        Self::audit(st, e);
         let report = ImportReport {
             saved: saved.len(),
             created: created.len(),
@@ -2486,7 +2707,8 @@ impl Broker {
     }
 
     /// Site icons for the list (first party; needs the browse window, since
-    /// the sites are names). `png` is base64.
+    /// the sites are names). `png` is base64. Icons past
+    /// [`MAX_LIST_BYTES`] are left out: the globe stands in for them.
     pub async fn list_favicons(&self, caller: &CallerIdentity) -> Result<Vec<SiteIcon>> {
         policy::require_first_party(caller, "listing site icons")?;
         let mut st = self.state.lock().await;
@@ -2495,14 +2717,20 @@ impl Broker {
         if !open {
             return Ok(Vec::new());
         }
-        Ok(meta
-            .favicons
-            .iter()
-            .map(|(site, png)| SiteIcon {
+        let mut bytes = 0;
+        let mut icons = Vec::new();
+        for (site, png) in &meta.favicons {
+            let icon = SiteIcon {
                 site: site.clone(),
                 png: png.clone(),
-            })
-            .collect())
+            };
+            let size = serde_json::to_vec(&icon)?.len() + 1;
+            if bytes + size <= MAX_LIST_BYTES {
+                bytes += size;
+                icons.push(icon);
+            }
+        }
+        Ok(icons)
     }
 
     /// Deletes items (first party) and wipes every live copy of them in
@@ -2713,6 +2941,14 @@ impl Broker {
                 .items
                 .get_mut(id)
                 .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
+            // What the user confirmed (or did not have to) was measured
+            // against the policy as it was then.
+            let changed = it.policy != old || it.target_ids != old_pins;
+            if changed && it.policy.widened_by(&new) {
+                return Err(Error::Forbidden(
+                    "the item's policy changed meanwhile; look at it and try again".into(),
+                ));
+            }
             it.policy = new.clone();
             it.target_ids = pins.clone();
             if !new.unattended {
@@ -2763,6 +2999,7 @@ impl Broker {
         if req.selectors.len() > 32 || req.targets.len() > 8 || req.reason.len() > 500 {
             return Err(Error::Invalid("request too large".into()));
         }
+        validate_request_names(&req)?;
         validate_request_paths(&req)?;
         for t in &req.targets {
             validate_target(t)?;
@@ -2800,6 +3037,9 @@ impl Broker {
                 "too many consent requests right now; try again in a minute".into(),
             ));
         }
+        // Budgets nobody drew on for a minute are full again.
+        st.requests
+            .retain(|_, w| w.back().is_some_and(|t| now.saturating_sub(*t) <= 60_000));
         // Per-budget rate limit. Every unverified caller shares one budget
         // bucket, so relaunching at new paths cannot mint fresh allowances.
         let window = st.requests.entry(budget.clone()).or_default();
@@ -2959,22 +3199,23 @@ impl Broker {
         };
         let v = Self::vault_mut(&mut st)?;
         let epoch = v.update_meta(|m| {
+            // The daemon can stay unlocked for months, so the unlock alone
+            // does not keep this list short.
+            policy::prune(m, now);
             m.grants.push(grant.clone());
             Ok(m.epoch)
         })?;
         let token = self.mint(&grant, epoch)?;
-        st.decided.insert(
-            view.id.clone(),
-            (
-                view.caller_fp.clone(),
-                Decision::Granted {
-                    token: token.encode(),
-                    grant_id: grant.id.clone(),
-                    items: item_ids,
-                    targets,
-                    not_after_ms: grant.not_after_ms,
-                },
-            ),
+        st.decide(
+            &view.id,
+            &view.caller_fp,
+            Decision::Granted {
+                token: token.encode(),
+                grant_id: grant.id.clone(),
+                items: item_ids,
+                targets,
+                not_after_ms: grant.not_after_ms,
+            },
         );
         let mut e = ev("consent.allow", &view.caller, "allow");
         e.target = view.request.targets.first().cloned();
@@ -3010,14 +3251,17 @@ impl Broker {
         // Bounded: each pass either returns or waits for a notification or
         // the deadline.
         for _ in 0..10_000 {
+            // Registered before looking, or an answer that lands between the
+            // look and the wait would go unnoticed until the deadline.
+            let notified = self.decided.notified();
             {
                 let mut st = self.state.lock().await;
-                if let Some((owner, _)) = st.decided.get(request_id) {
-                    if owner != &fp {
+                if let Some(d) = st.decided.get(request_id) {
+                    if d.owner != fp {
                         return Err(Error::Forbidden("not your request".into()));
                     }
-                    let (_, d) = st.decided.remove(request_id).expect("present");
-                    return Ok(d);
+                    let d = st.decided.remove(request_id).expect("present");
+                    return Ok(d.decision);
                 }
                 match st.pending.get(request_id) {
                     Some(p) if p.view.caller_fp != fp => {
@@ -3035,7 +3279,6 @@ impl Broker {
                     None => return Err(Error::NotFound(format!("request {request_id}"))),
                 }
             }
-            let notified = self.decided.notified();
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Ok(Decision::Pending);
             }
@@ -3074,14 +3317,12 @@ impl Broker {
             .pending
             .remove(request_id)
             .ok_or_else(|| Error::NotFound(format!("request {request_id}")))?;
-        st.decided.insert(
-            request_id.into(),
-            (
-                p.view.caller_fp.clone(),
-                Decision::Denied {
-                    reason: "the user declined".into(),
-                },
-            ),
+        st.decide(
+            request_id,
+            &p.view.caller_fp,
+            Decision::Denied {
+                reason: "the user declined".into(),
+            },
         );
         let login = p.view.request.actions.contains(&Action::Login);
         let mut e = ev(
@@ -3165,7 +3406,7 @@ impl Broker {
         let what = describe_selection(&view);
         let reason = if view.request.actions.contains(&Action::Login) {
             let who = match &view.request.agent {
-                Some(a) => format!("agent {a} ({})", view.caller_display),
+                Some(a) => format!("agent {} ({})", display_safe(a), view.caller_display),
                 None => view.caller_display.clone(),
             };
             let mut sites: Vec<String> = view
@@ -3200,29 +3441,83 @@ impl Broker {
         };
         self.confirm(reason).await?;
 
-        // Import what the request named but the vault does not hold yet.
-        let mut item_ids: Vec<String> = view.items.iter().map(|i| i.id.clone()).collect();
+        // Read what the request named but the vault does not hold yet. Reading
+        // can take long and the request can be denied meanwhile, so nothing is
+        // saved until the request is known to be still open, under the lock
+        // that also grants it.
+        let mut imports = Vec::new();
         for spec in imports_for(&view.needs_import, &opts, view.request.paths.as_deref()) {
-            for it in self.import_confirmed(caller, spec).await? {
+            let captured = self.capture_confirmed(spec).await?;
+            imports.push(self.prepare_captured(captured).await?);
+        }
+        let mut st = self.state.lock().await;
+        if !st.pending.contains_key(request_id) {
+            return Err(Error::NotFound(format!(
+                "request {request_id} (already answered)"
+            )));
+        }
+        let before: BTreeSet<String> = Self::vault_mut(&mut st)?
+            .meta()?
+            .items
+            .keys()
+            .cloned()
+            .collect();
+        let approval = Approval {
+            targets,
+            target_ids,
+            secs,
+            uses,
+            keep: opts.items,
+        };
+        match self.store_and_grant(&mut st, caller, &view, imports, approval) {
+            Ok(grant) => {
+                drop(st);
+                self.decided.notify_waiters();
+                Ok(grant)
+            }
+            Err(e) => {
+                Self::roll_back_imports(&mut st, caller, &before, request_id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Saves what an approval imports and grants it. Never waits, so nothing
+    /// can answer the request between the two; on an error the caller rolls
+    /// the saved items back.
+    fn store_and_grant(
+        &self,
+        st: &mut State,
+        caller: &CallerIdentity,
+        view: &PendingView,
+        imports: Vec<Prepared>,
+        approval: Approval,
+    ) -> Result<Grant> {
+        let Approval {
+            targets,
+            target_ids,
+            secs,
+            uses,
+            keep,
+        } = approval;
+        let request_id = view.id.as_str();
+        let mut item_ids: Vec<String> = view.items.iter().map(|i| i.id.clone()).collect();
+        for prepared in imports {
+            for it in Self::store_prepared(st, caller, prepared)?.items {
                 if !item_ids.contains(&it.id) {
                     item_ids.push(it.id);
                 }
             }
         }
-        if let Some(keep) = &opts.items {
+        if let Some(keep) = &keep {
             item_ids.retain(|i| keep.contains(i));
         }
         if item_ids.is_empty() {
             return Err(Error::Invalid("no items left to grant".into()));
         }
         let now = crate::now_ms();
-        let mut st = self.state.lock().await;
-        if st.pending.remove(request_id).is_none() {
-            return Err(Error::NotFound(format!(
-                "request {request_id} (already answered)"
-            )));
-        }
-        let v = Self::vault_mut(&mut st)?;
+        st.pending.remove(request_id);
+        let v = Self::vault_mut(st)?;
         {
             let meta = v.meta()?;
             for i in &item_ids {
@@ -3247,7 +3542,7 @@ impl Broker {
             caller_display: view.caller_display.clone(),
             items: item_ids.clone(),
             targets: targets.clone(),
-            target_ids: target_ids.clone(),
+            target_ids,
             actions: view.request.actions.clone(),
             created_ms: now,
             not_after_ms: now + secs * 1000,
@@ -3256,33 +3551,70 @@ impl Broker {
             agent: view.request.agent.clone(),
             unattended: false,
         };
-        let epoch = v.update_meta(|m| {
+        // Saving the grant is the last step that can fail.
+        let token = self.mint(&grant, v.meta()?.epoch)?;
+        v.update_meta(|m| {
+            policy::prune(m, now);
             m.grants.push(grant.clone());
-            Ok(m.epoch)
+            Ok(())
         })?;
-        let token = self.mint(&grant, epoch)?;
-        st.decided.insert(
-            request_id.into(),
-            (
-                view.caller_fp.clone(),
-                Decision::Granted {
-                    token: token.encode(),
-                    grant_id: grant.id.clone(),
-                    items: item_ids,
-                    targets,
-                    not_after_ms: grant.not_after_ms,
-                },
-            ),
+        st.decide(
+            request_id,
+            &view.caller_fp,
+            Decision::Granted {
+                token: token.encode(),
+                grant_id: grant.id.clone(),
+                items: item_ids,
+                targets,
+                not_after_ms: grant.not_after_ms,
+            },
         );
         let mut e = ev("consent.allow", caller, "allow");
         e.detail = format!(
             "request={request_id} grant={} requester={} secs={secs}",
             grant.id, view.caller_fp
         );
-        Self::audit(&mut st, e);
-        drop(st);
-        self.decided.notify_waiters();
+        Self::audit(st, e);
         Ok(grant)
+    }
+
+    /// Shreds the items a failed approval saved: every item that is not in
+    /// `before`. That also covers a save that failed after it was committed.
+    fn roll_back_imports(
+        st: &mut State,
+        caller: &CallerIdentity,
+        before: &BTreeSet<String>,
+        request_id: &str,
+    ) {
+        let undone = Self::vault_mut(st).and_then(|v| {
+            let new: Vec<String> = v
+                .meta()?
+                .items
+                .keys()
+                .filter(|id| !before.contains(*id))
+                .cloned()
+                .collect();
+            if !new.is_empty() {
+                v.delete_items(&new)?;
+            }
+            Ok(new.len())
+        });
+        let mut e = match undone {
+            Ok(0) => return,
+            Ok(n) => {
+                let mut e = ev("item.delete", caller, "ok");
+                e.detail = format!("approval failed; imports rolled back count={n}");
+                e
+            }
+            Err(error) => {
+                tracing::warn!(%error, "keyvault: could not roll back a failed approval's imports");
+                let mut e = ev("item.delete", caller, "error");
+                e.detail = "approval failed; its imports could not be rolled back".into();
+                e
+            }
+        };
+        e.detail.push_str(&format!(" request={request_id}"));
+        Self::audit(st, e);
     }
 
     fn mint(&self, grant: &Grant, epoch: u64) -> Result<Capability> {
@@ -3377,7 +3709,11 @@ impl Broker {
             target_ids,
             callers: spec.callers.clone(),
             created_ms: now,
-            not_after_ms: now + spec.duration_secs.unwrap_or(DEFAULT_RULE_SECS) * 1000,
+            not_after_ms: now.saturating_add(
+                spec.duration_secs
+                    .unwrap_or(DEFAULT_RULE_SECS)
+                    .saturating_mul(1000),
+            ),
             enabled: true,
             note: spec.note.clone(),
         };
@@ -3469,6 +3805,17 @@ impl Broker {
         caller: &CallerIdentity,
         req: TeleportRequest,
     ) -> Result<TeleportOutcome> {
+        self.teleport_with_options(caller, req, DeliveryOptions::default())
+            .await
+    }
+
+    /// [`Self::teleport`] with the user's [`DeliveryOptions`].
+    pub async fn teleport_with_options(
+        &self,
+        caller: &CallerIdentity,
+        req: TeleportRequest,
+        options: DeliveryOptions,
+    ) -> Result<TeleportOutcome> {
         let started = std::time::Instant::now();
         let items = req.items.len() as u64;
         // The provider (a public catalog id such as `chrome`) of the first
@@ -3489,7 +3836,14 @@ impl Broker {
         };
         let launch = req.launch;
         let r = self
-            .teleport_inner(caller, req, PresenceAlready::NotConfirmed, None, launch)
+            .teleport_inner(
+                caller,
+                req,
+                PresenceAlready::NotConfirmed,
+                None,
+                launch,
+                options,
+            )
             .await;
         crate::telemetry::teleport(&self.telemetry, caller, &app, started, &r, items);
         r
@@ -3502,6 +3856,7 @@ impl Broker {
         presence: PresenceAlready,
         stage: Option<StageSink>,
         launch: bool,
+        options: DeliveryOptions,
     ) -> Result<TeleportOutcome> {
         validate_target(&req.target)?;
         if req.items.is_empty() {
@@ -3536,6 +3891,15 @@ impl Broker {
                 e.detail = "kill switch".into();
                 Self::audit(&mut st, e);
                 return Err(Error::Disabled);
+            }
+            if options.relay_plaintext_ack && (!caller.first_party || req.token.is_some()) {
+                let mut e = ev("teleport.deny", caller, "deny");
+                e.target = Some(req.target.clone());
+                e.detail = "relay_plaintext_ack without the user".into();
+                Self::audit(&mut st, e);
+                return Err(Error::Forbidden(
+                    "only the user, in Cua, can accept a delivery the relay could read".into(),
+                ));
             }
             let presence_soft_locked = {
                 let s = Self::settings(&st)?;
@@ -3604,6 +3968,10 @@ impl Broker {
                     st.nonces.insert(n, now);
                 }
                 Authority::Grant(grant.expect("items is non-empty"))
+            } else if options.relay_plaintext_ack {
+                // The user's own answer (first party, checked above): a rule
+                // that also matches must not skip the prompt.
+                Authority::Interactive
             } else if let Some(rule_id) = req
                 .items
                 .iter()
@@ -3759,11 +4127,12 @@ impl Broker {
                     .map(|i| meta.items[i].label())
                     .collect();
                 format!(
-                    "Teleport {} to {} [{}]{} ({})",
+                    "Teleport {} to {} [{}]{}{} ({})",
                     labels.join(", "),
                     req.target,
                     short_id(&target.id),
                     describe_carried(&meta, &carried),
+                    describe_relay(options),
                     caller.display()
                 )
             });
@@ -3810,6 +4179,9 @@ impl Broker {
             if req.include_passwords {
                 e.detail.push_str(" INCLUDING SAVED PASSWORDS");
             }
+            if options.relay_plaintext_ack {
+                e.detail.push_str(" RELAY COULD READ IT (accepted)");
+            }
             Self::audit_required(&mut st, e)?;
         }
         // Phase 2 (unlocked): supersede, deliver.
@@ -3830,51 +4202,19 @@ impl Broker {
                     .await;
             }
             let entries = std::mem::take(&mut s.entries);
-            let res = match &stage {
-                Some(sink) if launch => {
-                    self.backend
-                        .deliver_launching(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            sink.clone(),
-                            true,
-                        )
-                        .await
-                }
-                Some(sink) => {
-                    self.backend
-                        .deliver_with_progress(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            sink.clone(),
-                        )
-                        .await
-                }
-                None if launch => {
-                    self.backend
-                        .deliver_launching(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            Arc::new(|_| {}),
-                            true,
-                        )
-                        .await
-                }
-                None => {
-                    self.backend
-                        .deliver(&target, &s.provider, &s.scope, entries, expires_ms)
-                        .await
-                }
-            };
+            let res = self
+                .backend
+                .deliver_with_options(
+                    &target,
+                    &s.provider,
+                    &s.scope,
+                    entries,
+                    expires_ms,
+                    stage.clone().unwrap_or_else(|| Arc::new(|_| {})),
+                    launch,
+                    options,
+                )
+                .await;
             match res {
                 Ok(o) => {
                     outcome.deliveries.push(o.clone());
@@ -3911,29 +4251,38 @@ impl Broker {
         let events = requested
             .map(|i| event(i, ""))
             .chain(carried.map(|i| event(i, " carried (already in this Space)")));
+        let arrived: Vec<Delivery> = delivered
+            .iter()
+            .map(|(s, o)| Delivery {
+                import_id: o.import_id.clone(),
+                target: req.target.clone(),
+                target_id: Some(target.id.clone()),
+                provider_id: s.provider.clone(),
+                items: s.requested.iter().chain(&s.carried).cloned().collect(),
+                revs: s.revs.clone(),
+                caller_fp: fp.clone(),
+                delivered_ms: now,
+                expires_ms,
+                wiped: false,
+            })
+            .collect();
         let mut st = self.state.lock().await;
+        if st.vault.as_ref().is_some_and(|v| !v.is_unlocked()) {
+            drop(st);
+            self.take_back(caller, arrived).await;
+            return Err(Error::Locked);
+        }
         let disabled_now = Self::settings(&st).map(|s| s.disabled).unwrap_or(true);
         let v = Self::vault_mut(&mut st)?;
         let recorded = v.record_delivery(events, |m| {
-            for (s, o) in &delivered {
+            for (s, _) in &delivered {
                 for d in &mut m.deliveries {
                     if s.superseded.iter().any(|x| x.import_id == d.import_id) {
                         d.wiped = true;
                     }
                 }
-                m.deliveries.push(Delivery {
-                    import_id: o.import_id.clone(),
-                    target: req.target.clone(),
-                    target_id: Some(target.id.clone()),
-                    provider_id: s.provider.clone(),
-                    items: s.requested.iter().chain(&s.carried).cloned().collect(),
-                    revs: s.revs.clone(),
-                    caller_fp: fp.clone(),
-                    delivered_ms: now,
-                    expires_ms,
-                    wiped: false,
-                });
             }
+            m.deliveries.extend(arrived);
         });
         drop(st);
         if disabled_now {
@@ -3946,6 +4295,48 @@ impl Broker {
         match failed {
             Some(err) => Err(err),
             None => Ok(outcome),
+        }
+    }
+
+    /// The vault was locked while these copies were on their way, so its index
+    /// cannot record them: they are wiped again. One that cannot be wiped is
+    /// kept for the next unlock to record, so the user can still see it.
+    async fn take_back(&self, caller: &CallerIdentity, arrived: Vec<Delivery>) {
+        for d in arrived {
+            let wipe = self
+                .backend
+                .wipe(&d.target, d.target_id.as_deref(), &d.import_id);
+            let wiped = matches!(wipe.await, Ok(_) | Err(Error::NotFound(_)));
+            let mut st = self.state.lock().await;
+            let mut e = ev("target.wipe", caller, if wiped { "ok" } else { "error" });
+            e.target = Some(d.target.clone());
+            e.detail = format!("import={} locked during the delivery", d.import_id);
+            Self::audit(&mut st, e);
+            if !wiped {
+                st.unrecorded.push(d);
+                // Unlocked again already: there is no next unlock to wait for.
+                Self::record_late(&mut st);
+            }
+        }
+    }
+
+    /// Records the copies [`Self::take_back`] had to leave in a Space.
+    fn record_late(st: &mut State) {
+        let late = std::mem::take(&mut st.unrecorded);
+        if late.is_empty() {
+            return;
+        }
+        let recorded = Self::vault_mut(st).and_then(|v| {
+            v.update_meta(|m| {
+                m.deliveries.extend(late.iter().cloned());
+                Ok(())
+            })
+        });
+        if let Err(e) = recorded {
+            if !matches!(e, Error::Locked) {
+                tracing::warn!(error = %e, "keyvault: a delivery was not recorded yet");
+            }
+            st.unrecorded = late;
         }
     }
 
@@ -3978,8 +4369,8 @@ impl Broker {
     /// Signs in to a site in a target Space with a saved password. The
     /// Keyvault picks the saved login for the page's exact origin and has
     /// the backend fill and submit the form through the Space's cua-driver;
-    /// the password never leaves the daemon except as keystrokes into that
-    /// page, and never appears in a result, error or audit entry.
+    /// the password leaves the daemon only sealed to that Space's own key, and
+    /// never appears in a result, error or audit entry.
     ///
     /// Authorization is the same as teleport's, with the `login` action:
     /// a third party needs a capability token from an approved request
@@ -4002,6 +4393,9 @@ impl Broker {
             e.target = Some(req.target.clone());
             e.detail = detail;
             Self::audit(st, e);
+        };
+        let ask_first = || {
+            Error::Forbidden("request access first (the user approves each sign-in in Cua)".into())
         };
         // Phase 1 (locked): find the item, authorize, pick the login.
         let (authority, item_id, site, login, approved_agent) = {
@@ -4037,6 +4431,19 @@ impl Broker {
             candidates.sort_by(|a, b| a.key.cmp(&b.key));
             if candidates.is_empty() {
                 denied(&mut st, format!("origin={origin} no saved password"));
+                // Which sites the user has passwords for is not for an app
+                // the user never let sign in anywhere.
+                let trusted = caller.first_party
+                    || meta.grants.iter().any(|g| {
+                        g.caller_fp == fp && g.is_live(now) && g.actions.contains(&Action::Login)
+                    })
+                    || meta
+                        .rules
+                        .iter()
+                        .any(|r| r.callers.iter().any(|c| c.fp == fp));
+                if !trusted {
+                    return Err(ask_first());
+                }
                 return Err(Error::NotFound(format!(
                     "no saved password for {host} may be used in {} (import it in Cua first)",
                     req.target
@@ -4091,11 +4498,7 @@ impl Broker {
                 }
             }
             let Some((authority, item_id)) = chosen else {
-                let err = last_err.unwrap_or_else(|| {
-                    Error::Forbidden(
-                        "request access first (the user approves each sign-in in Cua)".into(),
-                    )
-                });
+                let err = last_err.unwrap_or_else(ask_first);
                 denied(&mut st, format!("origin={origin} {err}"));
                 return Err(err);
             };
@@ -4169,6 +4572,27 @@ impl Broker {
             .unwrap_or_default();
         {
             let mut st = self.state.lock().await;
+            // The kill switch, the lock or the item's policy may have changed
+            // while the user was asked.
+            let withdrawn = if Self::settings(&st)?.disabled {
+                Some(Error::Disabled)
+            } else {
+                match Self::vault_mut(&mut st)?.meta()?.items.get(&item_id) {
+                    Some(it) if it.policy.allows_target(&req.target) => None,
+                    Some(_) => Some(Error::Forbidden(format!(
+                        "item {item_id} may not go to {} (its policy)",
+                        req.target
+                    ))),
+                    None => Some(Error::NotFound(format!("item {item_id}"))),
+                }
+            };
+            if let Some(err) = withdrawn {
+                denied(
+                    &mut st,
+                    format!("origin={origin} withdrawn before the sign-in: {err}"),
+                );
+                return Err(err);
+            }
             let mut e = ev("login.authorize", caller, "allow");
             e.item = Some(item_id.clone());
             e.target = Some(req.target.clone());
@@ -4184,7 +4608,6 @@ impl Broker {
             username: login.username.clone(),
             password: zeroize::Zeroizing::new(login.password.clone()),
             browser: req.browser.clone(),
-            relay_plaintext_ack: req.relay_plaintext_ack,
         };
         drop(login);
         let res = self.backend.fill_login(&target, &fill).await;
@@ -4233,6 +4656,12 @@ impl Broker {
                 && (first || d.caller_fp == fp)
         })
         .await
+    }
+
+    /// The user removed or deleted a Space: see [`Backend::space_removed`].
+    /// Only the daemon calls this.
+    pub fn space_removed(&self, space: &str, instance: Option<&str>) {
+        self.backend.space_removed(space, instance);
     }
 
     /// Closes what is bound to a Space that ended: its grants and unattended
@@ -4501,6 +4930,26 @@ impl Broker {
 }
 
 impl State {
+    /// Keeps the answer to `request_id` for `owner`, and forgets the ones
+    /// nobody collected in time: a token once its grant is over, a refusal
+    /// after as long as a request may wait.
+    fn decide(&mut self, request_id: &str, owner: &str, decision: Decision) {
+        let now = crate::now_ms();
+        self.decided.retain(|_, d| now < d.until_ms);
+        let until_ms = match &decision {
+            Decision::Granted { not_after_ms, .. } => *not_after_ms,
+            Decision::Pending | Decision::Denied { .. } => now + PENDING_TTL_MS,
+        };
+        self.decided.insert(
+            request_id.into(),
+            Decided {
+                owner: owner.into(),
+                decision,
+                until_ms,
+            },
+        );
+    }
+
     fn remember(&mut self, caller: &CallerIdentity) {
         if self.seen.len() > 256 {
             self.seen.clear();
@@ -4560,19 +5009,26 @@ fn human_secs(secs: u64) -> String {
     }
 }
 
+/// What a request selects, for the system prompt. Whatever the requester
+/// wrote is escaped, so it cannot add lines to the prompt or reorder it.
 fn describe_selection(view: &PendingView) -> String {
     let mut parts: Vec<String> = view.items.iter().map(|i| i.label()).collect();
     for s in &view.needs_import {
         match s {
-            Selector::Site { app, site } => parts.push(format!("{site} ({app}, import)")),
+            Selector::Site { app, site } => parts.push(format!(
+                "{} ({}, import)",
+                display_site(site),
+                display_safe(app)
+            )),
             // A path selection says which parts (the prompt is the only
             // place some platforms can show them).
             Selector::App { app } if view.request.paths.is_some() => {
                 let paths = view.request.paths.as_deref().unwrap_or_default();
-                let shown: Vec<&str> = paths.iter().take(3).map(String::as_str).collect();
+                let shown: Vec<String> = paths.iter().take(3).map(|p| display_safe(p)).collect();
                 let more = paths.len().saturating_sub(shown.len());
                 parts.push(format!(
-                    "only {app}: {}{} (import)",
+                    "only {}: {}{} (import)",
+                    display_safe(app),
                     shown.join(", "),
                     if more > 0 {
                         format!(" and {more} more")
@@ -4581,9 +5037,13 @@ fn describe_selection(view: &PendingView) -> String {
                     }
                 ));
             }
-            Selector::App { app } => parts.push(format!("the whole {app} session (import)")),
-            Selector::Item { id } => parts.push(id.clone()),
-            Selector::Login { site } => parts.push(format!("the saved password for {site}")),
+            Selector::App { app } => {
+                parts.push(format!("the whole {} session (import)", display_safe(app)))
+            }
+            Selector::Item { id } => parts.push(display_safe(id)),
+            Selector::Login { site } => {
+                parts.push(format!("the saved password for {}", display_site(site)))
+            }
         }
     }
     if parts.len() > 4 {
@@ -4662,4 +5122,139 @@ fn imports_for(
         }
     }
     by_app.into_values().collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One cookie to import, and Spaces that take whatever is sent.
+    struct OneCookie;
+
+    #[async_trait::async_trait]
+    impl Backend for OneCookie {
+        fn resolve_target(&self, name: &str) -> Result<String> {
+            Ok(format!("instance-of-{name}"))
+        }
+        fn inventory(&self, _app: &str, _profile: Option<&str>) -> Result<Inventory> {
+            Ok(Inventory::default())
+        }
+        fn capture(&self, _spec: &ImportSpec) -> Result<Vec<Captured>> {
+            let row = crate::record::cookie_record(&crate::record::CookieRecord {
+                creation_utc: None,
+                expires_utc: 0,
+                host_key: ".example.com".into(),
+                http_only: true,
+                last_update_utc: None,
+                name: "session".into(),
+                partition_key: None,
+                last_access_utc: None,
+                source_type: None,
+                has_cross_site_ancestor: None,
+                path: "/".into(),
+                priority: None,
+                same_site: -1,
+                secure: true,
+                source_port: None,
+                source_scheme: None,
+                value: b"v".to_vec(),
+            })?;
+            let (meta, payload) = row.into_item("chrome", "Chrome", "Default", "full");
+            Ok(vec![Captured { meta, payload }])
+        }
+        async fn deliver(
+            &self,
+            _target: &Target,
+            _provider_id: &str,
+            _scope: &str,
+            _entries: Vec<PayloadEntry>,
+            _expires_ms: u64,
+        ) -> Result<DeliveryOutcome> {
+            Ok(DeliveryOutcome::default())
+        }
+        async fn wipe(
+            &self,
+            _target: &str,
+            _target_id: Option<&str>,
+            _import_id: &str,
+        ) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A broker with no vault yet, in `dir`.
+    pub(crate) fn broker(dir: &std::path::Path) -> Broker {
+        Broker::new(
+            BrokerConfig {
+                dir: dir.join("keyvault"),
+                keychain_path: None,
+                os_protector: false,
+            },
+            Arc::new(OneCookie),
+            Arc::new(FakePresence::new(true)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_grant_drops_the_long_expired_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let b = broker(d.path());
+        let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+        let agent = CallerIdentity::for_tests("com.example.agent", false);
+        b.init(
+            &cua,
+            InitRequest {
+                passphrase: Some("correct horse battery".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let whole = ImportSpec {
+            app: "chrome".into(),
+            whole_app: true,
+            ..Default::default()
+        };
+        b.import(&cua, whole).await.unwrap();
+        let id = b.list_items(&cua, 0, 1).await.unwrap().items[0].id.clone();
+        let ask = || AccessRequest {
+            selectors: vec![Selector::Item { id: id.clone() }],
+            targets: vec!["dev-1".into()],
+            ..Default::default()
+        };
+        // Every grant so far ended two days ago; the vault stays unlocked.
+        let expire = async || {
+            let mut st = b.state.lock().await;
+            Broker::vault_mut(&mut st)
+                .unwrap()
+                .update_meta(|m| {
+                    for g in &mut m.grants {
+                        g.not_after_ms = crate::now_ms() - 2 * 24 * 3600 * 1000;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        // The user approves.
+        for _ in 0..2 {
+            expire().await;
+            let asked = b.request_access(&agent, ask()).await.unwrap();
+            b.approve(&cua, &asked.id, ApproveOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(b.list_grants(&cua).await.unwrap().len(), 1);
+
+        // The item is unlocked, so nobody is asked.
+        b.set_locked(&cua, vec![id.clone()], false).await.unwrap();
+        for _ in 0..2 {
+            expire().await;
+            b.request_access(&agent, ask()).await.unwrap();
+        }
+        let grants = b.list_grants(&cua).await.unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].unattended);
+    }
 }

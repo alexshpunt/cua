@@ -12,18 +12,16 @@
 
 use crate::{
     desktop_state::{desktop, DesktopSnapshot, Window},
-    os_backend::{ActivateWindow, OsBackend, Refusal, WindowTarget},
-    protocol::ToolResult,
-    wire,
+    os::{ActivateWindow, Os, Refusal, WindowTarget},
 };
 use std::time::{Duration, Instant};
 
-pub(crate) async fn bring_to_front<B: OsBackend>(
+pub(crate) async fn bring_to_front<B: Os>(
     os: &B,
     target: ActivateWindow,
-) -> Result<ToolResult, Refusal> {
+) -> Result<Activation, Refusal> {
     desktop().note_activation();
-    Ok(wire::activation(os.bring_forward(&target).await?))
+    os.bring_forward(&target).await
 }
 
 /// What asking for the front did, and what was seen of it afterwards.

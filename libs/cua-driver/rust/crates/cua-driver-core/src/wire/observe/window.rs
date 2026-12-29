@@ -6,15 +6,15 @@
 
 use super::{append_overlay_note, preamble, walk, PAGE_PENDING};
 use crate::{
-    accessibility::{Frame, Node, Projection, TreeText},
+    accessibility::{Frame, TreeText},
     engine::observe::{
         place,
         window::{ImageSize, Walked, WindowImage, WindowView},
     },
     observations::SnapshotUpdate,
-    os_backend::{
-        backing_scale, Extent, NativeTree, RawTree, Refusal, TreeScope, TreeSource, WindowFacts,
-        WindowTarget,
+    os::{
+        backing_scale, Extent, FocusProbe, RawTree, Refusal, TreeRows, TreeScope, TreeSource,
+        WindowFacts, WindowTarget,
     },
     protocol::Content,
     walk_budget::{WalkOutcome, WalkStop},
@@ -23,14 +23,6 @@ use crate::{
 use cua_driver_contract::Platform;
 use serde_json::{json, Value};
 use std::time::Duration;
-
-struct NoRows;
-
-impl NativeTree for NoRows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        Box::new(std::iter::empty())
-    }
-}
 
 /// The tree of a walk that never returned.
 pub(crate) fn silent_tree<S>(
@@ -62,7 +54,7 @@ pub(crate) fn silent_tree<S>(
         Platform::Linux => (WalkStop::Timeout, TreeSource::Process(Default::default())),
     };
     RawTree {
-        nodes: Box::new(NoRows),
+        nodes: TreeRows::fixed(Vec::new(), None),
         snapshot: None,
         text: TreeText::unanswered(window),
         walk: WalkOutcome {
@@ -107,7 +99,7 @@ impl ResponseParts<'_> {
         query: Option<&str>,
         mut image: Option<&mut WindowImage>,
         facts: Option<&WindowFacts>,
-    ) -> Option<Box<dyn NativeTree>> {
+    ) -> Option<FocusProbe> {
         let (pid, window_id) = self.window.key();
         let mut summary = format!("window_id={window_id} pid={pid}");
         let size = image.as_ref().map(|image| image.size);
@@ -131,13 +123,26 @@ impl ResponseParts<'_> {
         walk(&walked, facts, self.structured);
         let mut tree = walked.tree;
         let mut markdown = std::mem::take(&mut tree.text).into_string();
-        let mut rows = Projection::new(tree.nodes.rows(), snapshot, query, &markdown);
+        let (mut rows, focus) = (tree.nodes.project)(snapshot, query, &markdown);
         if !walked.bound {
             // The rows may be of another window of the app.
             rows.observations = None;
         }
         let shown = image.as_ref().and_then(|image| match &image.extent {
-            Extent::At(frame) => Some((frame.sides(), image.size.delivered)),
+            Extent::At(frame) => {
+                let mut sides = frame.sides();
+                if let Some(r) = image.region {
+                    let (w, h) = image.size.original;
+                    let (sx, sy) = (sides[2] / f64::from(w), sides[3] / f64::from(h));
+                    sides = [
+                        sides[0] + r.x * sx,
+                        sides[1] + r.y * sy,
+                        r.width * sx,
+                        r.height * sy,
+                    ];
+                }
+                Some((sides, image.size.delivered))
+            }
             _ => None,
         });
         if place::rows(&mut rows, &mut markdown, &mut tree.source, shown, facts) {
@@ -153,7 +158,7 @@ impl ResponseParts<'_> {
             self.content.push(Content::text(PAGE_PENDING));
         }
         rows.publish(self.structured, self.platform, markdown, tree.complete);
-        Some(tree.nodes)
+        Some(focus)
     }
 
     /// Write what the read did to earlier snapshots, and its image or why
@@ -213,6 +218,10 @@ impl WindowImage {
         structured["screenshot_frame_valid"] = json!(self.extent != Extent::Unmatched);
         structured["screenshot_mime_type"] = json!(self.encoding.mime_type());
         crate::element_frame::publish_frame_dimensions(structured, (w, h), original);
+        if let Some(region) = self.region {
+            structured["screenshot_region"] = json!(region);
+            structured["frame_scale"] = json!(f64::from(w) / region.width);
+        }
         if !view.observation_only {
             crate::element_frame::publish_coordinate_space(structured, w, h);
         }
@@ -261,4 +270,88 @@ impl SnapshotUpdate {
             structured["invalidated_snapshot_ids"] = json!(ids);
         }
     }
+}
+
+pub(crate) fn window_response<S: crate::observations::SnapshotPayload>(
+    data: crate::engine::observe::window::WindowObservation,
+    rows: &crate::observations::Observations<S>,
+) -> crate::protocol::ToolResult {
+    use crate::{
+        background_input::{background_input_capability_report, ExactWindowTarget},
+        engine::observe::window::WindowObservation,
+        window_state_view::ViewContext,
+        wire,
+    };
+    let WindowObservation {
+        platform,
+        window,
+        walked,
+        mut image,
+        facts,
+        background,
+        timings,
+        attempts,
+        encode,
+        view,
+        update,
+        failure,
+    } = data;
+    let (pid, window_id) = window.key();
+    let pictured = image.is_some();
+    let mut structured = json!({"window_id": window_id, "pid": pid});
+    let mut notes = Vec::new();
+    if let Some(facts) = &facts {
+        wire::window_facts(window.pid.0, facts, &mut structured, &mut notes);
+    }
+    let shown = match image.as_ref().map(|image| &image.extent) {
+        Some(Extent::At(frame)) => Some(frame),
+        _ => facts.as_ref().and_then(|facts| facts.frame.as_ref()),
+    };
+    if let Some(frame) = shown {
+        structured["window_bounds"] = wire::frame(frame);
+    }
+    let mut parts = wire::ResponseParts {
+        platform,
+        window,
+        content: Vec::new(),
+        structured: &mut structured,
+    };
+    let nodes = parts.tree(
+        walked,
+        update.id,
+        view.key.query.as_deref(),
+        image.as_mut(),
+        facts.as_ref(),
+    );
+    parts.frame(update, image, failure.as_ref(), &view);
+    parts.content.extend(notes.into_iter().map(Content::text));
+    let mut content = parts.content;
+    if let Some((facts, keyboard)) = background {
+        let target = ExactWindowTarget {
+            pid: pid as u32,
+            window_id,
+        };
+        structured["background_input"] =
+            background_input_capability_report(target, &facts, keyboard, Some(pictured));
+    }
+    let attempts = attempts.map(|attempts| (attempts, failure.as_ref()));
+    wire::closing(view.display_only, &mut structured, |structured| {
+        timings.publish(window, encode, attempts, structured)
+    });
+    if !view.observation_only {
+        let focused = || nodes.as_ref()?();
+        window_state_view::apply(
+            rows,
+            &view.options,
+            &ViewContext {
+                pid,
+                window_id,
+                key: view.key,
+                focus_probe: Some(&focused),
+            },
+            &mut content,
+            &mut structured,
+        );
+    }
+    crate::engine::observe::response(content, structured)
 }

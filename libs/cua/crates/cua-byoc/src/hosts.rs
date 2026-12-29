@@ -34,6 +34,7 @@ use cua_sandbox_core::byoc::{AddHost, CloudHost, HostTypeOffer};
 
 use crate::api::{CloudApi, Result};
 use crate::audit;
+use crate::bootstrap::{sh_quote, sh_word};
 use crate::model::{self, Connection, HostType, ProvisionSpec, ROLE_HOST, Resource, Supplies};
 use crate::relay::RelayAccess;
 use crate::state::Store;
@@ -161,7 +162,7 @@ impl Source {
 }
 
 /// What one host's first boot does.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HostBoot<'a> {
     /// Where cua comes from.
     pub source: &'a Source,
@@ -190,6 +191,26 @@ pub struct HostBoot<'a> {
     pub expires: u64,
     /// Images pulled right after it joined.
     pub prepull: &'a [String],
+}
+
+/// Without the pairing code.
+impl std::fmt::Debug for HostBoot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostBoot")
+            .field("source", &self.source)
+            .field("code", &"<redacted>")
+            .field("name", &self.name)
+            .field("relay", &self.relay)
+            .field("provider", &self.provider)
+            .field("nested_virtualization", &self.nested_virtualization)
+            .field("env", &self.env)
+            .field("usd_per_hour", &self.usd_per_hour)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("idle_poweroff_secs", &self.idle_poweroff_secs)
+            .field("expires", &self.expires)
+            .field("prepull", &self.prepull)
+            .finish()
+    }
 }
 
 /// Whether this EC2 instance type documents nested virtualization, so a
@@ -235,8 +256,11 @@ fn nested_kvm_when(on: bool, provider: &str, machine_type: &str) -> bool {
     on && provider == "aws" && supports_nested_virtualization(machine_type)
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
+/// Whether `k` can be exported by a shell.
+fn is_env_name(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// The host's first-boot script (cloud-init runs it once as root).
@@ -260,8 +284,9 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
     let env: String = b
         .env
         .iter()
-        .filter(|kv| kv.contains('=') && !kv.contains('\'') && !kv.contains('\n'))
-        .map(|kv| format!("export {kv}\n"))
+        .filter_map(|kv| kv.split_once('='))
+        .filter(|(k, _)| is_env_name(k))
+        .map(|(k, v)| format!("export {k}={}\n", sh_word(v)))
         .collect();
     let qemu = if b.nested_virtualization {
         " qemu-system-x86 qemu-utils ovmf"
@@ -339,9 +364,11 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
          # container's root filesystem on the host so it survives stop and start;\n\
          # --host-uds=create lets the Space create Unix sockets there (its\n\
          # supervisord's); --allow-suid lets the Space user sudo.\n\
-         ( curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg \\\n\
-           && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main\" > /etc/apt/sources.list.d/gvisor.list \\\n\
-           && apt-get update -qq && apt-get install -y -qq runsc && runsc install -- {runsc_args} && systemctl reload docker ) \\\n\
+         # It is the release cua pins, checked against its SHA-512.\n\
+         cat > /run/cua-install-gvisor.sh <<'GVISOR'\n\
+         {gvisor}\
+         GVISOR\n\
+         ( sh /run/cua-install-gvisor.sh && runsc install -- {runsc_args} && systemctl reload docker ) \\\n\
            || {{ echo 'cua: gVisor could not be installed; refusing to run Spaces on runc (shared host)'; exit 1; }}\n\
          export CUA_REQUIRE_GVISOR=1\n\
          {install}\
@@ -356,6 +383,7 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
          {idle}\
          {prepull}\
          echo 'cua: host ready'\n",
+        gvisor = cua_vmm::container::gvisor::install_release_script(),
         runsc_args = RUNSC_ARGS,
         hostnet = if cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure {
             crate::hostnet::install_snippet(&crate::hostnet::HostNet {
@@ -930,7 +958,7 @@ impl Hosts {
             }
         };
         let created = model::now();
-        let expires = created + ttl;
+        let expires = created.saturating_add(ttl);
         let mut tags = model::tags(&owner, &format!("host:{name}"), "", expires);
         tags.insert(model::tag::ROLE.into(), ROLE_HOST.into());
         for (k, v) in &opts.extra_tags {
@@ -977,7 +1005,11 @@ impl Hosts {
         };
         // Recorded before the cloud call: a create that dies half way is
         // still found (`cua cloud sweep`); the name is taken from here on.
-        self.store.record(pending.clone()).map_err(Self::io)?;
+        if let Err(e) = self.store.record(pending.clone()) {
+            // Nothing will use the code, and the relay caps unused ones.
+            let _ = relay.revoke_pairing_code(&code_id).await;
+            return Err(Self::io(e));
+        }
         self.audit(
             "host_recorded",
             &pending,
@@ -1416,6 +1448,23 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_holds_the_pairing_code() {
+        let b = boot(&Source::Release, &[]);
+        let shown = format!("{b:?}");
+        assert!(!shown.contains(b.code), "{shown}");
+    }
+
+    #[test]
+    fn a_setting_never_runs_as_a_command() {
+        let env = ["A=x; touch /tmp/owned", "B=it's", "C;id=1", "D=ok"].map(String::from);
+        let ud = user_data(&boot(&Source::Release, &env));
+        assert!(ud.contains("export A='x; touch /tmp/owned'\n"));
+        assert!(ud.contains("export B='it'\\''s'\n"));
+        assert!(ud.contains("export D=ok\n"));
+        assert!(!ud.contains("C;id"));
+    }
+
+    #[test]
     fn the_first_boot_joins_the_pool_and_ends() {
         let env = vec!["CUA_ENV=staging".to_string()];
         let ud = user_data(&boot(&Source::Release, &env));
@@ -1461,6 +1510,23 @@ mod tests {
             "{ud}"
         );
         assert!(ud.contains("runsc install"), "gVisor for containers");
+        // The pinned, checked release, whole, before it is registered.
+        let gvisor = cua_vmm::container::gvisor::install_release_script();
+        let at = ud
+            .find(&format!("<<'GVISOR'\n{gvisor}GVISOR\n"))
+            .expect("the pinned gVisor install");
+        let run = ud
+            .find("( sh /run/cua-install-gvisor.sh && runsc install")
+            .unwrap();
+        assert!(at < run);
+        assert!(!ud.contains("gvisor.dev/archive.key") && !ud.contains("releases release main"));
+        // EC2 takes at most 16 KiB of user data, the network rules included.
+        let hostnet = crate::hostnet::install_snippet(&crate::hostnet::HostNet {
+            provider: "aws",
+            extra_cidrs: &[],
+        });
+        let most = ud.len() + hostnet.len();
+        assert!(most < 16 * 1024, "{most} bytes");
         // J-E6: the container root filesystem must outlive stop and start,
         // so runsc is not left on its (sandbox-lifetime) default overlay.
         assert!(

@@ -6,7 +6,7 @@ use core_graphics::display::{
     CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGDisplayRegisterReconfigurationCallback,
     CGMainDisplayID,
 };
-use cua_driver_core::os_backend::{
+use cua_driver_core::os::{
     DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal, RefusalCode,
 };
 use std::sync::{
@@ -27,31 +27,56 @@ unsafe extern "C" fn displays_changed(
     _user_info: *const libc::c_void,
 ) {
     CHANGES.fetch_add(1, Ordering::AcqRel);
+    crate::capture::invalidate_active_display_cache();
+    crate::capture::invalidate_visible_frame_cache();
     crate::input::skylight::invalidate_space_cache();
     crate::windows::invalidate_window_description_cache();
     crate::events::note_displays();
 }
 
+fn watch_displays_with(
+    registered: &OnceLock<bool>,
+    has_graphic_access: impl FnOnce() -> bool,
+    register: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(&registered) = registered.get() {
+        return registered;
+    }
+    if !has_graphic_access() {
+        return false;
+    }
+    *registered.get_or_init(register)
+}
+
 /// Have CoreGraphics report display changes; `false` when it does not.
 pub(crate) fn watch_displays() -> bool {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
-    crate::session::has_graphic_access()
-        && *REGISTERED.get_or_init(|| {
-            // SAFETY: the callback lives as long as the process, makes no
-            // CoreGraphics call and never reads `user_info`.
-            let status = unsafe {
-                CGDisplayRegisterReconfigurationCallback(displays_changed, std::ptr::null())
-            };
-            if status != 0 {
-                tracing::debug!(status, "display changes will not be reported");
-            }
-            status == 0
-        })
+    watch_displays_with(&REGISTERED, crate::session::has_graphic_access, || {
+        // SAFETY: the callback lives as long as the process, makes no
+        // CoreGraphics call and never reads `user_info`.
+        let status =
+            unsafe { CGDisplayRegisterReconfigurationCallback(displays_changed, std::ptr::null()) };
+        if status != 0 {
+            tracing::debug!(status, "display changes will not be reported");
+            false
+        } else {
+            crate::capture::invalidate_active_display_cache();
+            crate::capture::invalidate_visible_frame_cache();
+            true
+        }
+    })
 }
 
 /// Convert uncapped native pixels from `get_desktop_state` into logical points.
-/// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
-pub(crate) fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
+/// Session frames have already been mapped to points at dispatch.
+pub(crate) fn desktop_screenshot_point(
+    call: &cua_driver_core::command::Call,
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    if call.pixels == cua_driver_core::command::Pixels::Native {
+        return (x, y);
+    }
     let scale = main_screen_size().map_or(1.0, |(_, _, scale)| scale);
     desktop_screenshot_point_for_scale(x, y, scale)
 }
@@ -161,5 +186,36 @@ mod tests {
         assert_eq!(backing_scale_from_widths(1920, 2880), 1.5);
         assert_eq!(backing_scale_from_widths(0, 3840), 1.0);
         assert_eq!(backing_scale_from_widths(1920, 0), 1.0);
+    }
+
+    #[test]
+    fn watch_displays_fast_path_skips_graphic_access_once_registered() {
+        use std::cell::Cell;
+
+        let registered = OnceLock::new();
+        let graphic_checks = Cell::new(0u32);
+        assert!(!watch_displays_with(
+            &registered,
+            || {
+                graphic_checks.set(graphic_checks.get() + 1);
+                false
+            },
+            || panic!("must not register without graphic access"),
+        ));
+        assert_eq!(graphic_checks.get(), 1);
+        assert!(watch_displays_with(
+            &registered,
+            || {
+                graphic_checks.set(graphic_checks.get() + 1);
+                true
+            },
+            || true,
+        ));
+        assert_eq!(graphic_checks.get(), 2);
+        assert!(watch_displays_with(
+            &registered,
+            || panic!("must not query graphic access after callback is registered"),
+            || panic!("must not re-register"),
+        ));
     }
 }

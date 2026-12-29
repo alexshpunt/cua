@@ -3,6 +3,7 @@ calibration (ECE), and a composite score combining accuracy/calibration/speed.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..task import CuaTask
@@ -42,18 +43,26 @@ def _elements_and_actions(task: CuaTask) -> dict[str, list[str]]:
 
 def validate_distribution(task: CuaTask, probs: dict[str, float]) -> tuple[bool, str | None]:
     """Fail-closed: an adapter's output must cover EXACTLY the task's option
-    set (no missing keys, no extras), all probabilities non-negative, and each
+    set (no missing keys, no extras), all probabilities finite and non-negative, and each
     element's own options must sum to ~1 (each element's action choice is a
     separate categorical decision, not one distribution over the whole page).
     Anything else is invalid; invalid counts as fully wrong in `score_task`,
     never as a runner error to skip."""
+    if not isinstance(probs, dict):
+        return False, f"not a dict of probabilities: {type(probs).__name__}"
     by_element = _elements_and_actions(task)
     expected_keys = {option_key(eid, a) for eid, actions in by_element.items() for a in actions}
     got_keys = set(probs.keys())
     if got_keys != expected_keys:
         missing = expected_keys - got_keys
         extra = got_keys - expected_keys
-        return False, f"option-key mismatch: missing={sorted(missing)[:5]} extra={sorted(extra)[:5]}"
+        return False, f"option-key mismatch: missing={sorted(missing)[:5]} extra={sorted(extra, key=str)[:5]}"
+    try:
+        finite = all(math.isfinite(v) for v in probs.values())
+    except (TypeError, ValueError, OverflowError) as exc:
+        return False, f"not a number: {exc}"
+    if not finite:
+        return False, "non-finite probability"
     if any(v < -1e-9 for v in probs.values()):
         return False, "negative probability"
     for eid, actions in by_element.items():

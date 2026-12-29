@@ -5,8 +5,8 @@
 //! pixel a call names, whether they can take input, and where the agent cursor
 //! is drawn.
 
-use super::backend::{Native, ToolState};
 use super::blocking;
+use super::{Native, State};
 use crate::{
     focus::{foreground_refused, Front, Fronted, Purpose},
     input::{
@@ -17,10 +17,10 @@ use crate::{
     uia::{snapshot::RetainedElement, windows_enum},
 };
 use cua_driver_core::{
-    call::Call,
+    command::Call,
     desktop_state::{desktop, spawn_blocking},
     element_token::ResolvedElement,
-    os_backend::{Effect, Input, Refusal, RefusalCode},
+    os::{Effect, Input, Refusal, RefusalCode},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::time::{Duration, Instant};
@@ -247,13 +247,42 @@ impl Target {
         let Some(element) = self.element() else {
             return Ok(());
         };
+        let has_focus = element.element_has_keyboard_focus();
+        self.focus_retained(front, element, has_focus, click)
+    }
+
+    /// Move keyboard focus to the element via UIA `SetFocus` (without clicking),
+    /// skipping the call when it is already focused or explicitly non-focusable.
+    pub(super) fn focus_without_click(&self, front: &Fronted) -> Result<(), Refusal> {
+        let Some(element) = self.element() else {
+            return Ok(());
+        };
+        let has_focus = element.element_has_keyboard_focus();
+        crate::value_focus::decide_post_write_focus(
+            has_focus,
+            || element.element_is_keyboard_focusable(),
+            || {
+                let detail = format!("{} is not keyboard-focusable", self.name());
+                self.refusal(RefusalCode::ForegroundUnavailable, detail)
+            },
+            || self.focus_retained(front, element, has_focus, None),
+        )
+    }
+
+    fn focus_retained(
+        &self,
+        front: &Fronted,
+        element: &RetainedElement,
+        has_focus: Option<bool>,
+        click: Option<(i32, i32)>,
+    ) -> Result<(), Refusal> {
         let press = mouse::Press {
             button: "left",
             count: 1,
             modifiers: &[],
         };
         focus_with(
-            || element.element_has_keyboard_focus(),
+            || has_focus,
             || element.focus_element(),
             |timeout| {
                 let ms = Duration::from_millis;
@@ -495,7 +524,7 @@ pub(crate) fn cursor_key(call: &Call) -> String {
     call.cursor_key(cua_driver_contract::Platform::Windows)
 }
 
-pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
+pub(super) fn cursor_controls(state: &State) -> cursor_overlay::tools::SessionCursors {
     cursor_overlay::tools::SessionCursors {
         disabled: (!state.cursor_overlay_enabled)
             .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
@@ -552,9 +581,7 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::{
-        observations::SnapshotPayload, os_backend::Operation, protocol::ToolResult, tool::Tool,
-    };
+    use cua_driver_core::{observations::SnapshotPayload, protocol::ToolResult, wire::Operation};
     use serde_json::{json, Value};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -590,7 +617,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a live UIA root (interactive desktop); drives the per-process gate"]
     async fn a_busy_is_enabled_read_refuses_before_any_input() {
-        let element = super::super::backend::live_uia_root_snapshot().retain(0);
+        let element = super::super::live_uia_root_snapshot().retain(0);
         let target = Target {
             pid: u32::MAX - 4,
             hwnd: 1,
@@ -707,13 +734,20 @@ mod tests {
         let (x, y) = bitmap_to_screen(hwnd, 12, 15);
         let native = Native::for_test();
         let args = json!({
-            "window_id": hwnd, "session": "hover-test",
-            "x": 12, "y": 15, "_native_window_pixels": true
+            "pid": std::process::id(), "window_id": hwnd, "session": "hover-test",
+            "x": 12, "y": 15
         });
-        let (result, _) = call(&native, Operation::Hover, args).await;
+        let result = native
+            .tool(Operation::Hover)
+            .invoke_typed(
+                args,
+                Default::default(),
+                cua_driver_core::command::Pixels::Native,
+            )
+            .await;
         unsafe { DestroyWindow(window).unwrap() };
         assert_ne!((x, y), (12, 15));
-        assert_ne!(result.is_error, Some(true));
+        assert_ne!(result.is_error, Some(true), "{result:?}");
         let cursor = native.state.cursor_registry.position("hover-test");
         assert_eq!(cursor, Some((x.into(), y.into())));
     }

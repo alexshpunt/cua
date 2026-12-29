@@ -14,15 +14,41 @@ mod coalesce;
 mod displays;
 mod frame_status;
 pub mod live;
+mod parent;
 mod pixels;
 mod sck;
+mod shared_display;
 mod tool;
 
 pub use cua_driver_core::image_utils::CapturedImage;
+pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;
+#[cfg(test)]
+pub(crate) use parent::{has_cached_window_parent_for_test, seed_window_parent_for_test};
+pub(crate) use parent::{invalidate_window_parent, invalidate_window_parent_cache};
+pub(crate) use shared_display::invalidate_visible_frame_cache;
+
+/// Asynchronously pre-warm the cached primary display `visibleFrame` on the
+/// main dispatch queue so the first staged display-frame crop does not pay a
+/// cold AppKit hop.
+///
+/// Safe to call from any thread and a no-op without graphic access. Runs inline
+/// when called on OS thread 0. When called off thread 0, this function enqueues
+/// work directly onto `_dispatch_main_q` without blocking or tripping the
+/// main-queue stall breaker, so callers must only invoke it in processes whose
+/// main thread actively drains (or is about to drain) `_dispatch_main_q` (for
+/// example `cua-driver serve` via AppKit `[NSApp run]` or
+/// [`crate::run_main_runloop`]). Calling it off the main thread in a process
+/// that never pumps `_dispatch_main_q` leaves the closure queued until exit
+/// without populating the cache. It does not start an AppKit event loop; under
+/// a bare `CFRunLoopRun` the cached entry uses the 5 s fallback TTL.
+pub fn prewarm_visible_frame() {
+    shared_display::prewarm_visible_frame();
+}
 
 use crate::{
     capture_consent,
+    event_cache::Bounded,
     windows::{self, WindowDescription},
 };
 use cua_driver_core::{
@@ -31,9 +57,9 @@ use cua_driver_core::{
     health_report::CaptureReadiness,
     image_utils::RgbaFrame,
     observations::{screenshot_size, WindowGeometry},
-    os_backend::{
+    os::{
         backing_scale, AttemptOutcome, Extent, RawCapture, Refusal, RefusalCode, ShotAttempt,
-        ShotRead, ShotRequest, WindowShot,
+        ShotRead, ShotRecorder, ShotRequest, WindowShot,
     },
     single_flight::{Refusal as Turned, SingleFlight, Unanswered},
     tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT,
@@ -44,7 +70,10 @@ use cursor_overlay::capture_exclusion::{
 };
 use objc2::rc::autoreleasepool;
 use std::{
-    sync::{atomic::AtomicBool, Arc, LazyLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -60,9 +89,12 @@ const fn gate() -> Gate {
 /// Neither framework can cancel a call, and one that hangs holds its thread.
 /// So each has one thread at a time; same-window ScreenCaptureKit captures
 /// coalesce onto compatible in-flight work via [`coalesce`], and other callers
-/// wait boundedly before falling back.
+/// wait boundedly before falling back. `WINDOW_DESCRIBE` bounds post-capture
+/// `describe_window` lookups the same way so a stalled WindowServer IPC cannot
+/// block past the capture deadline.
 static SCREENCAPTUREKIT: Gate = gate();
 static SKYLIGHT: Gate = gate();
+static WINDOW_DESCRIBE: Gate = gate();
 
 /// Why a backend gave no image.
 #[derive(Debug)]
@@ -148,12 +180,31 @@ impl ShotBackend {
 ///
 /// Once ScreenCaptureKit hangs, WindowServer is likely saturated: another
 /// blocking capture would only add to it.
+#[cfg(test)]
 fn route<T>(
     off_space: bool,
     tool_off: bool,
     deadline: Instant,
     now: impl Fn() -> Instant,
+    ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
+) -> (Option<T>, Vec<ShotAttempt>) {
+    route_recording(
+        off_space,
+        tool_off,
+        deadline,
+        now,
+        ask,
+        &ShotRecorder::noop(),
+    )
+}
+
+fn route_recording<T>(
+    off_space: bool,
+    tool_off: bool,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
     mut ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
+    recorder: &ShotRecorder,
 ) -> (Option<T>, Vec<ShotAttempt>) {
     use ShotBackend::{Screencapture, Screencapturekit, Skylight};
     /// A subprocess needs this much, unless nothing comes after it.
@@ -174,6 +225,7 @@ fn route<T>(
             .iter()
             .all(|next| *next == Screencapture && tool_off);
         let skip = |detail: &str| Err(Miss::new(AttemptOutcome::SkippedBudget, detail));
+        let mut active = None;
         let answer = if left.is_zero() {
             skip("capture deadline expired")
         } else if backend == Screencapture && tool_off {
@@ -192,6 +244,7 @@ fn route<T>(
                 Screencapture => left - SKYLIGHT_NEEDS.min(left * 2 / 3),
                 _ => left * 7 / 10,
             };
+            active = Some(recorder.begin(backend.name()));
             ask(backend, started + share)
         };
         let (image, outcome, detail) = match answer {
@@ -202,18 +255,47 @@ fn route<T>(
             && matches!(outcome, AttemptOutcome::Timeout | AttemptOutcome::Stalled);
         sck_busy |= backend == Screencapturekit && outcome == AttemptOutcome::Busy;
         let ms = now().saturating_duration_since(started).as_millis();
-        attempts.push(ShotAttempt {
+        let attempt = ShotAttempt {
             backend: backend.name(),
             ms: u64::try_from(ms).unwrap_or(u64::MAX),
             outcome,
             retake: false,
             detail,
-        });
+        };
+        recorder.record(attempt.clone());
+        drop(active);
+        attempts.push(attempt);
         if image.is_some() {
             return (image, attempts);
         }
     }
     (None, attempts)
+}
+
+/// Run native capture routing after a `shared_display` skip, skipping native
+/// fallback when `shared_display` already exhausted the full capture deadline
+/// (`AttemptOutcome::SkippedBudget`).
+fn route_after_shared_display<T>(
+    off_space: bool,
+    tool_off: bool,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    shared_display_skip: Option<ShotAttempt>,
+    ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
+    recorder: &ShotRecorder,
+) -> (Option<T>, Vec<ShotAttempt>) {
+    let (taken, mut attempts) = if shared_display_skip
+        .as_ref()
+        .is_some_and(|skip| skip.outcome == AttemptOutcome::SkippedBudget)
+    {
+        (None, Vec::new())
+    } else {
+        route_recording(off_space, tool_off, deadline, now, ask, recorder)
+    };
+    if let Some(skip) = shared_display_skip {
+        attempts.insert(0, skip);
+    }
+    (taken, attempts)
 }
 
 /// Why no backend had an image.
@@ -240,43 +322,104 @@ fn no_image(detail: String) -> Refusal {
     Refusal::new(RefusalCode::CaptureUnavailable, detail)
 }
 
-/// Capture `seen`. An image without a rectangle WindowServer confirmed after
-/// the capture is no use, so it comes with one.
-pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotRequest) -> ShotRead {
-    window_with_description(seen, off_space, request).0
+fn has_verified_pixels(image: &CapturedImage) -> bool {
+    match image {
+        CapturedImage::Rgba(frame) => !frame.rgba.is_empty() && !pixels::is_transparent(frame),
+        CapturedImage::Png(bytes) => !bytes.is_empty(),
+    }
 }
 
-/// Like [`window`], also returning the post-capture [`WindowDescription`]
-/// confirmed by WindowServer so `get_window_state` can reuse it for
-/// `window_facts` instead of issuing another `describe_window` IPC.
+/// Capture `seen` and return the post-capture [`WindowDescription`] confirmed
+/// by WindowServer so callers can reuse it without issuing another
+/// `describe_window` IPC. An image without a confirmed rectangle is no use.
+///
+/// In-flight stages and each completed [`ShotAttempt`] are reported into
+/// `recorder` immediately so diagnostics survive if the caller's outer wait
+/// expires before capture ends.
 pub(crate) fn window_with_description(
     seen: &WindowDescription,
     off_space: bool,
     request: ShotRequest,
+    recorder: &ShotRecorder,
+) -> (ShotRead, Option<WindowDescription>) {
+    capture_window(seen, off_space, request, true, recorder)
+}
+
+fn capture_window(
+    seen: &WindowDescription,
+    off_space: bool,
+    request: ShotRequest,
+    warm_parent: bool,
+    recorder: &ShotRecorder,
 ) -> (ShotRead, Option<WindowDescription>) {
     let ShotRequest { cap, deadline, .. } = request;
     let started = Instant::now();
     let left = deadline.saturating_duration_since(started);
-    if let Some(reason) = capture_consent::capture_blocked_reason_within(left) {
-        let unread = reason.starts_with(capture_consent::CONSENT_UNREADABLE_CODE);
-        let attempt = ShotAttempt {
-            backend: "consent",
-            ms: started.elapsed().as_millis() as u64,
-            outcome: if unread {
-                AttemptOutcome::Timeout
-            } else {
-                AttemptOutcome::Error
-            },
-            retake: false,
-            detail: Some(reason.clone()),
-        };
-        return (
-            ShotRead {
-                shot: Err(no_image(reason)),
-                attempts: vec![attempt],
-            },
-            None,
-        );
+    {
+        let _consent = recorder.begin("consent");
+        if let Some(reason) = capture_consent::capture_blocked_reason_within(left) {
+            let unread = reason.starts_with(capture_consent::CONSENT_UNREADABLE_CODE);
+            let attempt = ShotAttempt {
+                backend: "consent",
+                ms: started.elapsed().as_millis() as u64,
+                outcome: if unread {
+                    AttemptOutcome::Timeout
+                } else {
+                    AttemptOutcome::Error
+                },
+                retake: false,
+                detail: Some(reason.clone()),
+            };
+            recorder.record(attempt.clone());
+            return (
+                ShotRead {
+                    shot: Err(no_image(reason)),
+                    attempts: vec![attempt],
+                },
+                None,
+            );
+        }
+    }
+    let mut shared_display_skip = None;
+    if let Some((root, path)) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
+        let attempt_started = Instant::now();
+        let _stage = recorder.begin(shared_display::BACKEND_NAME);
+        let elapsed_ms =
+            || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match shared_display::try_crop_window(seen, off_space, &root, &path, deadline) {
+            Ok((pixels, now)) => {
+                // `try_crop_window` already resolved and cached `seen`'s parent
+                // via `parent::query_window_parent_cached_within` and confirmed
+                // `now` matches `seen` (`window_id`, `pid`, `layer`, bounds),
+                // so skip calling `parent::prewarm_if_eligible` a second time.
+                let attempt = ShotAttempt {
+                    backend: shared_display::BACKEND_NAME,
+                    ms: elapsed_ms(),
+                    outcome: AttemptOutcome::Ok,
+                    retake: false,
+                    detail: None,
+                };
+                recorder.record(attempt.clone());
+                let b = now.bounds.clone();
+                return (
+                    ShotRead {
+                        shot: Ok(WindowShot {
+                            pixels,
+                            extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
+                            composited: true,
+                            overlay: None,
+                        }),
+                        attempts: vec![attempt],
+                    },
+                    Some(now),
+                );
+            }
+            Err(reason) => {
+                let skip = shared_display::skip_attempt(reason, elapsed_ms());
+                recorder.record(skip.clone());
+                shared_display_skip = Some(skip);
+            }
+        }
     }
     let id = seen.window_id;
     let unplaced = |image: CapturedImage| {
@@ -310,23 +453,124 @@ pub(crate) fn window_with_description(
             ))
         }
     };
-    let (taken, attempts) = route(off_space, tool::disabled(), deadline, Instant::now, ask);
-    let confirmed = |now: Option<WindowDescription>| now.or_else(|| windows::describe_window(id));
+    let (taken, attempts) = route_after_shared_display(
+        off_space,
+        tool::disabled(),
+        deadline,
+        Instant::now,
+        shared_display_skip,
+        ask,
+        recorder,
+    );
+    let (read, verified) = finalize_capture(
+        id,
+        off_space,
+        taken,
+        attempts,
+        || started.elapsed(),
+        || {
+            let _stage = recorder.begin("window_describe");
+            describe_window_bounded(id, deadline)
+        },
+    );
+    if warm_parent {
+        if let (Ok(shot), Some(now)) = (&read.shot, &verified) {
+            let _stage = recorder.begin("parent_prewarm");
+            parent::prewarm_if_eligible(
+                now,
+                seen.layer,
+                has_verified_pixels(&shot.pixels.image),
+                cua_driver_core::desktop_state::DesktopMode::foreground(),
+                deadline,
+            );
+        }
+    }
+    (read, verified)
+}
+
+/// Look up `id` live behind [`WINDOW_DESCRIBE`], coalescing with any compatible
+/// in-flight `describe_window` IPC and never blocking past `deadline`.
+fn describe_window_bounded(id: u32, deadline: Instant) -> Bounded<Option<WindowDescription>> {
+    describe_window_within(&WINDOW_DESCRIBE, id, deadline, |id, deadline| {
+        windows::describe_window_coalesced_within(id, Some(deadline))
+    })
+}
+
+/// Look up `id` without blocking past `deadline`, returning [`Bounded::TimedOut`]
+/// immediately once the deadline has elapsed or a prior timed-out lookup is still
+/// holding `gate`.
+///
+/// Running the coalesced lookup behind a [`SingleFlight`] gate ensures even a
+/// fresh single-flight leader cannot block the caller past `deadline` while
+/// WindowServer is stalled, and caps stranded workers to one at a time.
+fn describe_window_within(
+    gate: &Arc<SingleFlight>,
+    id: u32,
+    deadline: Instant,
+    describe: impl FnOnce(u32, Instant) -> Bounded<Option<WindowDescription>> + Send + 'static,
+) -> Bounded<Option<WindowDescription>> {
+    if id == 0 {
+        return Bounded::Ready(None);
+    }
+    if Instant::now() >= deadline {
+        return Bounded::TimedOut;
+    }
+    match gate.run_next("cua-window-describe", deadline, move |gave_up| {
+        if gave_up.load(Ordering::Acquire) {
+            return Bounded::TimedOut;
+        }
+        autoreleasepool(|_| describe(id, deadline))
+    }) {
+        Ok(bounded) => bounded,
+        Err(_) => Bounded::TimedOut,
+    }
+}
+
+/// Resolve the routed capture outcome using a bounded post-capture window lookup.
+///
+/// A timed-out lookup never returns unconfirmed pixels and never misreports a
+/// window as gone (`WindowNotFound`): an unplaced shot fails closed with
+/// `timed_out`, while a failed capture preserves its backend `attempts` and
+/// diagnostic refusal.
+fn finalize_capture(
+    id: u32,
+    off_space: bool,
+    taken: Option<(RawCapture, Option<WindowDescription>)>,
+    attempts: Vec<ShotAttempt>,
+    took: impl FnOnce() -> Duration,
+    describe: impl FnOnce() -> Bounded<Option<WindowDescription>>,
+) -> (ShotRead, Option<WindowDescription>) {
+    let confirmed = |now: Option<WindowDescription>| match now {
+        Some(now) => Bounded::Ready(Some(now)),
+        None => describe(),
+    };
     let gone = || Err(windows::gone(id));
     let mut verified = None;
     let shot = match taken {
-        Some((pixels, now)) => confirmed(now).map_or_else(gone, |now| {
-            let b = now.bounds.clone();
-            verified = Some(now);
-            Ok(WindowShot {
-                pixels,
-                extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
-                composited: false,
-                overlay: None,
-            })
-        }),
-        None if confirmed(None).is_none() => gone(),
-        None => Err(failure(id, off_space, &attempts, started.elapsed())),
+        Some((pixels, now)) => match confirmed(now) {
+            Bounded::Ready(Some(now)) => {
+                let b = now.bounds.clone();
+                verified = Some(now);
+                Ok(WindowShot {
+                    pixels,
+                    extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
+                    composited: false,
+                    overlay: None,
+                })
+            }
+            Bounded::Ready(None) => gone(),
+            Bounded::TimedOut => Err(no_image(format!(
+                "the capture took over {} ms: window {id} could not be confirmed before the deadline",
+                took().as_millis()
+            ))
+            .reason("timed_out")),
+        },
+        None => match confirmed(None) {
+            Bounded::Ready(None) => gone(),
+            Bounded::Ready(Some(_)) | Bounded::TimedOut => {
+                Err(failure(id, off_space, &attempts, took()))
+            }
+        },
     };
     (ShotRead { shot, attempts }, verified)
 }
@@ -363,15 +607,36 @@ pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> 
 }
 
 pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, Refusal> {
+    match native_image_within(seen, None) {
+        Bounded::Ready(result) => result,
+        Bounded::TimedOut => unreachable!("unbounded capture cannot time out"),
+    }
+}
+
+pub(crate) fn native_image_within(
+    seen: &WindowDescription,
+    deadline: Option<Instant>,
+) -> Bounded<Result<CapturedImage, Refusal>> {
+    let now = Instant::now();
+    if deadline.is_some_and(|d| now >= d) {
+        return Bounded::TimedOut;
+    }
     let off_space = windows::on_current_space_for_description(seen) == Some(false);
+    let default_deadline = now + DEFAULT_TIMEOUT;
+    let effective_deadline = deadline.map_or(default_deadline, |d| d.min(default_deadline));
     let request = ShotRequest {
         cap: 0,
-        deadline: Instant::now() + DEFAULT_TIMEOUT,
+        deadline: effective_deadline,
         image_only: true,
     };
-    window(seen, off_space, request)
+    let result = capture_window(seen, off_space, request, false, &ShotRecorder::noop())
+        .0
         .shot
-        .map(|shot| shot.pixels.image)
+        .map(|shot| shot.pixels.image);
+    if result.is_err() && deadline.is_some_and(|d| Instant::now() >= d) {
+        return Bounded::TimedOut;
+    }
+    Bounded::Ready(result)
 }
 
 /// Pixels per point of the display a window is on.
@@ -387,9 +652,16 @@ pub(crate) struct KnownSize {
 }
 
 /// What a capture of `window` would measure. An error says why it has to be
-/// taken: the size is not certain, or the capture would be refused.
-pub(crate) fn known_window_size(window: &WindowDescription) -> Result<KnownSize, &'static str> {
-    let displays = displays::active();
+/// taken: the size is not certain, or the capture would be refused. Returns
+/// [`Bounded::TimedOut`] if a single-flight display or parent lookup reaches
+/// `deadline`.
+pub(crate) fn known_window_size_within(
+    window: &WindowDescription,
+    deadline: Option<Instant>,
+) -> Bounded<Result<KnownSize, &'static str>> {
+    let Bounded::Ready(displays) = displays::active_within(deadline) else {
+        return Bounded::TimedOut;
+    };
     let sized = |source| {
         move |(pixels, scale)| KnownSize {
             pixels,
@@ -400,29 +672,34 @@ pub(crate) fn known_window_size(window: &WindowDescription) -> Result<KnownSize,
     let known = match shown_size(window, &displays, screenshot_size) {
         Some(shown) => sized("screenshot")(shown),
         None => {
-            let certain = displays::certain_size(window, &displays).map(sized("computed"));
-            let certain = certain.ok_or("no screenshot of it, and its bounds do not tell")?;
+            let Some(certain) = displays::certain_size(window, &displays).map(sized("computed"))
+            else {
+                return Bounded::Ready(Err("no screenshot of it, and its bounds do not tell"));
+            };
             if windows::on_current_space_for_description(window) == Some(false) {
-                return Err("it is on another Space");
+                return Bounded::Ready(Err("it is on another Space"));
             }
             certain
         }
     };
     // Attached sheets, child windows and Open/Save panels are what a capture
     // has shown as something other than their bounds (#2237, #9254).
-    if crate::input::skylight::query_window_parent(window.window_id) != Some(None) {
-        return Err("it has a parent, or none could be read");
+    let Bounded::Ready(parent) = parent::query_window_parent_cached_within(window, deadline) else {
+        return Bounded::TimedOut;
+    };
+    if parent != Some(None) {
+        return Bounded::Ready(Err("it has a parent, or none could be read"));
     }
     if windows::is_open_save_panel(window) {
-        return Err("it is an Open or Save panel");
+        return Bounded::Ready(Err("it is an Open or Save panel"));
     }
     if refuse_without_direct_capture_consent().is_err() {
-        return Err("captures have no consent");
+        return Bounded::Ready(Err("captures have no consent"));
     }
     if !crate::permissions::status::screen_recording_granted_cached() {
-        return Err("Screen Recording is not granted");
+        return Bounded::Ready(Err("Screen Recording is not granted"));
     }
-    Ok(known)
+    Bounded::Ready(Ok(known))
 }
 
 /// The size and scale the last screenshot of an ordinary visible window
