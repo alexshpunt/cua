@@ -104,6 +104,63 @@ enum BackgroundElementClick {
     },
 }
 
+/// Classic controls whose UIA provider does not act as a click does.
+///
+/// The provider of a Windows Forms button runs the click handler inside `Invoke`: a handler that shows a
+/// dialog keeps the call, and with it all UIA of the program, until the dialog closes. The provider of a
+/// list box selects an item without telling the program. Posted mouse messages do neither.
+fn is_posted_click_class(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class == "listbox"
+        || (class.starts_with("windowsforms10.")
+            && (class.contains(".button.") || class.contains(".listbox.")))
+}
+
+/// The center of an element in a visible place, when a click on it must be posted.
+fn posted_click_point(
+    element: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<(i32, i32)> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationScrollItemPattern, UIA_ScrollItemPatternId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    unsafe {
+        let mut hwnd = element.CurrentNativeWindowHandle().ok()?;
+        if hwnd.is_invalid() {
+            // An item of a list has no window of its own.
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let parent = automation
+                .ControlViewWalker()
+                .and_then(|walker| walker.GetParentElement(element))
+                .ok()?;
+            hwnd = parent.CurrentNativeWindowHandle().ok()?;
+        }
+        let mut name = [0u16; 256];
+        let length = GetClassNameW(hwnd, &mut name);
+        if !is_posted_click_class(&String::from_utf16_lossy(&name[..length.max(0) as usize])) {
+            return None;
+        }
+        if element.CurrentIsOffscreen().ok()?.as_bool() {
+            element
+                .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+                .and_then(|pattern| pattern.ScrollIntoView())
+                .ok()?;
+            if element.CurrentIsOffscreen().ok()?.as_bool() {
+                return None;
+            }
+        }
+        let bounds = element.CurrentBoundingRectangle().ok()?;
+        (bounds.right > bounds.left && bounds.bottom > bounds.top).then(|| {
+            (
+                (bounds.left + bounds.right) / 2,
+                (bounds.top + bounds.bottom) / 2,
+            )
+        })
+    }
+}
+
 fn background_element_click_result(
     message: String,
     transport: ActionTransport,
@@ -900,6 +957,15 @@ impl Tool for ClickTool {
                         let elem: IUIAutomationElement =
                             unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
 
+                        if let Some((x, y)) = posted_click_point(&elem) {
+                            std::mem::forget(elem);
+                            return Ok(if uia_only {
+                                BackgroundElementClick::NoPattern { failed_calls }
+                            } else {
+                                BackgroundElementClick::Post { x, y, failed_calls }
+                            });
+                        }
+
                         // Try patterns in order of click-semantics specificity:
                         //   1. Invoke      - buttons / hyperlinks (canonical)
                         //   2. Toggle      - checkboxes (no Invoke)
@@ -1543,5 +1609,30 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod posted_click_class_tests {
+    use super::is_posted_click_class;
+
+    #[test]
+    fn only_classic_buttons_and_lists_take_posted_clicks() {
+        for class in [
+            "WindowsForms10.BUTTON.app.0.1673f60_r13_ad1",
+            "WindowsForms10.LISTBOX.app.0.1673f60_r13_ad1",
+            "ListBox",
+        ] {
+            assert!(is_posted_click_class(class), "{class}");
+        }
+        for class in [
+            "Button",
+            "WindowsForms10.EDIT.app.0.1673f60_r13_ad1",
+            "WindowsForms10.Window.8.app.0.1673f60_r13_ad1",
+            "Chrome_WidgetWin_1",
+            "",
+        ] {
+            assert!(!is_posted_click_class(class), "{class}");
+        }
     }
 }
