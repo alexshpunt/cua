@@ -164,10 +164,12 @@ fn posted_click(
             return Some(PostedClick::Button(hwnd));
         }
         if element.CurrentIsOffscreen().ok()?.as_bool() {
-            element
+            let scrolled = element
                 .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
-                .and_then(|pattern| pattern.ScrollIntoView())
-                .ok()?;
+                .and_then(|pattern| pattern.ScrollIntoView());
+            if scrolled.is_err() {
+                scroll_list_box_to(hwnd, element)?;
+            }
             if element.CurrentIsOffscreen().ok()?.as_bool() {
                 return None;
             }
@@ -180,6 +182,43 @@ fn posted_click(
             )
         })
     }
+}
+
+/// Shows an item of a classic list box. The items of a Windows Forms list box have no `ScrollItemPattern`.
+unsafe fn scroll_list_box_to(
+    list: windows::Win32::Foundation::HWND,
+    item: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<()> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, UIA_ListItemControlTypeId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, LB_SETTOPINDEX, SMTO_ABORTIFHUNG,
+    };
+    let automation: IUIAutomation =
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+    let walker = automation.ControlViewWalker().ok()?;
+    let mut index = 0;
+    let mut before = walker.GetPreviousSiblingElement(item).ok();
+    while let Some(sibling) = before {
+        // The scroll bars are siblings of the items.
+        if sibling.CurrentControlType().ok()? == UIA_ListItemControlTypeId {
+            index += 1;
+        }
+        before = walker.GetPreviousSiblingElement(&sibling).ok();
+    }
+    let answered = SendMessageTimeoutW(
+        list,
+        LB_SETTOPINDEX,
+        WPARAM(index),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG,
+        1_000,
+        None,
+    );
+    (answered.0 != 0).then_some(())
 }
 
 fn background_element_click_result(
