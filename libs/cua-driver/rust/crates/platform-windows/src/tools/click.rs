@@ -108,18 +108,38 @@ enum BackgroundElementClick {
 ///
 /// The provider of a Windows Forms button runs the click handler inside `Invoke`: a handler that shows a
 /// dialog keeps the call, and with it all UIA of the program, until the dialog closes. The provider of a
-/// list box selects an item without telling the program. Posted mouse messages do neither.
-fn is_posted_click_class(class: &str) -> bool {
-    let class = class.to_ascii_lowercase();
-    class == "listbox"
-        || (class.starts_with("windowsforms10.")
-            && (class.contains(".button.") || class.contains(".listbox.")))
+/// list box selects an item without telling the program. Posted messages do neither.
+#[derive(Debug, PartialEq)]
+enum PostedClickClass {
+    /// Takes `BM_CLICK`. It ignores posted mouse messages while another window covers it, because it
+    /// asks which window is under the pointer position.
+    Button,
+    List,
 }
 
-/// The center of an element in a visible place, when a click on it must be posted.
-fn posted_click_point(
+fn posted_click_class(class: &str) -> Option<PostedClickClass> {
+    let class = class.to_ascii_lowercase();
+    let forms = class.starts_with("windowsforms10.");
+    if forms && class.contains(".button.") {
+        Some(PostedClickClass::Button)
+    } else if class == "listbox" || (forms && class.contains(".listbox.")) {
+        Some(PostedClickClass::List)
+    } else {
+        None
+    }
+}
+
+enum PostedClick {
+    /// The window of the button.
+    Button(windows::Win32::Foundation::HWND),
+    /// The center of an element in a visible place.
+    Point(i32, i32),
+}
+
+/// How to click an element when the click must be posted.
+fn posted_click(
     element: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-) -> Option<(i32, i32)> {
+) -> Option<PostedClick> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationScrollItemPattern, UIA_ScrollItemPatternId,
@@ -139,8 +159,9 @@ fn posted_click_point(
         }
         let mut name = [0u16; 256];
         let length = GetClassNameW(hwnd, &mut name);
-        if !is_posted_click_class(&String::from_utf16_lossy(&name[..length.max(0) as usize])) {
-            return None;
+        let class = String::from_utf16_lossy(&name[..length.max(0) as usize]);
+        if posted_click_class(&class)? == PostedClickClass::Button {
+            return Some(PostedClick::Button(hwnd));
         }
         if element.CurrentIsOffscreen().ok()?.as_bool() {
             element
@@ -153,7 +174,7 @@ fn posted_click_point(
         }
         let bounds = element.CurrentBoundingRectangle().ok()?;
         (bounds.right > bounds.left && bounds.bottom > bounds.top).then(|| {
-            (
+            PostedClick::Point(
                 (bounds.left + bounds.right) / 2,
                 (bounds.top + bounds.bottom) / 2,
             )
@@ -957,13 +978,30 @@ impl Tool for ClickTool {
                         let elem: IUIAutomationElement =
                             unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
 
-                        if let Some((x, y)) = posted_click_point(&elem) {
+                        if let Some(click) = posted_click(&elem) {
                             std::mem::forget(elem);
-                            return Ok(if uia_only {
-                                BackgroundElementClick::NoPattern { failed_calls }
-                            } else {
-                                BackgroundElementClick::Post { x, y, failed_calls }
-                            });
+                            if uia_only {
+                                return Ok(BackgroundElementClick::NoPattern { failed_calls });
+                            }
+                            return match click {
+                                PostedClick::Point(x, y) => {
+                                    Ok(BackgroundElementClick::Post { x, y, failed_calls })
+                                }
+                                PostedClick::Button(button) => {
+                                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                                    use windows::Win32::UI::WindowsAndMessaging::{
+                                        PostMessageW, BM_CLICK,
+                                    };
+                                    unsafe {
+                                        PostMessageW(Some(button), BM_CLICK, WPARAM(0), LPARAM(0))?
+                                    };
+                                    Ok(BackgroundElementClick::Semantic {
+                                        message: format!("✅ Posted BM_CLICK to [{idx}]."),
+                                        transport: ActionTransport::WindowsPostMessage,
+                                        failed_calls,
+                                    })
+                                }
+                            };
                         }
 
                         // Try patterns in order of click-semantics specificity:
@@ -1614,16 +1652,20 @@ mod click_capture_id_schema_tests {
 
 #[cfg(test)]
 mod posted_click_class_tests {
-    use super::is_posted_click_class;
+    use super::{posted_click_class, PostedClickClass};
 
     #[test]
     fn only_classic_buttons_and_lists_take_posted_clicks() {
-        for class in [
-            "WindowsForms10.BUTTON.app.0.1673f60_r13_ad1",
-            "WindowsForms10.LISTBOX.app.0.1673f60_r13_ad1",
-            "ListBox",
-        ] {
-            assert!(is_posted_click_class(class), "{class}");
+        assert_eq!(
+            posted_click_class("WindowsForms10.BUTTON.app.0.1673f60_r13_ad1"),
+            Some(PostedClickClass::Button)
+        );
+        for class in ["WindowsForms10.LISTBOX.app.0.1673f60_r13_ad1", "ListBox"] {
+            assert_eq!(
+                posted_click_class(class),
+                Some(PostedClickClass::List),
+                "{class}"
+            );
         }
         for class in [
             "Button",
@@ -1632,7 +1674,7 @@ mod posted_click_class_tests {
             "Chrome_WidgetWin_1",
             "",
         ] {
-            assert!(!is_posted_click_class(class), "{class}");
+            assert_eq!(posted_click_class(class), None, "{class}");
         }
     }
 }
