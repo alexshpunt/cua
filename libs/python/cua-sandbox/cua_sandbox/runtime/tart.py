@@ -183,7 +183,14 @@ class TartRuntime(Runtime):
         if code != 0:
             raise RuntimeError(f"tart pull failed: {stderr}")
 
-        await self._create_vm(registry_ref, name, ephemeral=self._is_ephemeral(opts))
+        await self._create_vm(
+            registry_ref,
+            name,
+            ephemeral=self._is_ephemeral(opts),
+            cpu_count=opts.get("cpu_count"),
+            memory_mb=opts.get("memory_mb"),
+            disk_gb=opts.get("disk_size_gb"),
+        )
         try:
             return await self._run_vm(registry_ref, name)
         except BaseException:
@@ -198,7 +205,16 @@ class TartRuntime(Runtime):
         requested = opts.get("ephemeral")
         return self.ephemeral and (requested is None or bool(requested))
 
-    async def _create_vm(self, registry_ref: str, name: str, *, ephemeral: bool) -> None:
+    async def _create_vm(
+        self,
+        registry_ref: str,
+        name: str,
+        *,
+        ephemeral: bool,
+        cpu_count: Optional[int] = None,
+        memory_mb: Optional[int] = None,
+        disk_gb: Optional[int] = None,
+    ) -> None:
         """Clone and configure under a temporary name, then take ``name``.
 
         ``tart rename`` refuses a name that is taken, so no failure here can
@@ -210,19 +226,22 @@ class TartRuntime(Runtime):
             if code != 0:
                 raise RuntimeError(f"tart clone failed: {stderr}")
 
+            cpu_count = cpu_count or self.cpu_count
+            memory_mb = memory_mb or self.memory_mb
+            disk_gb = disk_gb or self.disk_gb
             set_args = []
-            if self.cpu_count:
-                set_args += ["--cpu", str(self.cpu_count)]
-            if self.memory_mb:
-                set_args += ["--memory", str(self.memory_mb)]
-            if self.disk_gb:
-                set_args += ["--disk-size", str(self.disk_gb)]
+            if cpu_count:
+                set_args += ["--cpu", str(cpu_count)]
+            if memory_mb:
+                set_args += ["--memory", str(memory_mb)]
+            if disk_gb:
+                set_args += ["--disk-size", str(disk_gb)]
             if self.display:
                 set_args += ["--display", self.display]
             if set_args:
                 code, _, stderr = await _tart("set", temp, *set_args)
                 if code != 0:
-                    logger.warning(f"tart set failed: {stderr}")
+                    raise RuntimeError(f"tart set failed: {stderr}")
 
             record = {"id": temp, "name": name, "home": home_tag(), "ephemeral": ephemeral}
             (_vm_dir(temp) / OWNER_FILE).write_text(json.dumps(record))
@@ -326,16 +345,16 @@ class TartRuntime(Runtime):
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
         """Wait until SSH is reachable."""
-        import socket
-
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
             try:
-                sock = socket.create_connection((info.host, 22), timeout=5)
-                sock.close()
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(info.host, 22), timeout=5
+                )
+                writer.close()
                 logger.info(f"Tart VM {info.name} SSH is reachable")
                 return True
-            except (ConnectionRefusedError, OSError, socket.timeout):
+            except (OSError, asyncio.TimeoutError):
                 pass
             await asyncio.sleep(3)
         raise TimeoutError(f"Tart VM {info.name} SSH not ready within {timeout}s")
@@ -361,7 +380,7 @@ class TartRuntime(Runtime):
             if await _vm_exists(name):
                 raise _not_owned(name)
             return
-        await _tart("stop", name)
+        code, _, stderr = await _tart("stop", name)
 
         if self._vm_name == name and self._proc and self._proc.returncode is None:
             self._proc.terminate()
@@ -371,6 +390,8 @@ class TartRuntime(Runtime):
                 self._proc.kill()
                 await self._proc.wait()
             self._proc = None
+        elif code != 0 and "is not running" not in stderr:
+            raise RuntimeError(f"tart stop failed: {stderr}")
 
         if delete or record.get("ephemeral") is True:
             # Stopping takes a while: the name may be another VM's by now.

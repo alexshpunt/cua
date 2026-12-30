@@ -154,7 +154,13 @@ def episode(reward, *actions):
 
     screenshot = Image.new("RGB", (2, 2))
     steps = [Step(i, screenshot, action) for i, action in enumerate(actions, 1)]
-    return Episode(f"t{reward}", "T", steps, reward)
+    return Episode(f"t{reward}", "T", steps, reward, task_key="T")
+
+
+def recorded_task(**fields):
+    from cua_bench import Task
+
+    return repr(Task(**fields))
 
 
 def build(episodes, sampler=None):
@@ -186,6 +192,11 @@ class TestBatch:
         assert second.model_input.tokens == [ord("T"), -1, a, b, -1, -2]
         assert second.loss_fn_inputs["target_tokens"] == [0] * 5 + [c]
         assert third.loss_fn_inputs["advantages"] == [0.0, 0.0, -0.5]
+
+    def test_variants_with_the_same_instruction_have_their_own_baseline(self):
+        easy, hard = episode(1.0, "a"), episode(0.0, "b")
+        hard.task_key = "other variant"
+        assert build([easy, hard]) == []
 
     def test_equal_rewards_give_nothing_to_train_on(self):
         assert build([episode(1.0, "a"), episode(1.0, "b")]) == []
@@ -275,6 +286,27 @@ class TestTraceRewards:
         assert load(data) is None
 
 
+class TestTracePrompt:
+    @pytest.mark.parametrize(
+        "description", ["Click OK", 'It\'s "quoted"', "a\nb\\", "x', metadata={'a': 1}", ""]
+    )
+    def test_prompt_is_only_what_the_agent_was_told(self, monkeypatch, description):
+        """The recorded repr also holds the metadata, which may give the answer away."""
+        task = recorded_task(
+            description=description, metadata={"expected": "42"}, computer={"provider": "native"}
+        )
+        rows = [
+            {"event_name": name, "data_json": json.dumps(data), "trajectory_id": "t"}
+            for name, data in (("reset", {"task": task}), ("evaluate", {"result": 1.0}))
+        ]
+        fake_module(monkeypatch, "datasets", load_from_disk=lambda path: rows)
+        from cua_bench_rl.trainer.off_policy.tinker.traces import load_episode
+
+        loaded = load_episode("trace")
+        assert loaded.task_description == description
+        assert loaded.task_key == task
+
+
 class TestRolloutTimeout:
     @pytest.fixture
     def cb(self, tmp_path, monkeypatch):
@@ -304,6 +336,30 @@ class TestRolloutTimeout:
             rollout.run_rollouts("tasks", "agent", "model", 5, timeout=2)
         assert time.monotonic() - start < 15
         assert (tmp_path / "released").exists()
+
+    @pytest.mark.parametrize("status", ["queued", "completed"])
+    def test_run_is_over_once_cb_exited(self, cb, tmp_path, monkeypatch, status):
+        """A crashed cb leaves its sessions unfinished: nothing will ever finish them."""
+        from cua_bench.sessions import manager
+        from cua_bench_rl.trainer.off_policy.tinker import rollout
+
+        run_id = "0123abcd"
+        run_dir = tmp_path / "cua-bench" / "runs" / run_id
+        run_dir.mkdir(parents=True)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+        monkeypatch.setattr(
+            manager, "list_sessions", lambda: [{"run_id": run_id, "status": status}]
+        )
+        cb(f"import sys\nprint('Run ID:  {run_id}')\nsys.exit('no provider')\n")
+
+        def run():
+            return rollout.run_rollouts("tasks", "agent", "model", 5, timeout=5)
+
+        if status == "completed":  # cb also exits with 1 when a task failed
+            assert run() == [(run_id, run_dir)]
+        else:
+            with pytest.raises(RuntimeError, match="(?s)code 1 before run 0123abcd.*no provider"):
+                run()
 
     def test_cb_that_ignores_the_stop_is_killed(self, cb, monkeypatch):
         from cua_bench_rl.trainer.off_policy.tinker import rollout
@@ -358,6 +414,16 @@ class TestLoop:
         (log / "checkpoints.json").write_text(json.dumps(entries))
         assert len(train(resume_from="tinker://run/1", epochs=3)) == 2
         assert service.created == ["tinker://run/1"]
+
+    def test_a_checkpoint_past_the_last_epoch_keeps_its_epoch(self, train, tmp_path):
+        """Otherwise the next resume trains epochs the weights have already seen."""
+        log = tmp_path / "log"
+        log.mkdir()
+        (log / "checkpoints.json").write_text(
+            json.dumps([{"state_path": "tinker://run/3", "epoch": 3}])
+        )
+        assert train(epochs=1) == []
+        assert json.loads((log / "checkpoints.json").read_text())[-1]["epoch"] == 3
 
     def test_checkpoint_of_another_run_starts_at_epoch_one(self, train, service):
         assert len(train(resume_from="tinker://other/9", epochs=2)) == 2

@@ -53,3 +53,47 @@ it('drops pending events when an opt-out appears in the environment', async () =
   await telemetry.shutdown();
   expect(send).not.toHaveBeenCalled();
 });
+
+it('does not send events from before disable() when enable() follows at once', async () => {
+  const telemetry = await start();
+  void telemetry.disable();
+  telemetry.enable();
+  await telemetry.shutdown();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('sends events again after disable() and enable()', async () => {
+  const telemetry = await start();
+  void telemetry.disable();
+  telemetry.enable();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  telemetry.recordEvent('after');
+  await telemetry.shutdown();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('drops pending events when the user turns telemetry off for the machine', async () => {
+  const telemetry = await start();
+  fs.mkdirSync(path.join(home, '.cua'));
+  fs.writeFileSync(path.join(home, '.cua', 'config.toml'), '[telemetry]\nenabled = "off"\n');
+  await telemetry.shutdown();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('drops an event that PostHog is still preparing', async () => {
+  const telemetry = new Telemetry({ env: {}, homeDir: home });
+  telemetry.recordEvent('before');
+  void telemetry.disable();
+  telemetry.enable();
+  await telemetry.shutdown();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('drops events that shutdown() is still sending on disable(), even if enable() follows', async () => {
+  const telemetry = await start();
+  const closing = telemetry.shutdown();
+  void telemetry.disable();
+  telemetry.enable();
+  await closing;
+  expect(send).not.toHaveBeenCalled();
+});

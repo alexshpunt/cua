@@ -228,6 +228,14 @@ def load(name: str) -> Optional[dict]:
     return _read(path) if _check_dir(path.parent) else None
 
 
+def name_taken(name: str) -> RuntimeError:
+    """The error for a create that must not reuse the sandbox ``name``."""
+    return RuntimeError(
+        f"A sandbox named {name!r} already exists; delete it first with "
+        f"Sandbox.delete({name!r}), or use another name"
+    )
+
+
 def update(name: str, **fields: Any) -> None:
     """Update specific fields in an existing state file."""
     path = _state_path(name)
@@ -239,6 +247,24 @@ def update(name: str, **fields: Any) -> None:
             return
         data.update(fields)
         _write(path, data)
+
+
+def mark_stopped(seen: dict) -> Optional[str]:
+    """Record that the sandbox of ``seen``, a record from :func:`list_all`, is
+    not running, unless its record changed since: a suspend that finished
+    meanwhile has to stay a suspend, or nothing would resume its snapshot.
+
+    Returns the status it has now, None when it was deleted.
+    """
+    path = _state_path(seen["name"])
+    if not _check_dir(path.parent) or not _check_file(path):
+        return None
+    with _exclusive(path.parent):
+        data = _read(path)
+        if data == seen:
+            data = {**seen, "status": "stopped"}
+            _write(path, data)
+    return data.get("status", "unknown") if data else None
 
 
 def delete(name: str) -> None:

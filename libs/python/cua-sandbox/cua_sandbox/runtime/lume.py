@@ -119,6 +119,14 @@ def _api_token(host: str) -> str | None:
     return None
 
 
+def _vm_url(lume_url: str, name: str, action: str = "") -> str:
+    """The URL of the VM ``name``. A name that would lead to another URL is
+    refused: ``cua-ckpt-x/../box`` is the VM ``box`` once ``..`` is resolved."""
+    if name in ("", ".", "..") or any(c in "/\\?#%" or not c.isprintable() for c in name):
+        raise ValueError(f"Invalid Lume VM name {name!r}")
+    return f"{lume_url}/lume/vms/{name}{action}"
+
+
 def _base_vm_name(oci_ref: str) -> str:
     """Return a stable base-VM name for an OCI image ref (12-char sha256 prefix)."""
     import hashlib
@@ -180,7 +188,8 @@ def _has_lume() -> bool:
 
 async def _lume_ssh(name: str, command: str) -> None:
     """Run ``command`` in the VM ``name``; it does not outlive a timeout or a
-    cancelled caller. Every local user can read ``command``: no secrets in it."""
+    cancelled caller. Raises when it fails. Every local user can read
+    ``command``: no secrets in it."""
     proc = await asyncio.create_subprocess_exec(
         _lume_path() or "lume",
         "ssh",
@@ -191,12 +200,14 @@ async def _lume_ssh(name: str, command: str) -> None:
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        await asyncio.wait_for(proc.wait(), timeout=30)
+        code = await asyncio.wait_for(proc.wait(), timeout=30)
     except BaseException:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
         raise
+    if code != 0:
+        raise RuntimeError(f"A command in Lume VM {name!r} failed (exit {code})")
 
 
 class LumeRuntime(NativeRuntime):
@@ -259,14 +270,20 @@ class LumeRuntime(NativeRuntime):
 
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
         info = await super().start(image, name, **opts)
-        await self._deliver_vnc_config(name, self._lume_url)
+        try:
+            await self._deliver_vnc_config(name, self._lume_url)
+        except BaseException:  # cancelled: the caller gets no handle to end the VM with
+            if not info.preexisting:
+                await self._delete_quietly(name)
+                self._ephemeral_by_name.pop(name, None)
+            raise
         return info
 
     async def _run_vm(self, name: str, lume_url: str, opts: dict) -> None:
         """POST /lume/vms/{name}/run and raise on failure."""
         async with self._client(timeout=120) as client:
             run_resp = await client.post(
-                f"{lume_url}/lume/vms/{name}/run",
+                _vm_url(lume_url, name, "/run"),
                 json={
                     "noDisplay": opts.get("no_display", True),
                     "sharedDirectories": opts.get("shared_directories", []),
@@ -296,7 +313,7 @@ class LumeRuntime(NativeRuntime):
 
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
         async with self._client(timeout=30) as client:
-            resp = await client.get(f"{lume_url}/lume/vms/{base_name}")
+            resp = await client.get(_vm_url(lume_url, base_name))
         if resp.status_code == 200:
             vm = resp.json()
             if vm.get("status") == "running":
@@ -356,7 +373,7 @@ class LumeRuntime(NativeRuntime):
     async def _vm_status(self, name: str, lume_url: str) -> Optional[str]:
         """The VM's Lume status, or None when Lume has no such VM."""
         async with self._client(timeout=30) as client:
-            resp = await client.get(f"{lume_url}/lume/vms/{name}")
+            resp = await client.get(_vm_url(lume_url, name))
         if resp.status_code < 400:
             return str(resp.json().get("status") or "").lower()
         detail = _resp_detail(resp)
@@ -385,7 +402,7 @@ class LumeRuntime(NativeRuntime):
         failure = ""
         try:
             async with self._client(timeout=self._STOP_TIMEOUT) as client:
-                resp = await client.post(f"{lume_url}/lume/vms/{name}/stop", json={})
+                resp = await client.post(_vm_url(lume_url, name, "/stop"), json={})
             if resp.status_code >= 400:
                 failure = _resp_detail(resp)
         except httpx.TransportError as exc:
@@ -484,7 +501,7 @@ class LumeRuntime(NativeRuntime):
         """Read a VM's creation timestamp from Lume, or None if unavailable."""
         try:
             async with self._client(timeout=10) as client:
-                resp = await client.get(f"{lume_url}/lume/vms/{name}")
+                resp = await client.get(_vm_url(lume_url, name))
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):
@@ -521,7 +538,14 @@ class LumeRuntime(NativeRuntime):
                 f"'{checkpoint_name}' does not look like a checkpoint "
                 f"(expected 'cua-base-' or '{self._CHECKPOINT_PREFIX}' prefix)"
             )
-        await self.delete(checkpoint_name)
+        # By the same server that made and lists it, which need not be this Mac's.
+        lume_url = f"http://{self.lume_host}:{self.lume_port}"
+        async with self._client(timeout=60) as client:
+            resp = await client.delete(_vm_url(lume_url, checkpoint_name))
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Lume could not delete checkpoint '{checkpoint_name}': {_resp_detail(resp)}"
+            )
 
     # ── Internal pull helper ──────────────────────────────────────────────────
 
@@ -547,7 +571,7 @@ class LumeRuntime(NativeRuntime):
                             f"Lume pull failed for '{name}': {_resp_detail(sync_resp)}"
                         )
                 except (httpx.ReadError, httpx.RemoteProtocolError):
-                    check = await client.get(f"{lume_url}/lume/vms/{name}", timeout=10)
+                    check = await client.get(_vm_url(lume_url, name), timeout=10)
                     if check.status_code != 200 or check.json().get("status") in (
                         "",
                         None,
@@ -567,7 +591,7 @@ class LumeRuntime(NativeRuntime):
                         f"{lume_url}/lume/pull", json=pull_payload, timeout=1800
                     )
                 except (httpx.ReadError, httpx.RemoteProtocolError):
-                    check = await client.get(f"{lume_url}/lume/vms/{name}", timeout=10)
+                    check = await client.get(_vm_url(lume_url, name), timeout=10)
                     if check.status_code != 200 or check.json().get("status") in (
                         "",
                         None,
@@ -592,8 +616,8 @@ class LumeRuntime(NativeRuntime):
             last_progress = -1.0
             while asyncio.get_event_loop().time() < pull_deadline:
                 try:
-                    poll = await client.get(f"{lume_url}/lume/vms/{name}", timeout=10)
-                except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError):
+                    poll = await client.get(_vm_url(lume_url, name), timeout=10)
+                except httpx.TransportError:  # one slow or dropped poll; the pull goes on
                     await asyncio.sleep(3)
                     continue
                 if poll.status_code == 200:
@@ -711,7 +735,7 @@ class LumeRuntime(NativeRuntime):
         """
         try:
             async with self._client(timeout=10) as client:
-                resp = await client.get(f"{lume_url}/lume/vms/{name}")
+                resp = await client.get(_vm_url(lume_url, name))
                 data = resp.json()
                 vnc_url = data.get("vncUrl") or data.get("vnc_url")
                 if not vnc_url:
@@ -739,7 +763,7 @@ class LumeRuntime(NativeRuntime):
         deadline = asyncio.get_event_loop().time() + timeout
         async with self._client(timeout=10) as client:
             while asyncio.get_event_loop().time() < deadline:
-                resp = await client.get(f"{lume_url}/lume/vms/{name}")
+                resp = await client.get(_vm_url(lume_url, name))
                 data = resp.json()
                 status = data.get("status", "")
                 if status == "stopped":
@@ -756,11 +780,21 @@ class LumeRuntime(NativeRuntime):
         try:
             async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms")
-                vms = resp.json()
-                if isinstance(vms, dict):
-                    vms = vms.get("vms", [])
-        except Exception:
-            return []
+        except httpx.ConnectError:
+            return []  # no server runs, so no VM does
+        # An error of the server does not mean that there are no VMs.
+        except httpx.HTTPError as error:
+            raise RuntimeError(f"Lume could not list its VMs: {error!r}") from error
+        if resp.status_code != 200:
+            raise RuntimeError(f"Lume could not list its VMs: HTTP {resp.status_code}")
+        try:
+            vms = resp.json()
+        except ValueError as error:
+            raise RuntimeError("Lume did not answer with a list of VMs") from error
+        if isinstance(vms, dict):
+            vms = vms.get("vms")
+        if not isinstance(vms, list):
+            raise RuntimeError("Lume did not answer with a list of VMs")
         result = []
         for vm in vms:
             raw = vm.get("status", "").lower()

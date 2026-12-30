@@ -215,7 +215,87 @@ private func eventually(_ what: String, _ check: () async -> Bool) async {
         }
     }
 
+    // MARK: - Shared network
+
+    /// `hotspot_status` lists every hotspot in no order, stopped ones too:
+    /// one that still shares is never hidden behind a stopped one.
+    @Test func aHotspotStillSharingIsNotHiddenByAStoppedOne() {
+        let stopped: JSONValue = .object(["space_id": "local:a", "state": "stopped"])
+        for state in ["active", "waiting_for_peer"] {
+            let live: JSONValue = .object(["space_id": "local:b", "state": .string(state)])
+            for list in [[stopped, live], [live, stopped]] {
+                let s = HotspotStatus(["hotspots": .array(list)])
+                #expect(s.isSharing)
+                #expect(s.space == SpaceID("local:b"))
+            }
+        }
+        #expect(!HotspotStatus(["hotspots": .array([stopped])]).isSharing)
+        #expect(!HotspotStatus(["hotspots": .array([])]).isSharing)
+    }
+
+    // MARK: - Limits
+
+    /// An upload sends a link's target: its size is what the caps are for.
+    @Test func aSymlinkCountsAsTheFileItSends() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cua-limits-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let big = dir.appendingPathComponent("big.bin"), link = dir.appendingPathComponent("link.bin")
+        try Data(count: 4096).write(to: big)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: big)
+        #expect(TransferLimits.Candidate(link) == .init(name: "link.bin", byteCount: 4096))
+        let limits = TransferLimits(maxFileCount: 6, maxBytesPerFile: 1024, maxBytesPerBatch: 1 << 20)
+        #expect(throws: SpacesError.self) { try limits.check([link]) }
+        try FileManager.default.removeItem(at: big)
+        #expect(throws: SpacesError.self, "a link to nothing is no file") { try TransferLimits.none.check([link]) }
+    }
+
+    // MARK: - Rosters
+
+    /// `.max` is the natural "refresh them all", on every tick: the third one
+    /// used to overflow the rotation and stop the app.
+    @Test func aRosterCanRotateThroughEveryRunAtOnce() async throws {
+        let space = try await space()
+        var ids: Set<RunID> = []
+        for prompt in ["a", "b", "c"] { ids.insert(try await space.startAgent(prompt: prompt).id) }
+        let policy = RosterPolicy(interval: .milliseconds(5), rotateUnwatched: .max)
+        var ticks = 0
+        for await update in space.agents.live(policy) {
+            #expect(update.rotated == ids)
+            ticks += 1
+            if ticks == 4 { break }
+        }
+        #expect(ticks == 4)
+    }
+
+    // MARK: - A Space added again
+
+    /// Adding a Space again is how its token is replaced: what was cached
+    /// under the old one is not used again.
+    @Test func addingASpaceAgainDropsWhatItsOldTokenOpened() async throws {
+        let backend = FakeSpacesBackend()
+        let connection = SpacesConnection(transport: backend)
+        let first = try await connection.add(url: "http://10.0.0.5:3211", token: "old")
+        _ = try await first.streamEndpoint()
+        _ = try await first.streamEndpoint()
+        #expect(await backend.callCount("stream_endpoint") == 1)
+        let again = try await connection.add(url: "http://10.0.0.5:3211", token: "new")
+        #expect(again.id == first.id)
+        _ = try await again.streamEndpoint()
+        #expect(await backend.callCount("stream_endpoint") == 2, "minted with the new token")
+    }
+
     // MARK: - Run metadata
+
+    /// A value is anybody's text too (a chat's title): one holding the marker
+    /// must not cost the run the rest of its metadata.
+    @Test(arguments: ["<!--cua-spaces-meta:", "a <!--cua-spaces-meta:bot=admin--> b", "%3C%21--", "<!--->"])
+    func aMarkerInsideAValueIsOnlyThatValue(_ title: String) {
+        let metadata = ["bot": "guest", "title": title, "zone": "eu"]
+        let encoded = RunMetadata.encode(prompt: "Sum up", metadata: metadata)
+        #expect(RunMetadata.decode(from: encoded) == metadata)
+        #expect(RunMetadata.strip(encoded) == "Sum up")
+    }
 
     /// A prompt is anybody's text: a marker inside it never names the run.
     @Test func aMarkerInsideThePromptIsNotTheRunsMetadata() async throws {

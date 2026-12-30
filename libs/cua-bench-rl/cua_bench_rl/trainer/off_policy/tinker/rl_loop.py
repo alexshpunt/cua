@@ -194,7 +194,7 @@ def run(config: TrainingConfig) -> None:
         # Validate GRPO group sizes — warn if any task has only 1 trajectory
         task_groups: dict[str, int] = {}
         for ep in episodes:
-            task_groups[ep.task_description] = task_groups.get(ep.task_description, 0) + 1
+            task_groups[ep.task_key] = task_groups.get(ep.task_key, 0) + 1
         singleton_tasks = [t for t, c in task_groups.items() if c < 2]
         if singleton_tasks:
             print(
@@ -244,7 +244,7 @@ def run(config: TrainingConfig) -> None:
         name="final",
         log_path=config.log_path,
         kind="state",
-        loop_state={"epoch": config.epochs},
+        loop_state={"epoch": max(start_epoch, config.epochs)},
         ttl_seconds=None,
     )
     print("\n[loop] Training complete.")

@@ -156,6 +156,8 @@ _GOAL_KEY_PAIRS = (
     ("goal", "step_instruction"),           # AndroidControl
     ("synthetic_goal", "synthetic_step"),   # datagen/generator.py (synthetic apps)
 )
+# Every provenance key `goal_text` reads; the rest is not part of the observation.
+GOAL_PROVENANCE_KEYS = frozenset(k for pair in _GOAL_KEY_PAIRS for k in pair) | {"goal_in_state"}
 
 
 def goal_text(task: CuaTask) -> str | None:
@@ -214,9 +216,12 @@ def resolve_screenshot(task: CuaTask, dataset_root: str | Path) -> Path | None:
     if not task.screenshot:
         return None
     p = Path(task.screenshot)
-    if p.is_absolute() or p.exists():
+    in_dataset = Path(dataset_root) / p  # `p` itself when it is absolute
+    # Some converters store the path relative to where they ran. The dataset
+    # comes first: another dataset's image can have the same name in the CWD.
+    if not in_dataset.exists() and p.exists():
         return p
-    return Path(dataset_root) / p
+    return in_dataset
 
 
 # The fields that make two tasks the SAME DECISION: everything a model can see

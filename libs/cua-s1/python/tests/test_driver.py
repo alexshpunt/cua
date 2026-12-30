@@ -84,7 +84,7 @@ def test_snapshot_requires_a_unique_fresh_element_token():
         elements_complete=True,
         raw={},
     )
-    assert snapshot.token_for(planned) == "snapshot-token"
+    assert snapshot.token_for(planned, snapshot) == "snapshot-token"
 
     duplicate = WindowSnapshot(
         target=target,
@@ -98,7 +98,7 @@ def test_snapshot_requires_a_unique_fresh_element_token():
         raw={},
     )
     with pytest.raises(DriverError) as caught:
-        duplicate.token_for(planned)
+        duplicate.token_for(planned, snapshot)
     assert caught.value.code == "element_not_uniquely_resolved"
 
 
@@ -220,7 +220,7 @@ def _install_fake_mcp(monkeypatch, *, initialize_error=None):
 
     mcp = types.ModuleType("mcp")
     mcp.ClientSession = ClientSession
-    mcp.StdioServerParameters = lambda command, args: (command, args)
+    mcp.StdioServerParameters = types.SimpleNamespace
     stdio = types.ModuleType("mcp.client.stdio")
     stdio.stdio_client = stdio_client
     monkeypatch.setitem(sys.modules, "mcp", mcp)
@@ -252,6 +252,21 @@ def test_mcp_connection_failure_stops_the_server(monkeypatch):
         McpDriver(session="test", binary="cua-driver")
 
     assert [event for event, _ in log] == ["start", "stop"]
+
+
+def test_mcp_server_process_gets_the_whole_environment(monkeypatch, tmp_path):
+    pytest.importorskip("mcp")
+    seen = tmp_path / "seen"
+    server = tmp_path / "cua-driver"
+    server.write_text(f"#!/bin/sh\necho \"$DISPLAY $CUA_DRIVER_HOME\" > '{seen}'\nexec sleep 30\n")
+    server.chmod(0o755)
+    monkeypatch.setenv("DISPLAY", ":7")
+    monkeypatch.setenv("CUA_DRIVER_HOME", "/driver-home")
+
+    with pytest.raises(DriverError):
+        McpDriver(session="test", binary=str(server), timeout_seconds=2)
+
+    assert seen.read_text().split() == [":7", "/driver-home"]
 
 
 def test_mcp_connection_timeout_stops_the_real_server_process(tmp_path):

@@ -4,10 +4,12 @@ Agents should configure the bundled ``cua-driver mcp`` executable directly
 through their runtime's MCP client instead of importing a language MCP facade.
 """
 
-__version__ = "0.88.0"  # x-release-please-version
+__version__ = "0.88.2"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
+    CaptureFilter,
+    ExcludedAppsPolicy,
     ConfiguredDriverOptions,
     CuaDriver as _NativeCuaDriver,
     CuaDriverSession,
@@ -66,6 +68,11 @@ from ._native import (
     request_mac_os_permissions,
 )
 from ._native_contract import (
+    ActiveContext,
+    ActiveContextInput,
+    ScreenLockInput,
+    ScreenLockState,
+    ScreenLockStatus,
     AppInfo,
     CheckedState,
     ClickPosition,
@@ -213,6 +220,13 @@ _NativeCuaDriver.create_private_worker = classmethod(_create_private_worker_pyth
 CuaDriver = _NativeCuaDriver
 
 __all__ = [
+    "ActiveContext",
+    "ActiveContextInput",
+    "CaptureFilter",
+    "ExcludedAppsPolicy",
+    "ScreenLockInput",
+    "ScreenLockState",
+    "ScreenLockStatus",
     "AppInfo",
     "CheckedState",
     "ClickPosition",

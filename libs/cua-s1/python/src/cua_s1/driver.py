@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -94,8 +95,13 @@ class WindowSnapshot:
                 details={"elements_complete": self.elements_complete},
             )
 
-    def element_for(self, element: Element) -> Element:
-        """Resolve the planned element in this snapshot without exposing raw state."""
+    def element_for(self, element: Element, planned: WindowSnapshot) -> Element:
+        """Resolve an element of the ``planned`` snapshot in this one.
+
+        Elements that share a role and label are told apart by their order, so
+        their number must not have changed since planning: an index alone may
+        belong to another field once the form has shifted.
+        """
 
         self.require_executable()
         matches = [candidate for candidate in self.elements if candidate.index == element.index]
@@ -105,31 +111,34 @@ class WindowSnapshot:
                 "The planned element is not unique in the fresh window snapshot",
                 details={"element_index": element.index, "matches": len(matches)},
             )
-        current = matches[0]
-        if current.role != element.role or current.label != element.label:
-            semantic_matches = [
-                candidate
-                for candidate in self.elements
-                if candidate.role == element.role and candidate.label == element.label
-            ]
-            if len(semantic_matches) != 1:
-                raise DriverError(
-                    "element_identity_changed",
-                    "The planned element could not be uniquely identified after re-observation",
-                    details={
-                        "element_index": element.index,
-                        "role": element.role,
-                        "label": element.label,
-                        "matches": len(semantic_matches),
-                    },
-                )
-            current = semantic_matches[0]
-        return current
+        peers = planned._same_role_and_label(element)
+        semantic_matches = self._same_role_and_label(element)
+        positions = [i for i, peer in enumerate(peers) if peer.index == element.index]
+        if len(positions) != 1 or len(semantic_matches) != len(peers):
+            raise DriverError(
+                "element_identity_changed",
+                "The planned element could not be uniquely identified after re-observation",
+                details={
+                    "element_index": element.index,
+                    "role": element.role,
+                    "label": element.label,
+                    "matches": len(semantic_matches),
+                    "planned_matches": len(peers),
+                },
+            )
+        return semantic_matches[positions[0]]
 
-    def token_for(self, element: Element) -> str:
+    def _same_role_and_label(self, element: Element) -> list[Element]:
+        return [
+            candidate
+            for candidate in self.elements
+            if candidate.role == element.role and candidate.label == element.label
+        ]
+
+    def token_for(self, element: Element, planned: WindowSnapshot) -> str:
         """Resolve an element only within this snapshot, never by bare index."""
 
-        current = self.element_for(element)
+        current = self.element_for(element, planned)
         if not current.element_token:
             raise DriverError(
                 "element_token_missing",
@@ -511,9 +520,10 @@ class McpDriver(BaseDriver):
                 "The MCP transport requires the optional 'mcp' dependency",
             ) from exc
 
-        read, write = await stack.enter_async_context(
-            stdio_client(StdioServerParameters(command=self.binary, args=["mcp"]))
-        )
+        # Without env, mcp passes on only a few variables: the driver would lose its
+        # own settings and, on Linux, the display it has to drive.
+        params = StdioServerParameters(command=self.binary, args=["mcp"], env=dict(os.environ))
+        read, write = await stack.enter_async_context(stdio_client(params))
         self._session = await stack.enter_async_context(ClientSession(read, write))
         await self._session.initialize()
         tools_result = await self._session.list_tools()

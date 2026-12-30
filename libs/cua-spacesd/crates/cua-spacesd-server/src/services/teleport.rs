@@ -25,6 +25,7 @@ use tonic::{Code, Request, Response, Status};
 use crate::config::MAX_CHUNK_BYTES;
 use crate::context::ServerContext;
 use crate::error::{io_status, session_not_found, status, StatusBuilder};
+use crate::filesystem::rename_new;
 use crate::util::{duration, hex_digest, system_time};
 
 /// Default lifetime of a partial import or transfer.
@@ -126,12 +127,131 @@ struct Transfer {
     honor_gitignore: bool,
     ttl: Duration,
     expires: Instant,
-    /// Set once the transfer left `transfers`: a request that was waiting for
-    /// it must not touch its staging directory any more.
+    /// The entries dealt with so far, by index. A commit that failed or was
+    /// cut off goes on from there: what it moved is no longer staged.
+    outcomes: Vec<Option<Outcome>>,
+    /// What `honor_gitignore` leaves out, read once: the files that say so
+    /// are moved too.
+    rules: Option<IgnoreRules>,
+    /// Set as the transfer leaves `transfers`, by whoever holds its lock: a
+    /// request that was waiting for it must not touch its staging directory
+    /// any more. One that is not closed is in the map, under its own id.
     closed: bool,
 }
 
+/// What a commit did with one entry.
+#[derive(Clone)]
+enum Outcome {
+    Published(ReceivedFile),
+    Skipped,
+    Directory,
+}
+
 impl Transfer {
+    /// Where the content of entry `index` is kept until the commit. Named by
+    /// index: two entries whose names differ only in case are one file where
+    /// the file system ignores case.
+    fn staged_path(&self, index: usize) -> PathBuf {
+        self.staging.join(index.to_string())
+    }
+
+    /// Moves every entry that is not yet dealt with to its place. Blocking.
+    fn publish(&mut self) -> Result<(), Status> {
+        if self.honor_gitignore && self.rules.is_none() {
+            let mut rules = IgnoreRules::default();
+            for (index, file) in self.accepted.iter().enumerate() {
+                let rel = Path::new(&file.relative_path);
+                if rel.file_name().is_some_and(|n| n == ".gitignore") && !file.directory {
+                    let staged = self.staged_path(index);
+                    let contents = match std::fs::read(&staged) {
+                        // An empty file has no chunks to stage.
+                        Err(e) if file.size == 0 && e.kind() == std::io::ErrorKind::NotFound => {
+                            Vec::new()
+                        }
+                        read => read.map_err(|e| io_status(&e, &staged))?,
+                    };
+                    rules
+                        .add_gitignore(rel.parent().unwrap_or(Path::new("")), &contents)
+                        .map_err(crate::error::invalid)?;
+                }
+            }
+            self.rules = Some(rules);
+        }
+        for index in 0..self.accepted.len() {
+            if self.outcomes[index].is_none() {
+                self.outcomes[index] = Some(self.publish_entry(index)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_entry(&self, index: usize) -> Result<Outcome, Status> {
+        let file = &self.accepted[index];
+        let rel = Path::new(&file.relative_path);
+        let ignored = |rules: &IgnoreRules| rules.is_ignored(rel, file.directory);
+        if self.rules.as_ref().is_some_and(ignored) {
+            return Ok(Outcome::Skipped);
+        }
+        let target = self.root.join(rel);
+        if file.directory {
+            std::fs::create_dir_all(&target).map_err(|e| io_status(&e, &target))?;
+            return Ok(Outcome::Directory);
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io_status(&e, parent))?;
+        }
+        let staged = self.staged_path(index);
+        if file.size == 0 && !staged.exists() {
+            std::fs::write(&staged, b"").map_err(|e| io_status(&e, &staged))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = if file.mode == 0 {
+                0o644
+            } else {
+                crate::filesystem::remote_mode(file.mode)
+            };
+            // Before the rename: it may be a private file.
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode));
+        }
+        // Unless told to overwrite, the rename itself refuses a taken name:
+        // another transfer may take it after any check made before.
+        let final_path = loop {
+            let (path, moved) = match self.conflict {
+                ConflictPolicy::Overwrite => {
+                    let moved = std::fs::rename(&staged, &target);
+                    (target.clone(), moved)
+                }
+                ConflictPolicy::Skip => (target.clone(), rename_new(&staged, &target)),
+                _ => {
+                    let free = conflict_free_path(&target);
+                    let moved = rename_new(&staged, &free);
+                    (free, moved)
+                }
+            };
+            match moved {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match self.conflict {
+                    ConflictPolicy::Skip => return Ok(Outcome::Skipped),
+                    ConflictPolicy::Overwrite => return Err(io_status(&e, &path)),
+                    _ => continue,
+                },
+                Err(e) => return Err(io_status(&e, &path)),
+            }
+        };
+        if let Some(mtime) = &file.modified_at {
+            if let Ok(handle) = std::fs::File::options().write(true).open(&final_path) {
+                let _ = handle.set_modified(system_time(mtime));
+            }
+        }
+        Ok(Outcome::Published(ReceivedFile {
+            path: final_path.display().to_string(),
+            size: file.size,
+            sha256: file.sha256.to_ascii_lowercase(),
+        }))
+    }
+
     /// Stores one chunk at the end of what entry `index` has. Blocking.
     ///
     /// The staged file is cut back to the received length first: a write that
@@ -139,10 +259,7 @@ impl Transfer {
     /// chunk after it would publish a corrupt file under the right digest.
     fn append(&mut self, index: usize, data: &[u8]) -> Result<(), Status> {
         use std::io::{Seek as _, Write as _};
-        let path = self.staging.join(&self.accepted[index].relative_path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io_status(&e, parent))?;
-        }
+        let path = self.staged_path(index);
         let received = self.received[index];
         let written = (|| {
             let mut out = std::fs::OpenOptions::new()
@@ -294,11 +411,28 @@ impl TeleportServiceImpl {
             if let Some(entry) = entry {
                 let mut transfer = entry.lock().await;
                 if !transfer.closed && transfer.expires <= now {
-                    transfer.closed = true;
+                    self.close_transfer(&id, &mut transfer);
                     let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
-                    self.transfers.lock().expect("transfers").remove(&id);
                 }
             }
+        }
+    }
+
+    /// Ends `transfer`, whose lock the caller holds: its id is free again.
+    fn close_transfer(&self, id: &str, transfer: &mut Transfer) {
+        transfer.closed = true;
+        self.transfers.lock().expect("transfers").remove(id);
+    }
+
+    /// How far transfer `id` is, if it was begun and has not ended.
+    async fn transfer_progress(&self, id: &str) -> Option<BeginReceiveFilesResponse> {
+        loop {
+            let entry = self.transfers.lock().expect("transfers").get(id).cloned()?;
+            let transfer = entry.lock().await;
+            if !transfer.closed {
+                return Some(progress(id, &transfer));
+            }
+            // It ended meanwhile, and another may have taken its id.
         }
     }
 
@@ -726,15 +860,8 @@ impl TeleportService for TeleportServiceImpl {
         if body.transfer_id.is_empty() {
             return Err(crate::error::invalid("transfer_id is required"));
         }
-        let existing = self
-            .transfers
-            .lock()
-            .expect("transfers")
-            .get(&body.transfer_id)
-            .cloned();
-        if let Some(existing) = existing {
-            let transfer = existing.lock().await;
-            return Ok(Response::new(progress(&body.transfer_id, &transfer)));
+        if let Some(existing) = self.transfer_progress(&body.transfer_id).await {
+            return Ok(Response::new(existing));
         }
         let rules =
             IgnoreRules::from_patterns(&body.ignore_patterns).map_err(crate::error::invalid)?;
@@ -779,10 +906,6 @@ impl TeleportService for TeleportServiceImpl {
         let mut builder = tokio::fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
-        builder
-            .create(&staging)
-            .await
-            .map_err(|e| io_status(&e, &staging))?;
         let ttl = duration(body.ttl.as_ref())
             .filter(|d| !d.is_zero())
             .unwrap_or(DEFAULT_TTL)
@@ -795,6 +918,8 @@ impl TeleportService for TeleportServiceImpl {
             ignored,
             received: vec![0; count],
             hashers: vec![Sha256::new(); count],
+            outcomes: vec![None; count],
+            rules: None,
             conflict: ConflictPolicy::try_from(body.conflict_policy)
                 .unwrap_or(ConflictPolicy::Rename),
             honor_gitignore: body.honor_gitignore,
@@ -803,24 +928,25 @@ impl TeleportService for TeleportServiceImpl {
             closed: false,
         };
         let response = progress(&body.transfer_id, &transfer);
-        let existing = {
-            use std::collections::hash_map::Entry;
-            let mut transfers = self.transfers.lock().expect("transfers");
-            match transfers.entry(body.transfer_id.clone()) {
-                Entry::Occupied(entry) => Some(entry.get().clone()),
-                Entry::Vacant(entry) => {
+        loop {
+            builder
+                .create(&staging)
+                .await
+                .map_err(|e| io_status(&e, &staging))?;
+            {
+                use std::collections::hash_map::Entry;
+                let mut transfers = self.transfers.lock().expect("transfers");
+                if let Entry::Vacant(entry) = transfers.entry(body.transfer_id.clone()) {
                     entry.insert(Arc::new(tokio::sync::Mutex::new(transfer)));
-                    None
+                    return Ok(Response::new(response));
                 }
             }
-        };
-        // The same transfer was begun by another request meanwhile.
-        if let Some(existing) = existing {
+            // The same transfer was begun by another request meanwhile.
             let _ = tokio::fs::remove_dir(&staging).await;
-            let transfer = existing.lock().await;
-            return Ok(Response::new(progress(&body.transfer_id, &transfer)));
+            if let Some(existing) = self.transfer_progress(&body.transfer_id).await {
+                return Ok(Response::new(existing));
+            }
         }
-        Ok(Response::new(response))
     }
 
     async fn receive_files_chunk(
@@ -902,7 +1028,7 @@ impl TeleportService for TeleportServiceImpl {
             .get(&body.transfer_id)
             .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let mut transfer = entry.lock().await;
+        let mut transfer = entry.lock_owned().await;
         if transfer.closed {
             return Err(session_not_found("transfer", &body.transfer_id));
         }
@@ -925,91 +1051,30 @@ impl TeleportService for TeleportServiceImpl {
                 .build());
             }
         }
-        let mut rules = IgnoreRules::default();
-        if transfer.honor_gitignore {
-            for file in &transfer.accepted {
-                let rel = Path::new(&file.relative_path);
-                if rel.file_name().is_some_and(|n| n == ".gitignore") && !file.directory {
-                    let contents = tokio::fs::read_to_string(transfer.staging.join(rel))
-                        .await
-                        .unwrap_or_default();
-                    rules
-                        .add_gitignore(rel.parent().unwrap_or(Path::new("")), &contents)
-                        .map_err(crate::error::invalid)?;
-                }
-            }
+        // On a blocking thread that holds the transfer: a cancelled request
+        // leaves every entry either moved and noted, or staged.
+        let (mut transfer, published) = tokio::task::spawn_blocking(move || {
+            let published = transfer.publish();
+            (transfer, published)
+        })
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?;
+        if let Err(error) = published {
+            transfer.expires = Instant::now() + transfer.ttl;
+            return Err(error);
         }
         let mut files = Vec::new();
         let mut skipped = Vec::new();
-        for file in &transfer.accepted {
-            let rel = Path::new(&file.relative_path);
-            if transfer.honor_gitignore && rules.is_ignored(rel, file.directory) {
-                skipped.push(file.relative_path.clone());
-                continue;
+        for (file, outcome) in transfer.accepted.iter().zip(&transfer.outcomes) {
+            match outcome {
+                Some(Outcome::Published(file)) => files.push(file.clone()),
+                Some(Outcome::Skipped) => skipped.push(file.relative_path.clone()),
+                Some(Outcome::Directory) | None => {}
             }
-            let target = transfer.root.join(rel);
-            if file.directory {
-                tokio::fs::create_dir_all(&target)
-                    .await
-                    .map_err(|e| io_status(&e, &target))?;
-                continue;
-            }
-            if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| io_status(&e, parent))?;
-            }
-            let staged = transfer.staging.join(rel);
-            if file.size == 0 && !staged.exists() {
-                tokio::fs::write(&staged, b"")
-                    .await
-                    .map_err(|e| io_status(&e, &staged))?;
-            }
-            let final_path = if target.exists() {
-                match transfer.conflict {
-                    ConflictPolicy::Skip => {
-                        skipped.push(file.relative_path.clone());
-                        continue;
-                    }
-                    ConflictPolicy::Overwrite => target.clone(),
-                    _ => conflict_free_path(&target),
-                }
-            } else {
-                target.clone()
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = if file.mode == 0 {
-                    0o644
-                } else {
-                    crate::filesystem::remote_mode(file.mode)
-                };
-                // Before the rename: it may be a private file.
-                let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode));
-            }
-            tokio::fs::rename(&staged, &final_path)
-                .await
-                .map_err(|e| io_status(&e, &final_path))?;
-            if let Some(mtime) = &file.modified_at {
-                if let Ok(handle) = std::fs::File::options().write(true).open(&final_path) {
-                    let _ = handle.set_modified(system_time(mtime));
-                }
-            }
-            files.push(ReceivedFile {
-                path: final_path.display().to_string(),
-                size: file.size,
-                sha256: file.sha256.to_ascii_lowercase(),
-            });
         }
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         let destination = transfer.root.display().to_string();
-        transfer.closed = true;
-        drop(transfer);
-        self.transfers
-            .lock()
-            .expect("transfers")
-            .remove(&body.transfer_id);
+        self.close_transfer(&body.transfer_id, &mut transfer);
         Ok(Response::new(CommitReceiveFilesResponse {
             destination,
             files,
@@ -1033,10 +1098,16 @@ impl TeleportService for TeleportServiceImpl {
             .transfers
             .lock()
             .expect("transfers")
-            .remove(&body.transfer_id)
+            .get(&body.transfer_id)
+            .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
+        // Still known while this waits: a caller that goes away before its
+        // turn leaves a transfer that can be aborted again, or that expires.
         let mut transfer = entry.lock().await;
-        transfer.closed = true;
+        if transfer.closed {
+            return Err(session_not_found("transfer", &body.transfer_id));
+        }
+        self.close_transfer(&body.transfer_id, &mut transfer);
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         Ok(Response::new(AbortReceiveFilesResponse {}))
     }
@@ -1732,6 +1803,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_commit_that_failed_halfway_can_be_repeated() {
+        let h = receiving();
+        let mut begin = transfer_of("first.txt", b"one");
+        begin
+            .entries
+            .extend(transfer_of("dir/second.txt", b"two").entries);
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"one"))
+            .await
+            .unwrap();
+        let mut second = part(0, b"two");
+        second.get_mut().index = 1;
+        h.service.receive_files_chunk(second).await.unwrap();
+        // The second file has no place to go, for now.
+        let blocker = h.service.downloads().join("dir");
+        std::fs::write(&blocker, b"").unwrap();
+        assert!(h.service.commit_receive_files(commit()).await.is_err());
+        std::fs::remove_file(&blocker).unwrap();
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        let read = |f: &ReceivedFile| std::fs::read_to_string(&f.path).unwrap();
+        let contents: Vec<_> = done.get_ref().files.iter().map(read).collect();
+        assert_eq!(contents, ["one", "two"]);
+        assert!(staging_dirs(&h).is_empty());
+    }
+
+    #[tokio::test]
     async fn what_a_failed_chunk_left_behind_is_not_published() {
         let h = receiving();
         let begin = transfer_of("notes.txt", b"hello world");
@@ -1746,7 +1847,7 @@ mod tests {
         // The next chunk got half way when the disk filled up.
         let mut file = std::fs::File::options()
             .append(true)
-            .open(staging_dirs(&h)[0].join("notes.txt"))
+            .open(staging_dirs(&h)[0].join("0"))
             .unwrap();
         std::io::Write::write_all(&mut file, b" wo").unwrap();
         h.service
@@ -1801,6 +1902,185 @@ mod tests {
         let (one, two) = tokio::join!(begin(), begin());
         assert_eq!(one.unwrap().into_inner(), two.unwrap().into_inner());
         assert_eq!(staging_dirs(&h).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn names_that_differ_only_in_case_keep_their_own_content() {
+        let h = receiving();
+        let mut begin = transfer_of("Notes.txt", b"one");
+        begin
+            .entries
+            .extend(transfer_of("notes.txt", b"the second").entries);
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        for (index, data) in [b"one".as_slice(), b"the second"].into_iter().enumerate() {
+            let mut chunk = part(0, data);
+            chunk.get_mut().index = index as u32;
+            h.service.receive_files_chunk(chunk).await.unwrap();
+        }
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        let read = |f: &ReceivedFile| std::fs::read_to_string(&f.path).unwrap();
+        let contents: Vec<_> = done.get_ref().files.iter().map(read).collect();
+        assert_eq!(contents, ["one", "the second"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn transfers_of_one_name_at_once_do_not_replace_each_other() {
+        let h = receiving();
+        for round in 0..20 {
+            let mut names = Vec::new();
+            for n in 0..8 {
+                let content = format!("{round} {n}");
+                let mut begin = transfer_of(&format!("{round}.txt"), content.as_bytes());
+                begin.transfer_id = content.clone();
+                let mut chunk = part(0, content.as_bytes());
+                chunk.get_mut().transfer_id = content.clone();
+                h.service
+                    .begin_receive_files(Request::new(begin))
+                    .await
+                    .unwrap();
+                h.service.receive_files_chunk(chunk).await.unwrap();
+                names.push(content);
+            }
+            let together = Arc::new(tokio::sync::Barrier::new(names.len()));
+            let commits: Vec<_> = names
+                .into_iter()
+                .map(|content| {
+                    let (service, together) = (h.service.clone(), together.clone());
+                    tokio::spawn(async move {
+                        let mut request = commit();
+                        request.get_mut().transfer_id = content.clone();
+                        together.wait().await;
+                        let done = service.commit_receive_files(request).await.unwrap();
+                        (done.get_ref().files[0].path.clone(), content)
+                    })
+                })
+                .collect();
+            for task in commits {
+                let (path, content) = task.await.unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), content, "{path}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_that_leads_nowhere_is_not_replaced() {
+        for policy in [ConflictPolicy::Skip, ConflictPolicy::Rename] {
+            let h = receiving();
+            let link = h.service.downloads().join("f");
+            std::os::unix::fs::symlink("gone", &link).unwrap();
+            let mut begin = transfer_of("f", b"content");
+            begin.conflict_policy = policy as i32;
+            h.service
+                .begin_receive_files(Request::new(begin))
+                .await
+                .unwrap();
+            h.service
+                .receive_files_chunk(part(0, b"content"))
+                .await
+                .unwrap();
+            let done = h.service.commit_receive_files(commit()).await.unwrap();
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("gone"));
+            let skipped = policy == ConflictPolicy::Skip;
+            assert_eq!(done.get_ref().skipped.len(), usize::from(skipped));
+            assert_eq!(done.get_ref().files.len(), usize::from(!skipped));
+        }
+    }
+
+    fn abort() -> Request<AbortReceiveFilesRequest> {
+        Request::new(AbortReceiveFilesRequest {
+            transfer_id: "t".into(),
+        })
+    }
+
+    /// The transfer that has id `t` now.
+    fn current(h: &Harness) -> Arc<tokio::sync::Mutex<Transfer>> {
+        h.service.transfers.lock().unwrap()["t"].clone()
+    }
+
+    #[tokio::test]
+    async fn an_abort_whose_caller_went_away_can_be_repeated() {
+        let h = receiving();
+        let begin = transfer_of("f", b"content");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        let entry = current(&h);
+        let busy = entry.lock().await;
+        let gone = h.service.abort_receive_files(abort());
+        assert!(tokio::time::timeout(Duration::from_millis(50), gone)
+            .await
+            .is_err());
+        drop(busy);
+        assert_eq!(staging_dirs(&h).len(), 1);
+        h.service.abort_receive_files(abort()).await.unwrap();
+        assert!(staging_dirs(&h).is_empty());
+        let again = h.service.abort_receive_files(abort()).await.unwrap_err();
+        assert_eq!(again.code(), Code::NotFound);
+    }
+
+    /// A commit, an abort and a new begin of one id, waiting in that order.
+    #[tokio::test]
+    async fn a_transfer_that_ends_leaves_the_next_one_of_its_id_alone() {
+        let h = receiving();
+        let begin = || Request::new(transfer_of("f", b"content"));
+        h.service.begin_receive_files(begin()).await.unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"content"))
+            .await
+            .unwrap();
+        let entry = current(&h);
+        let busy = entry.clone().lock_owned().await;
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(busy);
+        };
+        let (committed, _, begun, ()) = tokio::join!(
+            h.service.commit_receive_files(commit()),
+            h.service.abort_receive_files(abort()),
+            h.service.begin_receive_files(begin()),
+            release,
+        );
+        assert_eq!(committed.unwrap().into_inner().files.len(), 1);
+        begun.unwrap();
+        assert!(!Arc::ptr_eq(&entry, &current(&h)), "a transfer of its own");
+        h.service
+            .receive_files_chunk(part(0, b"content"))
+            .await
+            .unwrap();
+        let second = h.service.commit_receive_files(commit()).await.unwrap();
+        assert!(second.into_inner().files[0].path.ends_with("f (1)"));
+        assert!(staging_dirs(&h).is_empty());
+    }
+
+    /// Lines git skips must not end the transfer or switch off the others.
+    #[tokio::test]
+    async fn an_odd_gitignore_still_leaves_out_what_it_names() {
+        let h = receiving();
+        let ignore: &[u8] = b"[z-a]\ncaf\xe9\nsecret.txt\n";
+        let mut begin = transfer_of(".gitignore", ignore);
+        begin
+            .entries
+            .extend(transfer_of("secret.txt", b"key").entries);
+        begin.honor_gitignore = true;
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        for (index, data) in [ignore, b"key"].into_iter().enumerate() {
+            let mut chunk = part(0, data);
+            chunk.get_mut().index = index as u32;
+            h.service.receive_files_chunk(chunk).await.unwrap();
+        }
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        let done = done.into_inner();
+        assert_eq!(done.skipped, ["secret.txt"]);
+        assert_eq!(done.files.len(), 1);
+        assert!(!h.service.downloads().join("secret.txt").exists());
     }
 
     #[cfg(unix)]

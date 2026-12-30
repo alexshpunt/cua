@@ -9,7 +9,7 @@ Example:
         allowed_ips=["127.0.0.1"],
         task_roots=["./tasks"],
     )
-    # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
+    # A reset releases the worker's other envs, so 4 workers = 4 parallel episodes
 
     # Use workers... CBEnvWorkerClient on this machine finds each worker's token by
     # itself; elsewhere, pass WorkerHandle.token as "token" in its env_config.
@@ -93,6 +93,8 @@ class WorkerHandle:
     async def health_check(self, timeout: float = 5.0) -> bool:
         """Check if the worker is healthy.
 
+        Another server may hold the port, so the answer must come from our process.
+
         Args:
             timeout: Request timeout in seconds
 
@@ -106,7 +108,7 @@ class WorkerHandle:
                     timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as response:
                     if response.status == 200:
-                        return True
+                        return (await response.json())["pid"] == self.process.pid
         except Exception:
             pass
         return False
@@ -179,7 +181,7 @@ async def create_workers(
             allowed_hosts=["trainer.example"],
             task_roots=["./tasks"],
         )
-        # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
+        # A reset releases the worker's other envs, so 4 workers = 4 parallel episodes
     """
     security.check_bind_host(host, allow_remote)
     roots = (
@@ -266,7 +268,7 @@ async def create_workers(
     async def wait_for_health(handle: WorkerHandle) -> bool:
         """Wait for a worker to become healthy."""
         start_time = asyncio.get_event_loop().time()
-        while asyncio.get_event_loop().time() - start_time < startup_timeout:
+        while handle.is_running and asyncio.get_event_loop().time() - start_time < startup_timeout:
             if await handle.health_check():
                 return True
             await asyncio.sleep(0.5)

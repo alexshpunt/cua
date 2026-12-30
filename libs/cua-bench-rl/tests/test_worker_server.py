@@ -132,6 +132,14 @@ class TestDeserializeAction:
         action = deserialize_action(action_dict)
         assert action.direction == "up"  # Default
         assert action.amount == 100  # Default
+        assert (action.x, action.y) == (None, None)  # The center of the screen
+
+    def test_scroll_action_keeps_its_point(self):
+        """A scroll must reach the environment at the point the client chose."""
+        action = ScrollAction(direction="down", amount=50, x=0, y=300)
+        assert deserialize_action(serialize_action(action)) == action
+        centered = ScrollAction(direction="down", amount=50)
+        assert deserialize_action(serialize_action(centered)) == centered
 
     def test_type_action(self):
         """Test deserializing TypeAction."""
@@ -383,7 +391,6 @@ class TestTimeoutChecker:
     @pytest.fixture
     def idle_env(self, monkeypatch, tmp_path):
         """Reset one fake env through the API, with the server's event loop running."""
-        saved_available = list(worker_server.available_envs)
         saved_active = list(worker_server.active_envs)
         saved_map = dict(worker_server.env_map)
         env = _FakeEnv()
@@ -394,7 +401,6 @@ class TestTimeoutChecker:
             response = client.post("/reset", json={"env_path": str(tmp_path), "timeout": 60})
             assert response.status_code == 200
             yield client, env
-        worker_server.available_envs[:] = saved_available
         worker_server.active_envs[:] = saved_active
         worker_server.env_map.clear()
         worker_server.env_map.update(saved_map)

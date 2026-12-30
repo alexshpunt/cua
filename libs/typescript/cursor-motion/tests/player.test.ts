@@ -1,5 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MotionPlayer, type PlayerOptions, planMove } from '../src/index';
+import {
+  CUA_BLUE,
+  defaultSpec,
+  drawEffectsOver,
+  MOTION_STYLES,
+  MotionPlayer,
+  type MotionParams,
+  type PlayerOptions,
+  planMove,
+  planSpec,
+} from '../src/index';
+import { emptyFrame } from '../src/effects';
 
 let frames: Map<number, FrameRequestCallback>;
 let now: number;
@@ -86,6 +97,26 @@ describe('MotionPlayer', () => {
     expect(await isSettled(move)).toBe(true);
     expect(player.pos).toEqual({ x: 300, y: 200 });
   });
+
+  it('refuses a motion that is not a number and can still move', async () => {
+    const player = createPlayer();
+    expect(() => player.moveTo({ x: 300, y: 200 }, { params: { arcSize: Number.NaN } })).toThrow(
+      RangeError
+    );
+    const move = player.moveTo({ x: 300, y: 200 });
+    runFrames(60);
+    expect(await isSettled(move)).toBe(true);
+    expect(player.pos).toEqual({ x: 300, y: 200 });
+  });
+
+  it('reaches the target of a move that takes no time', async () => {
+    const player = createPlayer();
+    const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: 0 } };
+    const move = player.moveTo({ x: 300, y: 200 }, { spec });
+    runFrames(3);
+    expect(await isSettled(move)).toBe(true);
+    expect(player.pos).toEqual({ x: 300, y: 200 });
+  });
 });
 
 describe('planMove', () => {
@@ -100,5 +131,90 @@ describe('planMove', () => {
   ])('refuses %j', (request) => {
     expect(() => planMove({ style: 'signature_arc' }, request)).toThrow(RangeError);
     expect(() => planMove({ style: 'classic' }, request)).toThrow(RangeError);
+  });
+
+  it.each(MOTION_STYLES)('takes the default for a param that is undefined (%s)', (style) => {
+    const unset: Partial<MotionParams> = {
+      timing: undefined,
+      effects: undefined,
+      startHandle: undefined,
+      endHandle: undefined,
+      arcSize: undefined,
+      arcFlow: undefined,
+      spring: undefined,
+      glideDurationMs: undefined,
+      peakSpeed: undefined,
+      minStartSpeed: undefined,
+      minEndSpeed: undefined,
+      turnRadius: undefined,
+    };
+    expect(planMove({ style, ...unset }, { from, to })).toEqual(planMove({ style }, { from, to }));
+  });
+
+  it.each<Partial<MotionParams>>([
+    { arcSize: Number.NaN },
+    { timing: 'fixed', glideDurationMs: Number.POSITIVE_INFINITY },
+    { style: 'classic', spring: Number.NaN },
+    { style: 'classic', peakSpeed: Number.NaN },
+  ])('refuses params that give no finite motion: %o', (params) => {
+    expect(() => planMove(params, { from, to })).toThrow(RangeError);
+  });
+
+  it.each<Partial<MotionParams>>([{ minStartSpeed: 0 }, { minEndSpeed: 0 }])(
+    'classic does not stall with %j',
+    (params) => {
+      const trajectory = planMove({ style: 'classic', ...params }, { from, to });
+      expect(trajectory.arrivalT).toBeLessThan(5);
+      expect(trajectory.end()).toMatchObject(to);
+    }
+  );
+});
+
+describe('planSpec', () => {
+  it('refuses a duration that is not a number', () => {
+    const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: Number.NaN } };
+    expect(() => planSpec(spec, { from: { x: 0, y: 0 }, to: { x: 500, y: 300 } })).toThrow(
+      RangeError
+    );
+  });
+});
+
+describe('the colour of the effects', () => {
+  // What a canvas reads back for the colours below
+  const READS: Record<string, string> = {
+    '#f00': '#ff0000',
+    '#ff0000': '#ff0000',
+    '#ff000080': 'rgba(255, 0, 0, 0.5)',
+    red: '#ff0000',
+    'rgb(255 0 0)': '#ff0000',
+  };
+  const ripple = { ...emptyFrame(), ripple: { x: 0, y: 0, r: 1, width: 1, alpha: 1 } };
+
+  function rippleColor(fill: string) {
+    let style = '#000000';
+    const context = {
+      set fillStyle(value: string) {
+        style = READS[value] ?? (/^#[0-9a-f]{6}$/.test(value) ? value : style);
+      },
+      get fillStyle() {
+        return style;
+      },
+      strokeStyle: '',
+      save() {},
+      restore() {},
+      beginPath() {},
+      arc() {},
+      stroke() {},
+    };
+    drawEffectsOver(context as unknown as CanvasRenderingContext2D, ripple, fill);
+    return context.strokeStyle;
+  }
+
+  it.each(Object.keys(READS))('follows a cursor filled with %s', (fill) => {
+    expect(rippleColor(fill)).toBe('rgba(255,115,115,1)');
+  });
+
+  it('is Cua blue for a colour that is not valid', () => {
+    expect(rippleColor('no such colour')).toBe(rippleColor(CUA_BLUE));
   });
 });

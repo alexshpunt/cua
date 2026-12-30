@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.11.22](https://github.com/trycua/cua/compare/lume-v0.11.21...lume-v0.11.22) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume,cua-bench:** never resume a stale VM state, and keep traces of failed runs ([#11302](https://github.com/trycua/cua/issues/11302)) ([9fa3edc](https://github.com/trycua/cua/commit/9fa3edcc472d815fbfc00acf727b5daea369d0f4))
+
+## [0.11.21](https://github.com/trycua/cua/compare/lume-v0.11.20...lume-v0.11.21) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume, qemu-docker:** start VMs on Macs without a logged-in user ([#11268](https://github.com/trycua/cua/issues/11268)) ([4491455](https://github.com/trycua/cua/commit/4491455ea846b450a5cc48e01c2c8e98e3acba80))
+
+## [0.11.20](https://github.com/trycua/cua/compare/lume-v0.11.19...lume-v0.11.20) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume, lumier, qemu-docker:** protect guest secrets and pin image downloads ([#11196](https://github.com/trycua/cua/issues/11196)) ([54e7bc7](https://github.com/trycua/cua/commit/54e7bc73be4f0dd9a33985eb420ce878dd9ae5c7))
+
+## [0.11.19](https://github.com/trycua/cua/compare/lume-v0.11.18...lume-v0.11.19) (2026-12-29)
+
+
+### Bug Fixes
+
+* **docs:** serve one hardened docs MCP, keep crawled code intact and catch dead links ([#11121](https://github.com/trycua/cua/issues/11121)) ([5daffc2](https://github.com/trycua/cua/commit/5daffc2ad27a8891ebbeb8b58c268f41fcf827f9))
+* **lume, cua-spaces:** keep guest names out of ssh options and suspended disks intact ([#11129](https://github.com/trycua/cua/issues/11129)) ([6a68319](https://github.com/trycua/cua/commit/6a683194793093f58fe4271c7c79c99bf61a764b))
+* **lume, installers:** keep running VMs' disks, refuse plain-HTTP downloads and stop false passes ([#11163](https://github.com/trycua/cua/issues/11163)) ([778cf21](https://github.com/trycua/cua/commit/778cf21b8f0aeb7d28a0fd8490c8470837d0fa02))
+
 ## [0.11.18](https://github.com/trycua/cua/compare/lume-v0.11.17...lume-v0.11.18) (2026-12-29)
 
 

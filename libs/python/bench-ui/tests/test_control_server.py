@@ -12,6 +12,7 @@ import time
 import types
 from http.client import HTTPConnection
 
+import psutil
 import pytest
 from bench_ui import _session, api
 
@@ -253,6 +254,26 @@ def test_launch_window_skips_warnings_before_the_startup_line(monkeypatch):
         child.wait()
 
 
+def test_a_window_that_prints_a_lot_after_its_start_does_not_stop(monkeypatch, tmp_path):
+    done = tmp_path / "done"
+    code = (
+        "import json, os, pathlib, sys\n"
+        "print(json.dumps({'pid': os.getpid(), 'port': 1234}))\n"
+        "sys.stdout.buffer.write(b'\\xff\\n')\n"  # not text
+        "for _ in range(4000): print('Gtk-WARNING: ' + 'x' * 100)\n"  # more than a pipe holds
+        f"pathlib.Path({str(done)!r}).touch()"
+    )
+    _, child = _launch(monkeypatch, code)
+    try:
+        child.wait(20)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the window is blocked on its own output")
+    finally:
+        child.kill()
+        child.wait()
+    assert done.exists()
+
+
 @pytest.mark.parametrize(
     "code, message",
     [
@@ -275,6 +296,39 @@ def test_a_failed_launch_leaves_no_window_behind(monkeypatch, code, message):
         assert re.search(message, str(error), re.DOTALL)
 
 
+def test_a_config_that_cannot_be_written_leaves_no_file_behind(monkeypatch, tmp_path):
+    # The file holds the token and the page.
+    directory = tmp_path / "configs"
+    directory.mkdir()
+    monkeypatch.setattr(api.tempfile, "tempdir", str(directory))
+    with pytest.raises(TypeError):
+        api.launch_window(html="x", title=object())
+    assert list(directory.iterdir()) == []
+
+    def full_disk(config, file):
+        file.write("{")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(api.json, "dump", full_disk)
+    with pytest.raises(OSError):
+        api.launch_window(html="x")
+    assert list(directory.iterdir()) == []
+
+
+def test_a_closed_window_does_not_stay_as_a_zombie(monkeypatch):
+    code = "import json, os; print(json.dumps({'pid': os.getpid(), 'port': 1234}))"
+    pid, child = _launch(monkeypatch, code)
+    # Not child.poll() or child.wait(): they would collect the process themselves.
+    deadline = time.monotonic() + 20
+    while psutil.pid_exists(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gone = not psutil.pid_exists(pid)
+    child.wait()
+    assert gone
+    with pytest.raises(RuntimeError, match="No bench-ui window"):
+        _session.load(pid)
+
+
 def test_failing_javascript_runs_once(child, monkeypatch):
     ran = []
 
@@ -293,6 +347,82 @@ def test_failing_javascript_runs_once(child, monkeypatch):
     with pytest.raises(RuntimeError, match="ReferenceError: nope"):
         api.execute_javascript(1, "submitOrder(); nope()")
     assert ran == ["submitOrder(); nope()"]
+
+
+@pytest.fixture
+def silent_window(monkeypatch):
+    """A window that takes requests and never answers; its server, and the requests."""
+    requests = []
+    sock = socket.create_server(("127.0.0.1", 0))
+    opened = api._opener.open
+    monkeypatch.setattr(api._opener, "open", lambda req, timeout: opened(req, timeout=0.3))
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(sock.getsockname()[1], TOKEN)})
+
+    def start(hang_up):
+        held = []
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = sock.accept()
+                except OSError:
+                    return
+                requests.append(connection.recv(65536))
+                if hang_up:
+                    connection.close()
+                else:
+                    held.append(connection)
+
+        threading.Thread(target=serve, daemon=True).start()
+        return requests
+
+    yield start
+    sock.close()
+
+
+@pytest.mark.parametrize("hang_up", [True, False], ids=["hangs-up", "hangs"])
+@pytest.mark.parametrize(
+    "call, message",
+    [
+        (lambda: api.execute_javascript(1, "js"), "Failed to execute JavaScript"),
+        (lambda: api.get_element_rect(1, "#x"), "Failed to get element rect"),
+    ],
+    ids=["eval", "rect"],
+)
+def test_a_window_that_does_not_answer_is_a_runtime_error(silent_window, hang_up, call, message):
+    requests = silent_window(hang_up)
+    with pytest.raises(RuntimeError, match=message):
+        call()
+    assert len(requests) == 1
+
+
+def _rect_of(child, monkeypatch, evaluate_js):
+    ready = threading.Event()
+    ready.set()
+    sock = child._listen()
+    window = types.SimpleNamespace(evaluate_js=evaluate_js)
+    child._serve(child._control_app(window, ready, TOKEN), sock)
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(sock.getsockname()[1], TOKEN)})
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+    return api.get_element_rect(1, "#x")
+
+
+def test_an_element_that_does_not_exist_has_no_rect(child, monkeypatch):
+    assert _rect_of(child, monkeypatch, lambda js: None) is None
+
+
+def test_an_element_that_appears_late_is_found(child, monkeypatch):
+    rect = {"x": 1, "y": 2, "width": 3, "height": 4}
+    answers = [None, None, rect]
+    assert _rect_of(child, monkeypatch, lambda js: answers.pop(0)) == rect
+
+
+def test_a_bad_selector_is_an_error(child, monkeypatch):
+    def evaluate_js(js):
+        raise RuntimeError("SyntaxError: not a valid selector")
+
+    with pytest.raises(RuntimeError, match="not a valid selector"):
+        _rect_of(child, monkeypatch, evaluate_js)
 
 
 def test_javascript_is_sent_again_until_the_window_is_ready(monkeypatch):
