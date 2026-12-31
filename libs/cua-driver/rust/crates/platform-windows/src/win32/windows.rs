@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -47,7 +47,7 @@ struct EnumState {
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     let win32_windows = merge_top_level_windows(
         enumerate_via_enum_windows(),
-        top_level_handles(),
+        top_level_handles(PCWSTR::null()),
         immersive_window_info,
     );
     merge_uia_windows(
@@ -185,12 +185,11 @@ fn merge_top_level_windows(
 }
 
 /// Every top-level HWND on this desktop, including the immersive windows
-/// `EnumWindows` leaves out.
-fn top_level_handles() -> Vec<u64> {
+/// `EnumWindows` leaves out. A null `class` accepts each window class.
+fn top_level_handles(class: PCWSTR) -> Vec<u64> {
     let mut handles = Vec::new();
     let mut after = HWND::default();
-    while let Ok(next) = unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), PCWSTR::null()) }
-    {
+    while let Ok(next) = unsafe { FindWindowExW(None, Some(after), class, PCWSTR::null()) } {
         if next.0.is_null() {
             break;
         }
@@ -224,9 +223,62 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// A window that is no window of an application, but holds controls to act on.
+/// Its own title is empty or an internal name in the language of Windows.
+struct SpecialWindow {
+    class: PCWSTR,
+    /// `kind` in the output of `list_windows`.
+    kind: &'static str,
+    title: &'static str,
+}
+
+const SPECIAL_WINDOWS: [SpecialWindow; 3] = [
+    SpecialWindow {
+        class: w!("Shell_TrayWnd"),
+        kind: cua_driver_contract::WINDOW_KIND_TASKBAR,
+        title: "Taskbar",
+    },
+    // Visible only while the list of the hidden icons is open.
+    SpecialWindow {
+        class: w!("TopLevelWindowForOverflowXamlIsland"),
+        kind: cua_driver_contract::WINDOW_KIND_HIDDEN_TRAY_ICONS,
+        title: "Hidden tray icons",
+    },
+    SpecialWindow {
+        class: w!("#32768"),
+        kind: cua_driver_contract::WINDOW_KIND_MENU,
+        title: "Menu",
+    },
+];
+
+/// The visible special windows, each with its kind. [`list_windows`] does not
+/// add them, because a caller that takes the first window of Explorer wants a
+/// folder and not the taskbar.
+pub(crate) fn list_special_windows(filter_pid: Option<u32>) -> Vec<(WindowInfo, &'static str)> {
+    SPECIAL_WINDOWS
+        .iter()
+        .flat_map(|special| {
+            top_level_handles(special.class)
+                .into_iter()
+                .filter_map(|hwnd| Some((special_window_info(hwnd)?, special.kind)))
+        })
+        .filter(|(window, _)| filter_pid.is_none_or(|pid| window.pid == pid))
+        .collect()
+}
+
+fn special_window_info(hwnd: u64) -> Option<WindowInfo> {
+    let class = window_class_name(HWND(hwnd as *mut _));
+    let special = SPECIAL_WINDOWS
+        .iter()
+        .find(|special| unsafe { special.class.to_string() }.is_ok_and(|name| name == class))?;
+    visible_window_info(hwnd, special.title.to_owned())
+}
+
 /// Resolve one exact Win32 window without enumerating the desktop.
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
-    exact_window_from_probe(pid, hwnd, window_info_by_handle)
+    exact_window_from_probe(pid, hwnd, |hwnd| {
+        window_info_by_handle(hwnd).or_else(|| special_window_info(hwnd))
+    })
 }
 
 /// Outcome of validating a caller-supplied `(pid, window_id)` pair.
@@ -531,10 +583,6 @@ pub(crate) fn foreground_after_target_closed(target: ForegroundTarget, actual: u
 
 fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
-    let pid = window_owner_pid(hwnd)?;
-    if !unsafe { IsWindowVisible(native) }.as_bool() {
-        return None;
-    }
     let title_len = unsafe { GetWindowTextLengthW(native) };
     if title_len == 0 {
         return None;
@@ -544,6 +592,15 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let title_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let title = String::from_utf16_lossy(&buf[..title_len]);
     if title.trim().is_empty() {
+        return None;
+    }
+    visible_window_info(hwnd, title)
+}
+
+fn visible_window_info(hwnd: u64, title: String) -> Option<WindowInfo> {
+    let native = HWND(hwnd as *mut _);
+    let pid = window_owner_pid(hwnd)?;
+    if !unsafe { IsWindowVisible(native) }.as_bool() {
         return None;
     }
     let minimized = unsafe { IsIconic(native) }.as_bool();
@@ -1499,5 +1556,64 @@ mod hung_window_tests {
             elapsed < Duration::from_secs(1),
             "list_windows took {elapsed:?} with a hung window on the desktop"
         );
+    }
+}
+
+#[cfg(test)]
+mod special_window_tests {
+    use super::{find_window_by_pid_and_handle, list_special_windows, list_windows};
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
+        WS_POPUP, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn window_proc(
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    #[test]
+    fn a_special_window_without_a_title_is_addressable_but_no_ordinary_window() {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: w!("TopLevelWindowForOverflowXamlIsland"),
+            ..Default::default()
+        };
+        let native = unsafe {
+            assert_ne!(RegisterClassW(&class), 0, "register window class");
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create special window")
+        };
+        let hwnd = native.0 as u64;
+        let pid = std::process::id();
+
+        let special = list_special_windows(Some(pid));
+        let addressable = find_window_by_pid_and_handle(pid, hwnd);
+        let ordinary = list_windows(None).iter().any(|window| window.hwnd == hwnd);
+        unsafe { DestroyWindow(native) }.expect("destroy special window");
+
+        assert_eq!(special.len(), 1);
+        assert_eq!(special[0].0.hwnd, hwnd);
+        assert_eq!(special[0].1, "hidden_tray_icons");
+        assert!(addressable.is_some());
+        assert!(!ordinary);
     }
 }
