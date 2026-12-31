@@ -255,6 +255,14 @@ pub struct WindowInfo {
 /// captured app.
 pub const WINDOW_KIND_SHARING_INDICATOR: &str = "window_sharing_indicator";
 
+/// [`WindowInfo::kind`] of the Windows taskbar, which holds the visible icons
+/// of the notification area.
+pub const WINDOW_KIND_TASKBAR: &str = "taskbar";
+
+/// [`WindowInfo::kind`] of the open list of hidden notification area icons on
+/// Windows.
+pub const WINDOW_KIND_HIDDEN_TRAY_ICONS: &str = "hidden_tray_icons";
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct ListWindowsOutput {
     pub windows: Vec<WindowInfo>,

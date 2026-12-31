@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -47,7 +47,7 @@ struct EnumState {
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     let win32_windows = merge_top_level_windows(
         enumerate_via_enum_windows(),
-        top_level_handles(),
+        top_level_handles(PCWSTR::null()),
         immersive_window_info,
     );
     merge_uia_windows(
@@ -185,12 +185,11 @@ fn merge_top_level_windows(
 }
 
 /// Every top-level HWND on this desktop, including the immersive windows
-/// `EnumWindows` leaves out.
-fn top_level_handles() -> Vec<u64> {
+/// `EnumWindows` leaves out. A null `class` accepts each window class.
+fn top_level_handles(class: PCWSTR) -> Vec<u64> {
     let mut handles = Vec::new();
     let mut after = HWND::default();
-    while let Ok(next) = unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), PCWSTR::null()) }
-    {
+    while let Ok(next) = unsafe { FindWindowExW(None, Some(after), class, PCWSTR::null()) } {
         if next.0.is_null() {
             break;
         }
@@ -224,9 +223,56 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// A window of the shell that has no title but holds controls to act on.
+struct ShellWindow {
+    class: PCWSTR,
+    /// `kind` in the output of `list_windows`.
+    kind: &'static str,
+    title: &'static str,
+}
+
+const SHELL_WINDOWS: [ShellWindow; 2] = [
+    ShellWindow {
+        class: w!("Shell_TrayWnd"),
+        kind: cua_driver_contract::WINDOW_KIND_TASKBAR,
+        title: "Taskbar",
+    },
+    // Visible only while the list of the hidden icons is open.
+    ShellWindow {
+        class: w!("TopLevelWindowForOverflowXamlIsland"),
+        kind: cua_driver_contract::WINDOW_KIND_HIDDEN_TRAY_ICONS,
+        title: "Hidden tray icons",
+    },
+];
+
+/// The visible windows of the shell without a title, each with its kind. They
+/// are not part of [`list_windows`], because a caller that takes the first
+/// window of Explorer wants a folder and not the taskbar.
+pub(crate) fn list_shell_windows(filter_pid: Option<u32>) -> Vec<(WindowInfo, &'static str)> {
+    SHELL_WINDOWS
+        .iter()
+        .flat_map(|shell| {
+            top_level_handles(shell.class)
+                .into_iter()
+                .filter_map(|hwnd| Some((shell_window_info(hwnd)?, shell.kind)))
+        })
+        .filter(|(window, _)| filter_pid.is_none_or(|pid| window.pid == pid))
+        .collect()
+}
+
+fn shell_window_info(hwnd: u64) -> Option<WindowInfo> {
+    let class = window_class_name(HWND(hwnd as *mut _));
+    let shell = SHELL_WINDOWS
+        .iter()
+        .find(|shell| unsafe { shell.class.to_string() }.is_ok_and(|name| name == class))?;
+    visible_window_info(hwnd, shell.title.to_owned())
+}
+
 /// Resolve one exact Win32 window without enumerating the desktop.
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
-    exact_window_from_probe(pid, hwnd, window_info_by_handle)
+    exact_window_from_probe(pid, hwnd, |hwnd| {
+        window_info_by_handle(hwnd).or_else(|| shell_window_info(hwnd))
+    })
 }
 
 /// Outcome of validating a caller-supplied `(pid, window_id)` pair.
@@ -531,10 +577,6 @@ pub(crate) fn foreground_after_target_closed(target: ForegroundTarget, actual: u
 
 fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
-    let pid = window_owner_pid(hwnd)?;
-    if !unsafe { IsWindowVisible(native) }.as_bool() {
-        return None;
-    }
     let title_len = unsafe { GetWindowTextLengthW(native) };
     if title_len == 0 {
         return None;
@@ -544,6 +586,15 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let title_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let title = String::from_utf16_lossy(&buf[..title_len]);
     if title.trim().is_empty() {
+        return None;
+    }
+    visible_window_info(hwnd, title)
+}
+
+fn visible_window_info(hwnd: u64, title: String) -> Option<WindowInfo> {
+    let native = HWND(hwnd as *mut _);
+    let pid = window_owner_pid(hwnd)?;
+    if !unsafe { IsWindowVisible(native) }.as_bool() {
         return None;
     }
     let minimized = unsafe { IsIconic(native) }.as_bool();
@@ -1499,5 +1550,64 @@ mod hung_window_tests {
             elapsed < Duration::from_secs(1),
             "list_windows took {elapsed:?} with a hung window on the desktop"
         );
+    }
+}
+
+#[cfg(test)]
+mod shell_window_tests {
+    use super::{find_window_by_pid_and_handle, list_shell_windows, list_windows};
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
+        WS_POPUP, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn window_proc(
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    #[test]
+    fn a_shell_window_without_a_title_is_addressable_but_no_ordinary_window() {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: w!("TopLevelWindowForOverflowXamlIsland"),
+            ..Default::default()
+        };
+        let native = unsafe {
+            assert_ne!(RegisterClassW(&class), 0, "register window class");
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create shell window")
+        };
+        let hwnd = native.0 as u64;
+        let pid = std::process::id();
+
+        let shell = list_shell_windows(Some(pid));
+        let addressable = find_window_by_pid_and_handle(pid, hwnd);
+        let ordinary = list_windows(None).iter().any(|window| window.hwnd == hwnd);
+        unsafe { DestroyWindow(native) }.expect("destroy shell window");
+
+        assert_eq!(shell.len(), 1);
+        assert_eq!(shell[0].0.hwnd, hwnd);
+        assert_eq!(shell[0].1, "hidden_tray_icons");
+        assert!(addressable.is_some());
+        assert!(!ordinary);
     }
 }

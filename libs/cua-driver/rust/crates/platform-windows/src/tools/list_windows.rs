@@ -41,7 +41,9 @@ impl Tool for ListWindowsTool {
                 omitted on Windows; current_space_id is null. The Windows-only virtual_desktop \
                 record contains sampled desktop_id/on_current_desktop values with independent \
                 query errors. Unknown is not the current desktop. These read-only queries do \
-                not switch desktops or grant capture/input authority.\n\n\
+                not switch desktops or grant capture/input authority. A window of the shell has a \
+                kind: \"taskbar\" holds the visible icons of the notification area, and \
+                \"hidden_tray_icons\" is listed only while the list of the hidden icons is open.\n\n\
                 Inputs: pid (optional pid filter), app (app-name filter), on_screen_only (bool, \
                 default false). Filter with app or pid: an unfiltered call lists every window. \
                 The driver's own overlay is omitted.".into(),
@@ -58,9 +60,13 @@ impl Tool for ListWindowsTool {
         use cua_driver_core::tool_args::ArgsExt;
         let filter_pid = args.opt_u64("pid").map(|v| v as u32);
         let on_screen_only = args.bool_or("on_screen_only", false);
-        let (mut windows, pid_to_name, desktop_membership) =
+        let (mut windows, kinds, pid_to_name, desktop_membership) =
             tokio::task::spawn_blocking(move || {
-                let wins = crate::win32::list_windows(filter_pid);
+                let mut wins = crate::win32::list_windows(filter_pid);
+                let shell = crate::win32::list_shell_windows(filter_pid);
+                let kinds: std::collections::HashMap<u64, &str> =
+                    shell.iter().map(|(w, kind)| (w.hwnd, *kind)).collect();
+                wins.extend(shell.into_iter().map(|(window, _)| window));
                 let procs = crate::win32::list_processes();
                 let map: std::collections::HashMap<u32, String> =
                     procs.into_iter().map(|p| (p.pid, p.name)).collect();
@@ -69,7 +75,7 @@ impl Tool for ListWindowsTool {
                     .iter()
                     .map(|window| (window.hwnd, query.read(window.pid, window.hwnd)))
                     .collect();
-                (wins, map, membership)
+                (wins, kinds, map, membership)
             })
             .await
             .unwrap_or_default();
@@ -119,7 +125,7 @@ impl Tool for ListWindowsTool {
             .map(|(i, w)| {
                 let app_name = pid_to_name.get(&w.pid).cloned().unwrap_or_default();
                 let z_index = z_index_from_front_to_back(n, i) as i64;
-                json!({
+                let mut record = json!({
                     "window_id":  w.hwnd,
                     "pid":        w.pid,
                     "app_name":   app_name,
@@ -130,7 +136,11 @@ impl Tool for ListWindowsTool {
                     "is_on_screen": w.is_on_screen,
                     "minimized":    w.minimized,
                     "virtual_desktop": desktop_membership.get(&w.hwnd),
-                })
+                });
+                if let Some(kind) = kinds.get(&w.hwnd) {
+                    record["kind"] = (*kind).into();
+                }
+                record
             })
             .collect();
 
