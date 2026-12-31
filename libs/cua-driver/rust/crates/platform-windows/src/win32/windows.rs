@@ -223,55 +223,61 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
-/// A window of the shell that has no title but holds controls to act on.
-struct ShellWindow {
+/// A window that is no window of an application, but holds controls to act on.
+/// Its own title is empty or an internal name in the language of Windows.
+struct SpecialWindow {
     class: PCWSTR,
     /// `kind` in the output of `list_windows`.
     kind: &'static str,
     title: &'static str,
 }
 
-const SHELL_WINDOWS: [ShellWindow; 2] = [
-    ShellWindow {
+const SPECIAL_WINDOWS: [SpecialWindow; 3] = [
+    SpecialWindow {
         class: w!("Shell_TrayWnd"),
         kind: cua_driver_contract::WINDOW_KIND_TASKBAR,
         title: "Taskbar",
     },
     // Visible only while the list of the hidden icons is open.
-    ShellWindow {
+    SpecialWindow {
         class: w!("TopLevelWindowForOverflowXamlIsland"),
         kind: cua_driver_contract::WINDOW_KIND_HIDDEN_TRAY_ICONS,
         title: "Hidden tray icons",
     },
+    SpecialWindow {
+        class: w!("#32768"),
+        kind: cua_driver_contract::WINDOW_KIND_MENU,
+        title: "Menu",
+    },
 ];
 
-/// The visible windows of the shell without a title, each with its kind. They
-/// are not part of [`list_windows`], because a caller that takes the first
-/// window of Explorer wants a folder and not the taskbar.
-pub(crate) fn list_shell_windows(filter_pid: Option<u32>) -> Vec<(WindowInfo, &'static str)> {
-    SHELL_WINDOWS
+/// The visible special windows, each with its kind. [`list_windows`] does not
+/// add them, because a caller that takes the first window of Explorer wants a
+/// folder and not the taskbar.
+pub(crate) fn list_special_windows(filter_pid: Option<u32>) -> Vec<(WindowInfo, &'static str)> {
+    SPECIAL_WINDOWS
         .iter()
-        .flat_map(|shell| {
-            top_level_handles(shell.class)
+        .flat_map(|special| {
+            top_level_handles(special.class)
                 .into_iter()
-                .filter_map(|hwnd| Some((shell_window_info(hwnd)?, shell.kind)))
+                .filter_map(|hwnd| Some((special_window_info(hwnd)?, special.kind)))
         })
         .filter(|(window, _)| filter_pid.is_none_or(|pid| window.pid == pid))
         .collect()
 }
 
-fn shell_window_info(hwnd: u64) -> Option<WindowInfo> {
+fn special_window_info(hwnd: u64) -> Option<WindowInfo> {
     let class = window_class_name(HWND(hwnd as *mut _));
-    let shell = SHELL_WINDOWS
+    let special = SPECIAL_WINDOWS
         .iter()
-        .find(|shell| unsafe { shell.class.to_string() }.is_ok_and(|name| name == class))?;
-    visible_window_info(hwnd, shell.title.to_owned())
+        .find(|special| unsafe { special.class.to_string() }.is_ok_and(|name| name == class))?;
+    visible_window_info(hwnd, special.title.to_owned())
 }
 
 /// Resolve one exact Win32 window without enumerating the desktop.
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
     exact_window_from_probe(pid, hwnd, |hwnd| {
-        window_info_by_handle(hwnd).or_else(|| shell_window_info(hwnd))
+        window_info_by_handle(hwnd).or_else(|| special_window_info(hwnd))
     })
 }
 
@@ -1554,8 +1560,8 @@ mod hung_window_tests {
 }
 
 #[cfg(test)]
-mod shell_window_tests {
-    use super::{find_window_by_pid_and_handle, list_shell_windows, list_windows};
+mod special_window_tests {
+    use super::{find_window_by_pid_and_handle, list_special_windows, list_windows};
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
@@ -1572,7 +1578,7 @@ mod shell_window_tests {
     }
 
     #[test]
-    fn a_shell_window_without_a_title_is_addressable_but_no_ordinary_window() {
+    fn a_special_window_without_a_title_is_addressable_but_no_ordinary_window() {
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             lpszClassName: w!("TopLevelWindowForOverflowXamlIsland"),
@@ -1594,19 +1600,19 @@ mod shell_window_tests {
                 None,
                 None,
             )
-            .expect("create shell window")
+            .expect("create special window")
         };
         let hwnd = native.0 as u64;
         let pid = std::process::id();
 
-        let shell = list_shell_windows(Some(pid));
+        let special = list_special_windows(Some(pid));
         let addressable = find_window_by_pid_and_handle(pid, hwnd);
         let ordinary = list_windows(None).iter().any(|window| window.hwnd == hwnd);
-        unsafe { DestroyWindow(native) }.expect("destroy shell window");
+        unsafe { DestroyWindow(native) }.expect("destroy special window");
 
-        assert_eq!(shell.len(), 1);
-        assert_eq!(shell[0].0.hwnd, hwnd);
-        assert_eq!(shell[0].1, "hidden_tray_icons");
+        assert_eq!(special.len(), 1);
+        assert_eq!(special[0].0.hwnd, hwnd);
+        assert_eq!(special[0].1, "hidden_tray_icons");
         assert!(addressable.is_some());
         assert!(!ordinary);
     }

@@ -263,6 +263,10 @@ pub const WINDOW_KIND_TASKBAR: &str = "taskbar";
 /// Windows.
 pub const WINDOW_KIND_HIDDEN_TRAY_ICONS: &str = "hidden_tray_icons";
 
+/// [`WindowInfo::kind`] of an open native menu on Windows, such as the context
+/// menu of a notification area icon.
+pub const WINDOW_KIND_MENU: &str = "menu";
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct ListWindowsOutput {
     pub windows: Vec<WindowInfo>,

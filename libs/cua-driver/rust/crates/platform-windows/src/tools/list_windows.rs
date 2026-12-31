@@ -41,9 +41,10 @@ impl Tool for ListWindowsTool {
                 omitted on Windows; current_space_id is null. The Windows-only virtual_desktop \
                 record contains sampled desktop_id/on_current_desktop values with independent \
                 query errors. Unknown is not the current desktop. These read-only queries do \
-                not switch desktops or grant capture/input authority. A window of the shell has a \
-                kind: \"taskbar\" holds the visible icons of the notification area, and \
-                \"hidden_tray_icons\" is listed only while the list of the hidden icons is open.\n\n\
+                not switch desktops or grant capture/input authority. A window that is no \
+                application window has a kind: \"taskbar\" holds the visible icons of the \
+                notification area, \"hidden_tray_icons\" is the open list of the hidden icons, and \
+                \"menu\" is an open native menu.\n\n\
                 Inputs: pid (optional pid filter), app (app-name filter), on_screen_only (bool, \
                 default false). Filter with app or pid: an unfiltered call lists every window. \
                 The driver's own overlay is omitted.".into(),
@@ -63,10 +64,12 @@ impl Tool for ListWindowsTool {
         let (mut windows, kinds, pid_to_name, desktop_membership) =
             tokio::task::spawn_blocking(move || {
                 let mut wins = crate::win32::list_windows(filter_pid);
-                let shell = crate::win32::list_shell_windows(filter_pid);
+                let special = crate::win32::list_special_windows(filter_pid);
                 let kinds: std::collections::HashMap<u64, &str> =
-                    shell.iter().map(|(w, kind)| (w.hwnd, *kind)).collect();
-                wins.extend(shell.into_iter().map(|(window, _)| window));
+                    special.iter().map(|(w, kind)| (w.hwnd, *kind)).collect();
+                // Windows gives some of them a title, so the listing can have them already.
+                wins.retain(|window| !kinds.contains_key(&window.hwnd));
+                wins.extend(special.into_iter().map(|(window, _)| window));
                 let procs = crate::win32::list_processes();
                 let map: std::collections::HashMap<u32, String> =
                     procs.into_iter().map(|p| (p.pid, p.name)).collect();
