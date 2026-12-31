@@ -1,12 +1,16 @@
 {
  "tools": [
   {
-   "description": "List Windows apps — both currently running and installed-but-not-running — with per-app state flags:\n\n- running: is a process for this app live? (pid is 0 when false)\n- active: is it the system-frontmost app? (implies running)\n- kind: `\"desktop\"` for `.exe`-backed apps (resolved from Start-Menu shortcuts) or `\"uwp\"` for packaged store apps.\n- launch_path: what `launch_app` would consume.\n* desktop: full `.exe` commandline (path + any arguments preserved from the source `.lnk`; the exe is quoted when it contains whitespace).\n* uwp: `shell:appsFolder\\{PackageFamilyName}!{AppId}` where `{AppId}` falls back to `App` when the package manifest does not expose a specific Application.Id.\n- last_used: RFC3339 mtime of the launcher (`.lnk` for desktop, package install location for UWP), when readable.\n\nRunning apps are derived from visible top-level windows + the foreground pid (mirrors NSApplicationActivationPolicyRegular's intent: background services and console processes are excluded). Installed apps are merged from Start-Menu `.lnk` enumeration and the WinRT PackageManager — running processes whose executable matches a Start-Menu target, and running packaged apps whose package identity matches a `uwp` entry, are folded into a single entry with `running: true`.\n\nUse this for \"is X installed?\" as well as \"is X running?\". For per-window state — on-screen, minimized, window titles — call list_windows instead. For just opening an app — running or not — call launch_app({path: ...}) directly; list_apps is not a prerequisite.",
+   "description": "List Windows apps — both currently running and installed-but-not-running — with per-app state flags:\n\n- running: is a process for this app live? (pid is 0 when false)\n- active: is it the system-frontmost app? (implies running)\n- kind: `\"desktop\"` for `.exe`-backed apps (resolved from Start-Menu shortcuts) or `\"uwp\"` for packaged store apps.\n- launch_path: what `launch_app` would consume.\n* desktop: full `.exe` commandline (path + any arguments preserved from the source `.lnk`; the exe is quoted when it contains whitespace).\n* uwp: `shell:appsFolder\\{PackageFamilyName}!{AppId}` where `{AppId}` falls back to `App` when the package manifest does not expose a specific Application.Id.\n- last_used: RFC3339 mtime of the launcher (`.lnk` for desktop, package install location for UWP), when readable.\n\nRunning apps are derived from visible top-level windows + the foreground pid (mirrors NSApplicationActivationPolicyRegular's intent: background services and console processes are excluded). Installed apps are merged from Start-Menu `.lnk` enumeration and the WinRT PackageManager — running processes whose executable matches a Start-Menu target, and running packaged apps whose package identity matches a `uwp` entry, are folded into a single entry with `running: true`.\n\nUse this for \"is X installed?\" as well as \"is X running?\". For per-window state — on-screen, minimized, window titles — call list_windows instead. For just opening an app — running or not — call launch_app({path: ...}) directly; list_apps is not a prerequisite.\n\nThe default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "defaults_only": {
+      "description": "Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty.",
+      "type": "boolean"
+     },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
@@ -241,7 +245,7 @@
    "read_only": true
   },
   {
-   "description": "Launch a Windows app hidden — the driver never brings the target to the foreground, the target's window is launched with SW_SHOWNOACTIVATE so it does not steal focus from whatever is currently frontmost.\n\nProvide either `bundle_id` / `name` / `aumid` (resolved as below) or `path` (full path to an executable). If both `name` and `path` are given, `path` wins. `urls` opens each URL in the default browser without activating it.\n\nRouting order: explicit `aumid` (or a `bundle_id` containing `!`) activates the packaged app via `IApplicationActivationManager::ActivateApplication`, which captures the real packaged-process pid — required on Win11 for built-in apps like Notepad, Calculator, and Paint, which now ship as Microsoft Store packages where the legacy .exe in System32 is a ~7 KB stub that exits immediately. A plain `name` first attempts a `shell:AppsFolder` lookup; packaged matches use the activation manager while desktop registrations are launched through their shell parsing path. A miss falls back to ShellExecuteEx's PATH search.\n\nReturns the launched app's pid, name, active flag, AND a `windows` array — same per-window shape `list_windows` returns. When the launch settles but no window has materialized yet (transient; rare), `windows` comes back empty — call `list_windows(pid)` explicitly a moment later. `bundle_id` in the response is set to the AUMID actually used for packaged-app launches and `null` for ShellExecuteEx launches. When `ApplicationFrameHost.exe` owns a packaged app's frame, `pid` is that shared host (pass it with the window_id) and `app_pid` is the launched app's own process.\n\nWindows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via LaunchServices; Windows has no LaunchServices, so `path` is the canonical form). The macOS-specific `webkit_inspector_port`, `creates_new_application_instance`, and `additional_arguments` fields are accepted; `additional_arguments` is honored (forwarded as ShellExecuteEx parameters or as the AUMID activation arguments string). Packaged-app launches reuse an already-running instance by default when no `additional_arguments` or `urls` are supplied and honor `creates_new_application_instance: true` to force a new activation (while desktop ShellExecuteEx launches always create a new process). `webkit_inspector_port` currently no-ops on Windows.",
+   "description": "Launch a Windows app hidden — the driver never brings the target to the foreground, the target's window is launched with SW_SHOWNOACTIVATE so it does not steal focus from whatever is currently frontmost.\n\nProvide either `bundle_id` / `name` / `aumid` (resolved as below) or `path` (full path to an executable). If both `name` and `path` are given, `path` wins. `urls` opens each URL in the default browser without activating it. For HTTP(S) URLs alone the driver checks the OS association against exclusions before dispatch.\n\nRouting order: explicit `aumid` (or a `bundle_id` containing `!`) activates the packaged app via `IApplicationActivationManager::ActivateApplication`, which captures the real packaged-process pid — required on Win11 for built-in apps like Notepad, Calculator, and Paint, which now ship as Microsoft Store packages where the legacy .exe in System32 is a ~7 KB stub that exits immediately. A plain `name` first attempts a `shell:AppsFolder` lookup; packaged matches use the activation manager while desktop registrations are launched through their shell parsing path. A miss falls back to ShellExecuteEx's PATH search.\n\nReturns the launched app's pid, name, active flag, AND a `windows` array — same per-window shape `list_windows` returns. When the launch settles but no window has materialized yet (transient; rare), `windows` comes back empty — call `list_windows(pid)` explicitly a moment later. `bundle_id` in the response is set to the AUMID actually used for packaged-app launches and `null` for ShellExecuteEx launches. When `ApplicationFrameHost.exe` owns a packaged app's frame, `pid` is that shared host (pass it with the window_id) and `app_pid` is the launched app's own process.\n\nWindows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via LaunchServices; Windows has no LaunchServices, so `path` is the canonical form). The macOS-specific `webkit_inspector_port`, `creates_new_application_instance`, and `additional_arguments` fields are accepted; `additional_arguments` is honored (forwarded as ShellExecuteEx parameters or as the AUMID activation arguments string). Packaged-app launches reuse an already-running instance by default when no `additional_arguments` or `urls` are supplied and honor `creates_new_application_instance: true` to force a new activation (while desktop ShellExecuteEx launches always create a new process). `webkit_inspector_port` currently no-ops on Windows.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1424,6 +1428,77 @@
    "read_only": true
   },
   {
+   "description": "Inspect one native browser window through accessibility only. Private or unverified windows expose no tabs or page. URLs are HTTP(S) origins. No browser debugging session is needed.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "pid": {
+      "description": "Process ID of the application that owns this window.",
+      "maximum": 4294967295,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "window_id": {
+      "description": "Native window ID from list_windows for this process.",
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "pid",
+     "window_id"
+    ],
+    "type": "object"
+   },
+   "name": "browser_window_tabs",
+   "read_only": true
+  },
+  {
+   "description": "Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. Uses native accessibility and verifies selection. May activate the window.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "pid": {
+      "description": "Process ID of the application that owns this window.",
+      "maximum": 4294967295,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "tab_ref": {
+      "description": "Opaque native tab reference from browser_window_tabs in this session and window.",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+     },
+     "window_id": {
+      "description": "Native window ID from list_windows for this process.",
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "pid",
+     "window_id",
+     "tab_ref"
+    ],
+    "type": "object"
+   },
+   "name": "select_browser_tab",
+   "read_only": false
+  },
+  {
    "description": "Read the session lock state, or wait for a change with after and timeout_ms.",
    "destructive": false,
    "idempotent": true,
@@ -1815,7 +1890,7 @@
       "type": "integer"
      },
      "query": {
-      "description": "Filter accessible roles and names by case-insensitive text. Separate alternatives with |. Implies include_snapshot.",
+      "description": "Filter accessible roles, names and descriptions by case-insensitive text. Separate alternatives with |. Implies include_snapshot.",
       "maxLength": 256,
       "type": "string"
      },

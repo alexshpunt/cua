@@ -299,6 +299,12 @@ impl Os for Native {
     fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
         windows::frontmost().unwrap_or_default()
     }
+    fn browser_tabs(
+        &self,
+        query: &cua_driver_core::browser::tabs::BrowserQuery<'_>,
+    ) -> Result<cua_driver_core::browser::tabs::BrowserReport, Refusal> {
+        crate::ax::browser_tabs::inspect(query)
+    }
     fn frontmost_document(&self, pid: u32, window: u64) -> Option<String> {
         windows::document(pid.try_into().ok()?, window.try_into().ok()?)
     }
@@ -316,7 +322,12 @@ impl Os for Native {
         admit(LockScope::Capture, &self.lock_state(), None)
     }
     fn screen_locked(&self) -> bool {
-        crate::session::screen_locked_fresh()
+        // Route through the cache-first, event-driven `current_lock_state()`
+        // (zero IPC when warm unlocked or a lock/screen-saver signal is active,
+        // bounded single-flight probe on cold miss, fail-closed on `Locked` or
+        // `Unknown`) instead of an unbounded `CGSessionCopyCurrentDictionary`
+        // call on every partial accessibility walk.
+        crate::session::screen_locked_from_state(&self.lock_state())
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.captures)
@@ -418,6 +429,12 @@ impl Os for Native {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         foreground::acquire(front)
     }
+    fn launch_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::apps::defaults::fresh_candidates().into()
+    }
+    fn preferred_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::apps::defaults::candidates()
+    }
     fn applications(&self) -> AppList {
         crate::apps::list_all_apps()
             .into_iter()
@@ -457,5 +474,19 @@ pub(crate) mod testing {
         ToolResult::from(refusal)
             .structured_content
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn native_screen_locked_matches_fail_closed_lock_state_mapping() {
+        use super::{Native, State};
+        use cua_driver_core::os::Os;
+        use std::sync::Arc;
+
+        let native = Native {
+            state: Arc::new(State::new(false, false, None)),
+        };
+        let state = native.lock_state();
+        let locked = native.screen_locked();
+        assert_eq!(locked, crate::session::screen_locked_from_state(&state));
     }
 }

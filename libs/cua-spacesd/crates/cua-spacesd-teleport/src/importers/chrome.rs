@@ -20,13 +20,25 @@ use cua_teleport_bundle::local_storage::LOCAL_STORAGE_ENTRY;
 use cua_teleport_bundle::logins::LOGINS_ENTRY;
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::{tab_urls, write_entry};
+use super::{note_left_out, tab_urls, write_entry};
 use crate::host::{default_host, HostEffects};
 use crate::{ImportProvider, ImportRecord, Result};
 
 /// Part of the executable path of every process of the destination's Google
 /// Chrome (the main process and its helpers all live inside the bundle).
 const MACOS_EXECUTABLES: &str = "/Google Chrome.app/Contents/";
+
+/// What `ps` calls the browsers of [`LINUX_BROWSERS`]: the program their
+/// launchers start, which the kernel cuts to 15 bytes.
+const LINUX_EXECUTABLES: &[&str] = &["chrome", "chromium", "chromium-browse"];
+
+/// The PID of the browser that has the profiles in `user_data_dir` open.
+/// Chromium names it in a symlink there, as `<host name>-<pid>`. A browser that
+/// crashed leaves the link behind, so the PID says nothing on its own.
+fn profile_holder(user_data_dir: &Path) -> Option<u32> {
+    let holder = std::fs::read_link(user_data_dir.join("SingletonLock")).ok()?;
+    holder.to_str()?.rsplit_once('-')?.1.parse().ok()
+}
 
 /// Where, relative to the home, an import leaves a note that a signed-in
 /// browser is available, for agents and people to find.
@@ -126,8 +138,8 @@ struct Target {
 
 /// Writes localStorage items into `profile_dir`'s `Local State/leveldb`
 /// (`Local Storage/leveldb`), beside what the browser already holds. The
-/// destination browser is not running yet (the import launches it afterwards),
-/// so LevelDB's lock is free. A store this import creates is ledgered with its
+/// destination browser is not running (the import stopped it, and launches it
+/// afterwards), so LevelDB's lock is free. A store this import creates is ledgered with its
 /// files so a wipe removes it.
 pub(crate) fn write_local_storage(
     profile_dir: &Path,
@@ -258,24 +270,35 @@ impl ImportProvider for ChromeImporter {
         record: &mut ImportRecord,
     ) -> Result<LaunchSpec> {
         let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
-        // Stop a running Chrome BEFORE touching its profile (macOS). A Chrome
+        let target = self.target(platform);
+        // Stop a running Chrome BEFORE touching its profile. A Chrome
         // the user already opened in the Space (the usual case once it has been
         // "opened once") holds the Cookies database open, caches the Safe
         // Storage key it read at startup, and would keep serving its old
         // signed-out session: the launch below is `open -a`, which only focuses
         // an app that is already running. Quitting it makes the teleport land,
         // and the relaunch read the key this import installed.
-        if platform == Platform::MacOS {
-            super::terminate_running(&*self.host, dest_home, &|p| {
+        match platform {
+            Platform::MacOS => super::terminate_running(&*self.host, dest_home, &|p| {
                 p.executable.contains(MACOS_EXECUTABLES)
-            });
+            }),
+            // Only the one that has this profile open: test runners and agents
+            // start a `chrome` of their own, on profiles of their own.
+            Platform::Linux => {
+                if let Some(holder) = profile_holder(&dest_home.join(target.user_data_dir)) {
+                    super::terminate_running(&*self.host, dest_home, &|p| {
+                        p.pid == holder && LINUX_EXECUTABLES.contains(&p.executable)
+                    });
+                }
+            }
+            Platform::Windows => {}
         }
-        let target = self.target(platform);
         let mut source_profile: Option<String> = None;
         let mut tabs: Vec<String> = Vec::new();
         let mut cookies_entry: Option<Vec<u8>> = None;
         let mut local_storage_entry: Option<Vec<u8>> = None;
         let mut logins_entry: Option<Vec<u8>> = None;
+        let mut left_out = 0;
 
         while let Some(entry) = reader.next_entry()? {
             if entry.rel_path == TABS_JSON {
@@ -306,13 +329,15 @@ impl ImportProvider for ChromeImporter {
             }
             // One profile directory for the whole capture: the sender's
             // `Profile 1` and the cookies below all land in `Default`.
-            let (landed, profile) = land_path(&entry.rel_path, target.user_data_dir);
-            if source_profile.is_none() {
-                source_profile = profile.map(str::to_string);
-            }
-            let dest = dest_home.join(landed);
-            write_entry(&dest, &entry, record)?;
+            // What is not a session file of a profile lands nowhere.
+            let Some((landed, profile)) = land_path(&entry.rel_path, target.user_data_dir) else {
+                left_out += 1;
+                continue;
+            };
+            source_profile.get_or_insert_with(|| profile.to_string());
+            write_entry(&dest_home.join(landed), &entry, record)?;
         }
+        note_left_out(left_out, record);
 
         let user_data_dir = dest_home.join(target.user_data_dir);
         if let Some(bytes) = cookies_entry {
@@ -596,6 +621,42 @@ mod tests {
             LINUX_BROWSERS.iter().any(|b| b.program == launch),
             "{launch} is not in LINUX_BROWSERS"
         );
+    }
+
+    /// The Chromium that has the profile open is stopped before its stores are
+    /// replaced. One on another profile, as test runners start them, goes on, and
+    /// so does whatever has the PID of a browser that crashed.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_linux_browser_is_stopped_only_when_it_has_the_profile_open() {
+        use crate::importers::fixtures::{host_running, kills};
+        let running = ["chrome", "chromium", "vim"];
+        for (lock, stopped) in [
+            (Some("my-space-4002"), Some("4002")),
+            (Some("my-space-4003"), None),
+            (Some("my-space-4999"), None),
+            (Some("nonsense"), None),
+            (None, None),
+        ] {
+            let dest = tempfile::tempdir().unwrap();
+            let user_data = dest.path().join(".config/chromium");
+            std::fs::create_dir_all(&user_data).unwrap();
+            if let Some(lock) = lock {
+                std::os::unix::fs::symlink(lock, user_data.join("SingletonLock")).unwrap();
+            }
+            let host = host_running(&running);
+            ChromeImporter::new()
+                .with_program_probe(Arc::new(|p| p == "chromium"))
+                .with_host(host.clone())
+                .import_to(
+                    &mut Cursor::new(profile_bundle(b"[]")),
+                    dest.path(),
+                    Platform::Linux,
+                )
+                .unwrap();
+            let expected: Vec<_> = stopped.iter().map(|pid| ["-TERM", *pid]).collect();
+            assert_eq!(kills(&host), expected, "{lock:?}");
+        }
     }
 
     /// With neither browser installed the launch names Google Chrome, as before.

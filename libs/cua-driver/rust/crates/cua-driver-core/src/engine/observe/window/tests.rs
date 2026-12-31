@@ -24,6 +24,8 @@ use cua_driver_contract::{AgentOverlayCapture, Platform};
 use serde_json::{json, Value};
 use std::sync::{Barrier, Mutex};
 
+mod native_browser;
+
 const LINUX: char = 'l';
 const MACOS: char = 'm';
 const WINDOWS: char = 'w';
@@ -40,6 +42,7 @@ type Shot = Result<WindowShot, Refusal>;
 type CaptureRecordingHook = Arc<dyn Fn(&ShotRecorder) -> ShotRead + Send + Sync>;
 
 pub(crate) struct Desktop {
+    browser: Option<native_browser::Fixture>,
     pub generation: std::sync::atomic::AtomicU64,
     pub displays: Mutex<Display>,
     locked: bool,
@@ -65,6 +68,7 @@ pub(crate) struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
+            browser: None,
             generation: Default::default(),
             displays: Mutex::new(Display {
                 width: 8,
@@ -283,9 +287,30 @@ impl<const OS: char> Os for Fake<OS> {
         })
     }
     fn applications(&self) -> AppList {
-        unimplemented!()
+        assert!(self.0.browser.is_some(), "unexpected inventory read");
+        Vec::new()
     }
-    async fn launch(&self, _: Launch) -> Result<Launched, Refusal> {
+    fn browser_tabs(
+        &self,
+        query: &crate::browser::tabs::BrowserQuery<'_>,
+    ) -> Result<crate::browser::tabs::BrowserReport, Refusal> {
+        self.0.browser.as_ref().unwrap().inspect(query)
+    }
+    fn preferred_app_candidates(&self) -> Arc<[crate::default_apps::Candidate]> {
+        if let Some(browser) = &self.0.browser {
+            return browser.candidates();
+        }
+        use crate::default_apps::{Candidate, Category};
+        let mut private = Candidate::new("Private editor".into(), "org.example.Editor".into());
+        private.handlers.push(Category::Editor);
+        private.pids.push(4);
+        let public = Candidate::new("TextEdit".into(), "com.apple.TextEdit".into());
+        Arc::from([private, public])
+    }
+    async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
+        if let Some(browser) = &self.0.browser {
+            browser.record(launch);
+        }
         Ok(Launched {
             pid: Some(42),
             running: Some(true),
@@ -296,10 +321,12 @@ impl<const OS: char> Os for Fake<OS> {
         unimplemented!()
     }
     fn window_owner(&self, id: u64) -> Option<u32> {
-        (id == 9).then_some(4)
+        (id == 9 || self.0.browser.is_some() && id == 10).then_some(4)
     }
     fn app_identifiers(&self, pid: u32, _: Option<u64>) -> Vec<String> {
-        if pid == 4 {
+        if pid == 4 && self.0.browser.is_some() {
+            vec!["net.imput.helium".into()]
+        } else if pid == 4 {
             vec!["org.keepassxc.KeePassXC".into()]
         } else {
             Vec::new()
@@ -1691,6 +1718,7 @@ mod exclusion {
         let mut driver = Driver::new(os.clone(), restrictions);
         for op in [
             Operation::Desktop,
+            Operation::ListApps,
             Operation::Window,
             Operation::Click,
             Operation::TypeText,
@@ -1749,6 +1777,44 @@ mod exclusion {
     }
 
     #[tokio::test]
+    async fn default_apps_checks_live_aliases_and_never_reads_the_full_inventory() {
+        let os = Fixture::default();
+        let unrestricted = session(&os, Restrictions::default());
+        let app = unrestricted.default_apps().await.unwrap().editor.unwrap();
+        assert_eq!(app.source, crate::PreferredAppSource::OsDefault);
+        assert_eq!(app.name, "Private editor");
+        for rule in [
+            "password_managers: true",
+            "exclude_bundle_ids: [org.example.Editor]",
+            "exclude_bundle_ids: [org.keepassxc]",
+            "exclude_pids: [4]",
+        ] {
+            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
+            let restricted = session(&os, restrictions);
+            let defaults = restricted.default_apps().await.unwrap();
+            if rule.starts_with("exclude_pids") {
+                // Installed entries have no PID with which to prove admission.
+                assert!(defaults.editor.is_none());
+            } else {
+                assert_eq!(defaults.editor.as_ref().unwrap().name, "TextEdit");
+            }
+            let reply = call(&restricted, "list_apps", json!({"defaults_only":true})).await;
+            assert!(!serde_json::to_string(&reply)
+                .unwrap()
+                .contains("Private editor"));
+            assert_eq!(
+                reply.structured_content.unwrap(),
+                json!({
+                    "apps":[], "processes":[], "default_apps":defaults
+                })
+            );
+        }
+        let denied = session(&os, Restrictions::parse("default_decision: deny").unwrap());
+        assert!(denied.default_apps().await.is_err());
+        untouched(&os);
+    }
+
+    #[tokio::test]
     async fn protected_context_redacts_both_projections_and_never_walks_or_sends() {
         for rule in [
             "password_managers: true",
@@ -1802,6 +1868,7 @@ mod exclusion {
             } else {
                 std::fs::remove_file(&file).unwrap();
             }
+            assert!(session.default_apps().await.is_err());
             refused(
                 &session,
                 "get_desktop_state",

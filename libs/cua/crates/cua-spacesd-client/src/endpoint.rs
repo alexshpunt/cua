@@ -65,25 +65,30 @@ impl Endpoint {
             format!("http://{input}")
         };
         let mut url = Url::parse(&with_scheme)
-            .map_err(|e| Error::InvalidEndpoint(format!("{input}: {e}")))?;
-        match url.scheme() {
-            "http" | "https" => {}
-            "grpc" | "h2c" => {
-                url = Url::parse(&with_scheme.replacen(url.scheme(), "http", 1))
-                    .map_err(|e| Error::InvalidEndpoint(format!("{input}: {e}")))?;
-            }
-            "grpcs" => {
-                url = Url::parse(&with_scheme.replacen("grpcs", "https", 1))
-                    .map_err(|e| Error::InvalidEndpoint(format!("{input}: {e}")))?;
-            }
+            .map_err(|e| Error::InvalidEndpoint(format!("{}: {e}", shown(input))))?;
+        let http = match url.scheme() {
+            "http" | "https" => None,
+            "grpc" | "h2c" => Some("http"),
+            "grpcs" => Some("https"),
             other => {
                 return Err(Error::InvalidEndpoint(format!(
-                    "{input}: unsupported scheme {other:?} (use http or https)"
+                    "{}: unsupported scheme {other:?} (use http or https)",
+                    shown(input)
                 )));
             }
+        };
+        if let Some(http) = http {
+            // Everything before the separator is the scheme, however it was
+            // spelled (`GRPCS`): one left in place would connect without TLS.
+            let rest = with_scheme.split_once("://").map_or("", |(_, rest)| rest);
+            url = Url::parse(&format!("{http}://{rest}"))
+                .map_err(|e| Error::InvalidEndpoint(format!("{}: {e}", shown(input))))?;
         }
         if url.host_str().is_none_or(str::is_empty) {
-            return Err(Error::InvalidEndpoint(format!("{input}: missing host")));
+            return Err(Error::InvalidEndpoint(format!(
+                "{}: missing host",
+                shown(input)
+            )));
         }
         // `h:80` parses as `http://h`, without a port: https, whose own port
         // is another, tells it from a bare `h`.
@@ -93,6 +98,10 @@ impl Endpoint {
         {
             let _ = url.set_port(Some(SPACESD_DEFAULT_PORT));
         }
+        // Credentials are never sent from the URL (they go in a header), and
+        // the base is shown in errors and logs.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
         url.set_query(None);
         url.set_fragment(None);
         let trimmed = url.path().trim_end_matches('/').to_string();
@@ -127,6 +136,11 @@ impl Endpoint {
     /// Host name or address.
     pub fn host(&self) -> &str {
         self.base.host_str().unwrap_or_default()
+    }
+
+    /// [`Self::host`] as TLS names it: an IPv6 address without its brackets.
+    pub(crate) fn server_name(&self) -> &str {
+        self.host().trim_matches(['[', ']'])
     }
 
     /// Port (explicit or scheme default).
@@ -190,6 +204,16 @@ impl Endpoint {
             http
         }
     }
+}
+
+/// `input` for an error text, without what may be a secret in it: the query,
+/// the fragment, and all of the address when it may name a user.
+fn shown(input: &str) -> String {
+    if input.contains('@') {
+        return "<address with credentials>".into();
+    }
+    let end = input.find(['?', '#']).unwrap_or(input.len());
+    input[..end].to_string()
 }
 
 /// Whether a path segment is, or once decoded contains, `.` or `..`.
@@ -321,8 +345,58 @@ mod tests {
     }
 
     #[test]
+    fn a_grpc_scheme_keeps_its_security_however_it_is_spelled() {
+        for (input, url) in [
+            (
+                "grpcs://env.example.com:8443/p",
+                "https://env.example.com:8443/p",
+            ),
+            (
+                "GRPCS://env.example.com:8443/p",
+                "https://env.example.com:8443/p",
+            ),
+            ("Grpcs://grpcs.example.com", "https://grpcs.example.com/"),
+            ("gr\tpcs://env.example.com", "https://env.example.com/"),
+            (
+                "GRPC://grpc.example.com:50051",
+                "http://grpc.example.com:50051/",
+            ),
+            (
+                "H2C://h2c.example.com:50051",
+                "http://h2c.example.com:50051/",
+            ),
+        ] {
+            let e = Endpoint::parse(input).unwrap();
+            assert_eq!(e.base_url().as_str(), url, "{input:?}");
+            assert_eq!(e.is_tls(), url.starts_with("https"), "{input:?}");
+        }
+    }
+
+    #[test]
     fn ipv6_bare() {
         let e = Endpoint::parse("[::1]:5000").unwrap();
         assert_eq!(e.origin(), "http://[::1]:5000");
+    }
+
+    #[test]
+    fn credentials_in_a_url_are_never_kept_or_shown() {
+        let e = Endpoint::parse("https://user:hunter2@env.example.com/p?token=hunter2").unwrap();
+        assert_eq!(e.base_url().as_str(), "https://env.example.com/p");
+        assert_eq!(e.http_url("/x"), "https://env.example.com/p/x");
+        assert!(!format!("{e:?} {e} {}", e.origin()).contains("hunter2"));
+        for input in [
+            "ftp://user:hunter2@env.example.com",
+            "ftp://env.example.com/?token=hunter2",
+            "https://user:hunter2@env.example.com:99999",
+            "https://user:hunt/er2@env example.com",
+            "https://env example.com/?token=a@hunter2",
+            "env.example.com:99999/#hunter2",
+        ] {
+            let e = Endpoint::parse(input).unwrap_err().to_string();
+            assert!(!e.contains("hunt"), "{e}");
+        }
+        // What is no secret still says which address it was.
+        let e = Endpoint::parse("ftp://env.example.com/a").unwrap_err();
+        assert!(e.to_string().contains("ftp://env.example.com/a"), "{e}");
     }
 }

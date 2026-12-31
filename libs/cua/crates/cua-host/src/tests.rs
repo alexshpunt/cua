@@ -281,6 +281,76 @@ async fn direct_setup_serves_with_a_local_token_and_stop_stops_the_service() {
     assert!(!host.paths().dir.exists());
 }
 
+/// A direct host, set up and then stopped by its owner.
+async fn stopped_direct_host(f: &Fixture) -> Host {
+    let host = f.host();
+    let mut opts = SetupOptions::direct("10.1.2.3:3211".parse().unwrap());
+    opts.driver_bin = Some(f.driver.clone());
+    host.setup(opts, &NoAccount).await.unwrap();
+    host.stop_sharing().await.unwrap();
+    f.manager.calls.lock().unwrap().clear();
+    host
+}
+
+/// In direct mode only the service being down keeps clients out, and an
+/// installed service starts again at the next login: a stop takes it out,
+/// and starting puts it back.
+#[tokio::test]
+async fn a_stopped_direct_host_does_not_come_back_at_login() {
+    let f = fixture();
+    let host = stopped_direct_host(&f).await;
+    let state = f.manager.state();
+    assert!(!state.installed && !state.running, "{state:?}");
+    // Stopping again does not ask the runner to stop what is gone, which
+    // systemd and Windows answer with an error.
+    host.stop_sharing().await.unwrap();
+    let calls = f.manager.calls.lock().unwrap().clone();
+    assert!(!calls.contains(&"stop".to_string()), "{calls:?}");
+
+    let started = host.start_sharing().await.unwrap();
+    assert!(started.sharing && started.service.installed && started.service.running);
+}
+
+/// Changing a setting of a stopped direct host does not install its
+/// service; starting it runs it with the new settings.
+#[tokio::test]
+async fn a_settings_change_leaves_a_stopped_direct_host_uninstalled() {
+    let f = fixture();
+    let host = stopped_direct_host(&f).await;
+    let change = HostSettingsChange {
+        provide_spaces: Some(true),
+        ..Default::default()
+    };
+    let status = host.configure(change).await.unwrap();
+    assert!(!status.sharing);
+    assert!(!f.manager.state().installed);
+
+    host.start_sharing().await.unwrap();
+    let spec = f.manager.spec.lock().unwrap().clone().unwrap();
+    assert!(spec.args.iter().any(|a| a == "--direct-host-policy"));
+}
+
+/// Moving the service off an old name (every app update checks) does not
+/// share a direct host its owner stopped, and takes out a service that a
+/// stop by an older build left installed.
+#[tokio::test]
+async fn an_old_service_name_does_not_restart_a_stopped_direct_host() {
+    let f = fixture();
+    let host = stopped_direct_host(&f).await;
+    *f.manager.legacy_names.lock().unwrap() = vec!["cua-spacesd-host-e9140ee2".into()];
+    host.migrate_service_names().unwrap();
+    let state = f.manager.state();
+    assert!(!state.installed && !state.running, "{state:?}");
+
+    // As an older build left it, started again by a login.
+    let spec = host.service_spec(&host.config().unwrap().unwrap());
+    f.manager.install(&spec).unwrap();
+    f.manager.start().unwrap();
+    host.migrate_service_names().unwrap();
+    let state = f.manager.state();
+    assert!(!state.installed && !state.running, "{state:?}");
+}
+
 #[tokio::test]
 async fn relay_usage_is_none_where_the_relay_does_not_meter() {
     let relay = FakeRelay::start().await;
@@ -1405,6 +1475,45 @@ async fn sign_in_as_another_account_replaces_the_key_of_the_previous_one() {
     assert!(as_b.session().await.is_ok());
 }
 
+/// A computer whose key was revoked gets a new one on signing in, listed
+/// under the computer's name and not as "Unnamed device".
+#[tokio::test]
+async fn a_sign_in_names_the_new_key_of_a_revoked_device() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", Some("ada@example.com"));
+    relay.require_devices(true);
+    relay.fresh_sign_in("user-1");
+    let (laptop, _) = device(&relay, "acct", "laptop");
+    laptop.enroll().await.unwrap();
+
+    let mac = on_machine(&relay, Arc::new(MemoryKeySlot::default()), "Mac", "mac-1");
+    let old = mac.enroll().await.unwrap().device.id;
+    laptop.revoke(&old).await.unwrap();
+    let r = mac.enroll_after_sign_in().await.unwrap();
+    assert_ne!(r.device.id, old);
+    assert_eq!(r.device.name, "Mac");
+}
+
+/// A key whose first registration never reached the relay (offline, say) has
+/// no name there to keep.
+#[tokio::test]
+async fn a_sign_in_names_a_key_the_relay_never_saw() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", Some("ada@example.com"));
+    relay.require_devices(true);
+    relay.fresh_sign_in("user-1");
+    let slot = Arc::new(MemoryKeySlot::default());
+    let (_, pkcs8) = crate::device::DeviceKey::generate().unwrap();
+    slot.save(&pkcs8).unwrap();
+    let mini = on_machine(&relay, slot, "Mini", "mac-2");
+    let r = mini.enroll_after_sign_in().await.unwrap();
+    assert_eq!(r.device.name, "Mini");
+    // A name the owner gave it stays.
+    mini.rename(&r.device.id, "Studio").await.unwrap();
+    let r = mini.enroll_after_sign_in().await.unwrap();
+    assert_eq!(r.device.name, "Studio");
+}
+
 /// An account token that changes while the process lives (the daemon's
 /// session, read per call).
 struct SwitchableToken(std::sync::Mutex<String>);
@@ -1790,7 +1899,10 @@ async fn start_sharing_direct_stops_service_when_confirm_running_fails() {
     scripted.fail_next_start_after(0);
     let err = host.start_sharing().await.unwrap_err();
     assert!(err.to_string().contains("did not start"), "{err}");
-    assert_eq!(*f.manager.calls.lock().unwrap(), vec!["start", "stop"]);
+    assert_eq!(
+        *f.manager.calls.lock().unwrap(),
+        vec!["install", "start", "stop", "uninstall"]
+    );
     assert!(!host.config().unwrap().unwrap().sharing);
     assert!(!host.status().await.unwrap().service.running);
 }
@@ -3267,10 +3379,13 @@ async fn a_refused_computer_token_falls_back_to_the_owner_on_remove() {
     // The owner finishes it.
     let tokens = StaticToken("acct".into());
     let left = host
-        .finish_removals(Some(&RemovalAccount {
-            tokens: &tokens,
-            device_session: None,
-        }))
+        .finish_removals(Some((
+            &relay.url,
+            &RemovalAccount {
+                tokens: &tokens,
+                device_session: None,
+            },
+        )))
         .await;
     assert!(left.is_empty(), "{left:?}");
     assert!(relay.machine(&id).is_none());
@@ -3685,4 +3800,307 @@ async fn damaged_registration_records_are_not_taken_for_none() {
     assert!(e.to_string().contains("pending-removals.json"), "{e}");
     assert_eq!(std::fs::read_to_string(&pending).unwrap(), damaged);
     assert!(host.config().unwrap().is_some(), "nothing was removed");
+}
+
+/// Setting this computer up on another relay takes it off the first one.
+/// The new relay never sees a token that is good on the old one.
+#[tokio::test]
+async fn moving_to_another_relay_leaves_the_first_and_keeps_its_tokens_from_it() {
+    let (a, b) = (FakeRelay::start().await, FakeRelay::start().await);
+    for relay in [&a, &b] {
+        relay.add_account(&jwt("user-1"), "user-1", Some("ada@example.com"));
+        relay.add_account(&jwt("user-2"), "user-2", Some("bob@example.com"));
+    }
+    let f = fixture();
+    let host = f.host();
+    // Two accounts have used this computer on relay A.
+    let first = host
+        .setup(f.relay_opts(&a.url), &StaticToken(jwt("user-1")))
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    let second = host
+        .resume_or_switch_account("user-2", &StaticToken(jwt("user-2")))
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    assert!(a.machine(&first).is_some() && a.machine(&second).is_some());
+
+    // Relay A fails both deletes, then one of the two when setup reads the
+    // status, which tries again: that registration is not forgotten.
+    a.fail_deletes(&[503, 503, 503]);
+    host.setup(f.relay_opts(&b.url), &StaticToken(jwt("user-2")))
+        .await
+        .unwrap();
+    assert_eq!(b.register_proofs(), vec![None], "relay B got A's token");
+    let waiting = host.pending_removals();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].0, a.url.trim_end_matches('/'));
+    host.finish_removals(None).await;
+    assert!(a.machine(&first).is_none(), "still listed on relay A");
+    assert!(a.machine(&second).is_none(), "still listed on relay A");
+
+    // Another sign-in shows relay B none of the tokens kept from relay A.
+    host.resume_or_switch_account("user-1", &StaticToken(jwt("user-1")))
+        .await
+        .unwrap();
+    assert_eq!(b.register_proofs(), vec![None, None]);
+
+    // The same relay, written in another way, is not a move.
+    let id = host.config().unwrap().unwrap().machine_id.unwrap();
+    let token = b.machine_token(&id).unwrap();
+    host.setup(
+        f.relay_opts(&format!("{}/", b.url)),
+        &StaticToken(jwt("user-1")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.register_proofs().pop().unwrap(),
+        Some(format!("Bearer {token}"))
+    );
+    assert!(b.machine(&id).is_some());
+    assert!(host.pending_removals().is_empty());
+}
+
+/// Turning access off with the account signed in sends that account's token
+/// to the relay this computer is on, never to one it left earlier that still
+/// has a removal waiting and refuses the computer's own token.
+#[tokio::test]
+async fn removing_never_shows_the_account_to_a_relay_the_computer_left() {
+    let (a, b) = (FakeRelay::start().await, FakeRelay::start().await);
+    a.add_account("acct-a", "user-1", None);
+    b.add_account("acct-b", "user-1", None);
+    // Relay A would act on relay B's token, so a leak shows as a deletion.
+    a.add_account("acct-b", "user-1", None);
+    let f = fixture();
+    let host = f.host();
+    let id = host
+        .setup(f.relay_opts(&a.url), &StaticToken("acct-a".into()))
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    // Missed by the move, and by the status that ends the setup.
+    a.fail_deletes(&[503, 503]);
+    host.setup(f.relay_opts(&b.url), &StaticToken("acct-b".into()))
+        .await
+        .unwrap();
+    let waiting = vec![(a.url.clone(), id.clone())];
+    assert_eq!(host.pending_removals(), waiting);
+
+    a.fail_deletes(&[401]);
+    let tokens = StaticToken("acct-b".into());
+    host.remove_with_account(&RemovalAccount {
+        tokens: &tokens,
+        device_session: None,
+    })
+    .await
+    .unwrap();
+    assert!(b.machine(&id).is_none(), "still listed on relay B");
+    assert!(
+        a.machine(&id).is_some(),
+        "relay A was sent the account token for relay B"
+    );
+    // Still remembered, and finished with the computer's own token.
+    assert_eq!(host.pending_removals(), waiting);
+    assert!(host.finish_removals(None).await.is_empty());
+    assert!(a.machine(&id).is_none());
+}
+
+/// A move whose later steps fail is finished by the next setup, with no
+/// token of the first relay lost or shown to the second.
+#[tokio::test]
+async fn a_move_to_another_relay_that_fails_half_way_can_be_run_again() {
+    let (a, b) = (FakeRelay::start().await, FakeRelay::start().await);
+    for relay in [&a, &b] {
+        relay.add_account("acct", "user-1", None);
+    }
+    let f = fixture();
+    let host = f.host();
+    let acct = StaticToken("acct".into());
+    let id = host
+        .setup(f.relay_opts(&a.url), &acct)
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    a.fail_deletes(&[503]);
+    *f.manager.fail_start.lock().unwrap() = true;
+    assert!(host.setup(f.relay_opts(&b.url), &acct).await.is_err());
+    *f.manager.fail_start.lock().unwrap() = false;
+    let token = b.machine_token(&id).unwrap();
+    host.setup(f.relay_opts(&b.url), &acct).await.unwrap();
+    assert_eq!(
+        b.register_proofs(),
+        vec![None, Some(format!("Bearer {token}"))]
+    );
+    assert!(a.machine(&id).is_none(), "still listed on relay A");
+    assert!(b.machine(&id).is_some());
+}
+
+/// Direct mode is on no relay: the computer does not stay listed, offline,
+/// on the one it was on.
+#[tokio::test]
+async fn direct_mode_takes_the_computer_off_its_relay() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", None);
+    let f = fixture();
+    let host = f.host();
+    let id = host
+        .setup(f.relay_opts(&relay.url), &StaticToken("acct".into()))
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    let mut direct = SetupOptions::direct("10.1.2.3:3211".parse().unwrap());
+    direct.driver_bin = Some(f.driver.clone());
+    direct.provide_spaces = Some(false);
+    host.setup(direct, &NoAccount).await.unwrap();
+    assert!(relay.machine(&id).is_none(), "still listed on the relay");
+    assert!(!host.paths().machine_token().exists());
+    assert!(host.pending_removals().is_empty());
+}
+
+/// A machine id or env token that is there but can't be read (a setup once
+/// run as root) is reported, not replaced: a new id is another computer, and
+/// a new token cuts off everyone who has the old one.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_identity_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", None);
+    let f = fixture();
+    let host = f.host();
+    host.setup(f.relay_opts(&relay.url), &StaticToken("acct".into()))
+        .await
+        .unwrap();
+    let mode = |p: &Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    for file in [host.paths().machine_id.clone(), host.paths().env_token()] {
+        let before = std::fs::read_to_string(&file).unwrap();
+        mode(&file, 0o000);
+        if std::fs::read(&file).is_ok() {
+            return; // root reads everything
+        }
+        let e = host
+            .setup(f.relay_opts(&relay.url), &StaticToken("acct".into()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&file.display().to_string()), "{e}");
+        mode(&file, 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+}
+
+/// The app, its daemon and the CLI change the policy at the same time: none
+/// of them undoes what another saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_changes_made_at_once_are_all_kept() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", None);
+    let f = fixture();
+    f.host()
+        .setup(f.relay_opts(&relay.url), &StaticToken("acct".into()))
+        .await
+        .unwrap();
+    for round in 0..20u32 {
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                start.wait();
+                for i in 0..5 {
+                    let allow = [format!("friend-{round}-{i}@example.com")];
+                    f.host().sync_policy_shares(&allow, &allow).unwrap();
+                }
+            });
+            s.spawn(|| {
+                start.wait();
+                for i in 0..5 {
+                    let edge = (format!("wss://edge-{round}-{i}.example.com"), "t".into());
+                    f.host().set_share_edges(&[edge]).unwrap();
+                }
+            });
+            let (host, start) = (f.host(), &start);
+            let on = tokio::runtime::Handle::current();
+            s.spawn(move || {
+                start.wait();
+                let change = HostSettingsChange {
+                    max_spaces: Some(100 + round),
+                    ..Default::default()
+                };
+                on.block_on(host.configure(change)).unwrap();
+            });
+        });
+        let p = f.host().policy().unwrap().unwrap();
+        assert_eq!(p.allow, [format!("friend-{round}-4@example.com")]);
+        assert_eq!(p.viewers, p.allow);
+        assert_eq!(p.edges.len(), 1);
+        assert_eq!(p.edges[0].url, format!("wss://edge-{round}-4.example.com"));
+        assert_eq!(p.max_spaces, 100 + round);
+    }
+}
+
+/// "Stop sharing" pressed while a rename waits for the relay stays: the
+/// rename saves the name, not the settings it read before.
+#[tokio::test]
+async fn a_rename_does_not_undo_a_stop_made_meanwhile() {
+    let f = fixture();
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", None);
+    let host = f.host();
+    host.setup(f.relay_opts(&relay.url), &StaticToken("acct".into()))
+        .await
+        .unwrap();
+
+    /// The account's token comes after the owner stopped sharing.
+    struct StopsFirst(Host);
+    #[async_trait::async_trait]
+    impl AccountTokens for StopsFirst {
+        async fn access_token(&self) -> Result<String> {
+            self.0.stop_sharing().await?;
+            Ok("acct".into())
+        }
+    }
+    host.update(Some("studio".into()), None, &StopsFirst(f.host()))
+        .await
+        .unwrap();
+    let config = host.config().unwrap().unwrap();
+    assert_eq!(config.name, "studio");
+    assert!(!config.sharing, "the rename turned sharing back on");
+}
+
+/// Waiting for a computer to use a pairing code (up to half an hour) goes on
+/// when the relay is away for a moment.
+#[tokio::test]
+async fn the_wait_for_a_paired_computer_outlives_a_relay_deploy() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", None);
+    let client = RelayClient::new(&relay.url).unwrap();
+    let code = client
+        .create_pairing_code("acct", &PairingCodeRequest::default())
+        .await
+        .unwrap();
+    client.revoke_pairing_code("acct", &code.id).await.unwrap();
+    relay.fail_reads(&[503, 502]);
+    let api = crate::spaces_api::SpacesApiClient::new(&relay.url).unwrap();
+    let e = client
+        .add_paired_machine_to_team(
+            &api,
+            "acct",
+            &code.id,
+            "org-1",
+            u64::MAX,
+            std::time::Duration::from_millis(5),
+            |_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("was revoked"), "{e}");
 }

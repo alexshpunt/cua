@@ -47,6 +47,7 @@ use cua_driver_core::{
     walk_budget::RowBudget,
 };
 
+pub(crate) mod browser_tabs;
 pub mod hit;
 pub(crate) mod hit_test;
 
@@ -1522,6 +1523,20 @@ async fn resolve_app_for_pid<'a>(
     pid: u32,
     xid: u64,
 ) -> Result<Option<ResolvedApp<'a>>> {
+    resolve_application(conn, pid, xid, PidMatch::OrProcessName).await
+}
+
+enum PidMatch {
+    Exact,
+    OrProcessName,
+}
+
+async fn resolve_application<'a>(
+    conn: &'a AccessibilityConnection,
+    pid: u32,
+    xid: u64,
+    pid_match: PidMatch,
+) -> Result<Option<ResolvedApp<'a>>> {
     let zconn = conn.connection();
     // Every AT-SPI round-trip below can block on an app whose main loop isn't
     // servicing D-Bus — most commonly one holding a modal grab (an "Add/Edit/
@@ -1632,6 +1647,7 @@ async fn resolve_app_for_pid<'a>(
     }
     match selection.into_selected() {
         Ok(Some(app)) => Ok(Some(app)),
+        Ok(None) if matches!(pid_match, PidMatch::Exact) => Ok(None),
         Ok(None) => {
             dlog!("no application accessible matched pid {pid} by exact pid; trying WM_CLASS/process-name fallback");
             // Exact-pid match failed. Fall back to matching by process
@@ -8939,6 +8955,29 @@ pub fn element_showing_ref(object_ref: &ObjectRef) -> Result<bool> {
             }
         },
         || Err(anyhow!("element_showing (cached element) timed out")),
+    )
+}
+
+/// A snapshot-cached element as a control of a security prompt, read now.
+pub fn prompt_control_ref(
+    object_ref: &ObjectRef,
+) -> Result<cua_driver_core::security_prompt::PromptControl> {
+    bounded_for(
+        REF_ACTION_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
+            match call(acc.name()).await {
+                Some(Ok(name)) => Ok(cua_driver_core::security_prompt::PromptControl {
+                    is_button: matches!(role.as_str(), "push button" | "button"),
+                    closes_window: false,
+                    label: Some(name),
+                }),
+                Some(Err(error)) => Err(anyhow!("the element's name is unavailable: {error}")),
+                None => Err(anyhow!("cached element did not answer in time")),
+            }
+        },
+        || Err(anyhow!("prompt_control (cached element) timed out")),
     )
 }
 

@@ -377,6 +377,77 @@ async fn a_guest_does_not_size_the_buffers_here() {
 }
 
 #[tokio::test]
+async fn what_a_guest_says_about_itself_cannot_drive_the_terminal() {
+    const EVIL: &str = "no\u{1b}]52;c;cm0=\u{7}";
+    fn shows_no_controls(e: &Error) {
+        let shown = e.to_string();
+        assert!(shown.contains("no\u{fffd}]52"), "{shown:?}");
+        assert!(!shown.contains(char::is_control), "{shown:?}");
+    }
+    let as_user = || DownloadOptions {
+        run_as: Some("ada".into()),
+        ..Default::default()
+    };
+    for (limitation, version) in [(Some(EVIL), ""), (None, EVIL)] {
+        let env = guest(
+            move |method, _| match method {
+                "Health" => answer(&pb::HealthResponse {
+                    components: vec![pb::ComponentHealth {
+                        name: cua_spacesd_client::DESKTOP_COMPONENT.into(),
+                        detail: EVIL.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                _ => answer(&pb::GetCapabilitiesResponse {
+                    version: version.into(),
+                    features: limitation
+                        .map(|l| pb::Feature {
+                            name: cua_spacesd_client::RUN_AS_FEATURE.into(),
+                            limitation: l.into(),
+                            ..Default::default()
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                }),
+            },
+            same,
+        )
+        .await;
+        let mut sink = Vec::new();
+        shows_no_controls(&error(env.download_with("/x", as_user(), &mut sink)).await);
+        shows_no_controls(&error(env.wait_desktop_ready(Duration::ZERO)).await);
+        if limitation.is_none() {
+            shows_no_controls(&error(env.forward_tcp(ForwardOptions::new(80))).await);
+        }
+    }
+}
+
+/// The token never leaves in the clear for an address that asks for TLS.
+#[tokio::test]
+async fn a_tls_scheme_in_capitals_is_still_tls() {
+    use tokio::io::AsyncReadExt as _;
+    for transport in [TransportPreference::Native, TransportPreference::GrpcWeb] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("GRPCS://{}", listener.local_addr().unwrap());
+        let options = ConnectOptions::parse(&url)
+            .unwrap()
+            .transport(transport)
+            .probe(false)
+            .token("s3cret");
+        let env = SpacesdClient::connect(options).await.unwrap();
+        let call = tokio::spawn(async move { env.system().health(pb::HealthRequest {}).await });
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut first = [0u8; 1];
+        tcp.read_exact(&mut first).await.unwrap();
+        // A TLS handshake record, not `P` of a preface or a `POST`.
+        assert_eq!(first, [0x16], "{transport:?}");
+        call.abort();
+    }
+}
+
+#[tokio::test]
 async fn a_forward_that_expires_past_the_clock_is_no_panic() {
     let env = guest(
         |method, _| match method {
@@ -575,6 +646,169 @@ async fn a_download_that_stands_still_gives_up() {
     assert!(e.is_retryable(), "{e:?}");
 }
 
+/// The guest's file as each request finds it: its size and when it was
+/// written.
+fn file(size: u64, written: i64) -> Read {
+    Read::Entry(pb::EntryInfo {
+        path: "/x".into(),
+        size,
+        modified_at: Some(pbjson_types::Timestamp {
+            seconds: written,
+            nanos: 0,
+        }),
+        ..Default::default()
+    })
+}
+
+/// A download is cut after `1234`; when it goes on, the path holds what
+/// `then` says.
+async fn cut_then(then: Read, rest: &'static [u8]) -> SpacesdClient {
+    guest(
+        move |_, body| {
+            let r: pb::ReadFileRequest = prost::Message::decode(body).unwrap();
+            if r.offset == 0 {
+                return Answer {
+                    messages: vec![read(file(8, 1)), chunk(0, b"1234")],
+                    again: 0,
+                    then: Then::Fail(tonic::Status::unavailable("cut")),
+                };
+            }
+            let mut messages = vec![read(then.clone())];
+            if !rest.is_empty() {
+                messages.push(chunk(r.offset, rest));
+            }
+            messages.push(read(Read::End(pb::ReadFileEnd::default())));
+            Answer {
+                messages,
+                again: 0,
+                then: Then::End,
+            }
+        },
+        same,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_download_never_joins_two_versions_of_a_file() {
+    // Replaced by other bytes of the same length, and cut short.
+    for (now, rest) in [
+        (file(8, 2), &b"WXYZ"[..]),
+        (file(4, 2), b""),
+        (file(0, 2), b""),
+    ] {
+        let e = error(cut_then(now, rest).await.download("/x")).await;
+        is_protocol(&e);
+        assert!(e.to_string().contains("/x changed"), "{e}");
+    }
+    // The same file, and one that grew at its end.
+    for now in [file(8, 1), file(9, 2)] {
+        let got = cut_then(now, b"5678").await.download("/x").await.unwrap();
+        assert_eq!(&got[..], b"12345678");
+    }
+}
+
+/// A guest's file that uploads append to as they arrive, as cua-spacesd does.
+#[derive(Default)]
+struct Appended {
+    file: Vec<u8>,
+    /// The uploads begun, and how much of each arrived.
+    uploads: std::collections::BTreeMap<String, u64>,
+    begun: Vec<String>,
+}
+
+/// A guest that takes the first chunk of an append and loses the answer; with
+/// `restart` it also forgets the upload. A `WriteFile` stream breaks after
+/// four bytes.
+async fn appending(restart: bool) -> (SpacesdClient, Arc<std::sync::Mutex<Appended>>) {
+    let state = Arc::new(std::sync::Mutex::new(Appended::default()));
+    let (guests, lost) = (state.clone(), std::sync::atomic::AtomicBool::new(false));
+    let env = guest(
+        move |method, body| {
+            let mut s = guests.lock().unwrap();
+            match method {
+                "WriteFile" => {
+                    s.file.extend_from_slice(b"1234");
+                    fail(tonic::Status::unavailable("cut"))
+                }
+                "BeginUpload" => {
+                    let r: pb::BeginUploadRequest = prost::Message::decode(body).unwrap();
+                    s.begun.push(r.upload_id.clone());
+                    answer(&pb::BeginUploadResponse {
+                        received_bytes: *s.uploads.entry(r.upload_id.clone()).or_default(),
+                        upload_id: r.upload_id,
+                        ..Default::default()
+                    })
+                }
+                "UploadChunk" => {
+                    let r: pb::UploadChunkRequest = prost::Message::decode(body).unwrap();
+                    let Some(held) = s.uploads.get_mut(&r.upload_id) else {
+                        return fail(status_with_reason(
+                            tonic::Code::NotFound,
+                            pb::ErrorReason::SessionNotFound,
+                            "no such upload",
+                            [],
+                        ));
+                    };
+                    let new = r.offset == *held;
+                    *held = (*held).max(r.offset + r.data.len() as u64);
+                    let received_bytes = *held;
+                    if new {
+                        s.file.extend_from_slice(&r.data);
+                    }
+                    if !lost.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        if restart {
+                            s.uploads.clear();
+                        }
+                        return fail(tonic::Status::unavailable("cut"));
+                    }
+                    answer(&pb::UploadChunkResponse {
+                        received_bytes,
+                        ..Default::default()
+                    })
+                }
+                "CommitUpload" => {
+                    let r: pb::CommitUploadRequest = prost::Message::decode(body).unwrap();
+                    s.uploads.remove(&r.upload_id);
+                    answer(&pb::CommitUploadResponse {
+                        sha256: r.sha256,
+                        ..Default::default()
+                    })
+                }
+                _ => answer(&pb::GetCapabilitiesResponse::default()),
+            }
+        },
+        same,
+    )
+    .await;
+    (env, state)
+}
+
+#[tokio::test]
+async fn an_interrupted_append_adds_its_bytes_once() {
+    let append = || UploadOptions {
+        mode: pb::WriteMode::Append,
+        chunk_size: 4,
+        ..Default::default()
+    };
+    let (env, guest) = appending(false).await;
+    env.upload("/x", "12345678", append()).await.unwrap();
+    assert_eq!(guest.lock().unwrap().file, b"12345678");
+    // The same bytes again are another append, not the first one resumed.
+    env.upload("/x", "12345678", append()).await.unwrap();
+    {
+        let s = guest.lock().unwrap();
+        assert_eq!(s.file, b"1234567812345678");
+        assert_eq!(s.begun.len(), 2);
+        assert_ne!(s.begun[0], s.begun[1]);
+    }
+    // A guest that forgot the upload can't say what it added.
+    let (env, guest) = appending(true).await;
+    let e = error(env.upload("/x", "12345678", append())).await;
+    assert!(!e.is_retryable(), "{e:?}");
+    assert_eq!(guest.lock().unwrap().file, b"1234");
+}
+
 fn resumable() -> UploadOptions {
     UploadOptions {
         resumable: Some(true),
@@ -694,6 +928,7 @@ mod bulk {
     use cua_proto::bulk::{Header, SLOT_BYTES};
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// The lane's file with `header`, `slots` of content bytes `b'S'`.
     fn disk(dir: &std::path::Path, header: &Header, bytes: u64) -> std::path::PathBuf {
@@ -750,6 +985,17 @@ mod bulk {
         size: u64,
         read_bytes: impl Fn(u64, u64) -> u64 + Send + Sync + 'static,
     ) -> SpacesdClient {
+        lane_to(dir, size, |_| 1, read_bytes).await
+    }
+
+    /// [`lane`], to a file last written at `written(offset)` when that offset
+    /// is read.
+    async fn lane_to(
+        dir: &std::path::Path,
+        size: u64,
+        written: impl Fn(u64) -> i64 + Send + Sync + 'static,
+        read_bytes: impl Fn(u64, u64) -> u64 + Send + Sync + 'static,
+    ) -> SpacesdClient {
         let header = Header::new([5; 16]);
         let path = disk(dir, &header, header.disk_bytes());
         let slots = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -759,10 +1005,7 @@ mod bulk {
                     return capabilities(&header);
                 }
                 let r: pb::ReadFileRequest = prost::Message::decode(body).unwrap();
-                let entry = read(Read::Entry(pb::EntryInfo {
-                    size,
-                    ..Default::default()
-                }));
+                let entry = read(file(size, written(r.offset)));
                 let content = |n: u64| -> Vec<u8> {
                     (r.offset..r.offset + n).map(|i| (i % 251) as u8).collect()
                 };
@@ -834,6 +1077,18 @@ mod bulk {
     }
 
     #[tokio::test]
+    async fn the_windows_of_a_download_are_of_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 2 * SLOT_BYTES;
+        let written = |offset| if offset < SLOT_BYTES { 1 } else { 2 };
+        let whole = move |offset, len: u64| len.min(size - offset);
+        let env = lane_to(dir.path(), size, written, whole).await;
+        let e = error(env.download("/x")).await;
+        is_protocol(&e);
+        assert!(e.to_string().contains("/x changed"), "{e}");
+    }
+
+    #[tokio::test]
     async fn a_download_through_the_lane_ends_with_its_sink() {
         let dir = tempfile::tempdir().unwrap();
         let size = 2 * SLOT_BYTES;
@@ -842,5 +1097,56 @@ mod bulk {
         let e = error(env.download_with("/x", Default::default(), &mut sink)).await;
         assert!(e.to_string().contains("the sink is gone"), "{e:?}");
         assert!(sink.got.is_empty());
+    }
+
+    /// A guest that stored other bytes than it was sent: its answer names
+    /// them, over the lane and over the network alike.
+    #[tokio::test]
+    async fn an_upload_the_guest_stored_as_other_bytes_is_not_a_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = Header::new([9; 16]);
+        let path = disk(dir.path(), &header, header.disk_bytes());
+        let stored = hex::encode(Sha256::digest(b"other bytes"));
+        let (commits, aborts) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (committed, aborted) = (commits.clone(), aborts.clone());
+        let env = guest(
+            move |method, body| match method {
+                "GetCapabilities" => capabilities(&header),
+                "BeginUpload" => answer(&pb::BeginUploadResponse {
+                    upload_id: "u".into(),
+                    ..Default::default()
+                }),
+                "UploadChunk" => {
+                    let r: pb::UploadChunkRequest = prost::Message::decode(body).unwrap();
+                    answer(&pb::UploadChunkResponse {
+                        received_bytes: r.offset + r.bulk_len + r.data.len() as u64,
+                        ..Default::default()
+                    })
+                }
+                "CommitUpload" => {
+                    committed.fetch_add(1, Ordering::SeqCst);
+                    answer(&pb::CommitUploadResponse {
+                        sha256: stored.clone(),
+                        ..Default::default()
+                    })
+                }
+                "AbortUpload" => {
+                    aborted.fetch_add(1, Ordering::SeqCst);
+                    answer(&pb::AbortUploadResponse::default())
+                }
+                _ => answer(&pb::WriteFileResponse {
+                    sha256: stored.clone(),
+                    ..Default::default()
+                }),
+            },
+            same,
+        )
+        .await;
+        assert!(env.attach_bulk(&path).await);
+        let upload = env.upload("/x", vec![7u8; 9 << 20], UploadOptions::default());
+        let e = error(upload).await;
+        assert!(matches!(e, Error::ChecksumMismatch { .. }), "{e:?}");
+        assert_eq!(aborts.load(Ordering::SeqCst), 1, "the lane was used");
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
     }
 }

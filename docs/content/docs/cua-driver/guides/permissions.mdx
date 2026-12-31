@@ -65,11 +65,23 @@ password sheet, a privacy "would like to access" alert, an Accessibility or
 Gatekeeper warning) or a Linux polkit authentication agent / desktop credential
 prompt (`polkit-gnome`, `polkit-kde`, `hyprpolkitagent`, `gcr-prompter`,
 `kwallet`, `pinentry`, `ssh-askpass`) is refused with
-`security_prompt_protected` in `standard` and `bounded` mode; answering it is
-the user's call. On Linux, GNOME Shell's in-process polkit modal dialog and
+`security_prompt_protected` in `standard` and `bounded` mode, unless it can only
+dismiss the prompt. Agreeing to one is the user's call. These two get through:
+
+- `press_key` with `escape` and no modifiers.
+- One plain left `click` on a button that says no (Cancel, Close, Dismiss, Deny,
+  Don't Allow, Not Now, Later, No, Done) or on the window's close button. The
+  driver reads the button again right before the press, and refuses one it can't
+  read or doesn't know. Address the button by `element_token`; on macOS its
+  pixel works as well.
+
+Every other button stays refused, OK and Ignore included. The button's label is
+matched in the system's language on macOS, and in English and a few other
+languages on Linux; Escape works in every language. While a Linux prompt is on
+screen, input to other windows is refused too. On Linux, GNOME Shell's in-process polkit modal dialog and
 Wayland layer-shell prompts are not yet enumerated as separate toplevel windows,
 so they are not detected by this guard. Reading the prompt stays allowed. Only
-`unrestricted` mode lets input reach it, for disposable machines such as a VM
+`unrestricted` mode lets input agree to it, for disposable machines such as a VM
 being prepared unattended.
 
 ### Without CLI flags
@@ -395,10 +407,12 @@ Both state capture tools accept `capture_filter`. Omit it for ordinary
 capture. Supply `exclude_bundle_ids` or `exclude_pids` to add exclusions, or
 a nonempty `include_window_ids` list to isolate specific windows. Exclusions
 always win. On macOS, ScreenCaptureKit can remove a surface before composition.
-When masking a composited frame, the driver blacks out overlapping rectangles,
-so an allowed window can lose part of its image. A backend that cannot
-establish safe geometry, including an unsupported Wayland desktop capture,
-refuses the filtered request.
+When masking a composited frame, the driver keeps the visible parts of selected
+windows and blacks out areas covered by unselected windows in front. Background
+content can show through a translucent selection. The driver blacks out the
+entire rectangle of each excluded window, even behind a selection. A backend
+that cannot establish safe geometry or stacking order, including an unsupported
+Wayland desktop capture, refuses the filtered request.
 
 ## Host authorization
 

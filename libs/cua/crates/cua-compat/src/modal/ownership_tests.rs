@@ -525,6 +525,30 @@ async fn a_failed_listing_does_not_delete_the_volumes_files() {
     assert!(!x.mock.volume.lock().await.contains_key("modal-volumes/v/b"));
 }
 
+/// A file pushed from here and then committed by another container is fetched
+/// by `reload`, its size the same or not; one nobody changed is not.
+#[tokio::test]
+async fn a_reload_fetches_what_another_container_committed_over_a_push() {
+    let x = fixture();
+    let s = synced(&x, Default::default()).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    let unpacked = || {
+        let changed = |(p, d): &(String, Vec<u8>)| p == "/vol/a" && d == b"changed meanwhile";
+        state.files().iter().any(changed)
+    };
+    s.reload().await.unwrap();
+    assert!(!unpacked(), "fetched what was just pushed");
+    state.put_file("/vol/b", b"B2".to_vec());
+    s.push().await;
+    let who = Identity::default();
+    x.mock
+        .volume_write(&who, "modal-volumes/v/b", b"B3".to_vec())
+        .await
+        .unwrap();
+    s.reload().await.unwrap();
+    assert!(unpacked(), "the other container's commit was not fetched");
+}
+
 /// A volume whose files could not all be deleted stays: its folder is not
 /// free for the next volume of that name, another key's even.
 #[tokio::test]
@@ -675,6 +699,78 @@ async fn a_volume_is_not_renamed_to_what_is_no_name() {
         let e = x.api().h_volume_rename(req(&c, r)).await.unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument, "{name:?}");
     }
+}
+
+/// The last push is tried again when the host is busy: the guest and its files
+/// are gone after it.
+#[tokio::test]
+async fn the_final_push_outlasts_a_busy_host() {
+    let x = fixture();
+    let s = synced(&x, Default::default()).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    state.put_file("/vol/result", b"42".to_vec());
+    x.mock.volume_write_failures.store(1, Ordering::SeqCst);
+    s.stop().await;
+    let vol = x.mock.volume.lock().await;
+    let saved = vol.get("modal-volumes/v/result").map(Vec::as_slice);
+    assert_eq!(saved, Some(&b"42"[..]));
+}
+
+/// A file no volume takes is not read into the gateway again and again, and
+/// does not keep the others from being saved.
+#[tokio::test]
+async fn a_file_too_large_for_the_volume_is_left_alone() {
+    let x = fixture();
+    let s = synced(&x, Default::default()).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    state.put_file("/vol/huge", vec![0; (8 << 20) + 1]);
+    state.put_file("/vol/most", vec![1; 8 << 20]);
+    assert_eq!(s.push().await, 0, "nothing another try would save");
+    let vol = x.mock.volume.lock().await;
+    assert!(!vol.contains_key("modal-volumes/v/huge"));
+    assert_eq!(vol["modal-volumes/v/most"].len(), 8 << 20);
+}
+
+/// The archive a mount is filled from, sent a file at a time, is a whole one.
+#[tokio::test]
+async fn a_mount_is_filled_with_every_file_of_the_volume() {
+    let x = fixture();
+    let c = caller("modal_test");
+    x.sandbox(&c, "sb-1", SbState::Running, 60).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    let archive = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = archive.clone();
+    *state.script_handler.lock().unwrap() = Some(Arc::new(move |s, _| {
+        let start = s.started_processes().pop()?.config?;
+        if start.args.join(" ").contains("tar -xf") {
+            let is_tar = |(p, _): &(String, Vec<u8>)| start.args.contains(p);
+            *seen.lock().unwrap() = s.files().into_iter().find(is_tar)?.1;
+        }
+        Some((0, vec![], vec![]))
+    }));
+    let who = Identity::default();
+    let files = [
+        ("a".to_string(), vec![7; 3 << 20]),
+        ("empty".to_string(), vec![]),
+        (format!("{}/b", "long".repeat(40)), b"b".to_vec()),
+    ];
+    for (p, d) in &files {
+        let key = format!("modal-volumes/v/{p}");
+        x.mock.volume_write(&who, &key, d.clone()).await.unwrap();
+    }
+    let client = x.mock.spacesd(&who, "modal-sb-1").await.unwrap();
+    let s = VolSync::new(who, x.mock.clone(), client, "root".into());
+    s.add("/vol", "modal-volumes/v", false).await.unwrap();
+    let archive = archive.lock().unwrap().clone();
+    let mut got = std::collections::BTreeMap::new();
+    for e in tar::Archive::new(archive.as_slice()).entries().unwrap() {
+        let mut e = e.unwrap();
+        let path = e.path().unwrap().to_str().unwrap().to_string();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut e, &mut data).unwrap();
+        got.insert(path, data);
+    }
+    assert_eq!(got, files.into());
 }
 
 /// A change the guest makes during `reload` is still committed.

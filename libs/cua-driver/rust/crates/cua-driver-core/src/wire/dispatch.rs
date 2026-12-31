@@ -273,6 +273,12 @@ impl<B: Os> Session<B> {
             } else {
                 match name {
                     "active_context" => Body::ActiveContext,
+                    "browser_window_tabs" => Body::BrowserTabs(
+                        crate::browser::tabs::Command::Read(parse_typed_projection(name, &args)?),
+                    ),
+                    "select_browser_tab" => Body::BrowserTabs(
+                        crate::browser::tabs::Command::Select(parse_typed_projection(name, &args)?),
+                    ),
                     "screen_lock" => Body::ScreenLock(parse_typed_projection(name, &args)?),
                     "clipboard_read" => Body::Read(parse_typed_projection(name, &args)?),
                     "clipboard_write" => Body::Write(parse_typed_projection(name, &args)?),
@@ -311,10 +317,12 @@ impl<B: Os> Session<B> {
                     _ => return Err(ToolResult::error("Unsupported operation")),
                 }
             };
+            let mut target = Target::from_args(&args);
+            target.prompt = body.prompt();
             Ok(Command {
                 name: name.into(),
                 body,
-                target: Target::from_args(&args),
+                target,
                 prompts_os_permission: name == "check_permissions" && args["prompt"] == true,
                 expected_ui_tree_revision: crate::ui_tree_revision::parse(name, &args)
                     .map_err(Box::new)

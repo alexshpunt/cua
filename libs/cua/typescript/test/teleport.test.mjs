@@ -108,6 +108,14 @@ test("drag payloads parse the same as the Rust core", () => {
   }
 })
 
+test("a dropped path of slashes is read in linear time", () => {
+  // Any page can put this on a drag; it must not freeze the app it lands on.
+  const start = performance.now()
+  const parsed = parseDrop([`/${"/".repeat(200_000)}x`, "/a//", "//", "C:\\dir\\"])
+  assert.ok(performance.now() - start < 2_000, `took ${performance.now() - start} ms`)
+  assert.deepEqual(parsed.files.slice(1), ["/a", "//", "C:\\dir"])
+})
+
 test("browser drops find the app by URI, then by file name", () => {
   const byUri = classifyBrowserDrop({ uriList: "file:///fixture/Visual%20Studio%20Code.app/" }, catalog)
   assert.equal(byUri.kind, "app")
@@ -121,6 +129,22 @@ test("browser drops find the app by URI, then by file name", () => {
   assert.deepEqual(classifyBrowserDrop({ fileNames: ["notes.txt"] }, catalog), { kind: "files", names: ["notes.txt"], paths: [] })
   assert.deepEqual(classifyBrowserDrop({ text: "https://example.com" }, catalog), { kind: "url", urls: ["https://example.com"] })
   assert.deepEqual(classifyBrowserDrop({}, catalog), { kind: "empty" })
+})
+
+test("text dragged from a page is never read as a path", () => {
+  for (const text of ["/etc/passwd", "file:///home/me/.ssh/id_ed25519", "/fixture/Visual Studio Code.app", "C:\\secrets.txt"]) {
+    assert.deepEqual(classifyBrowserDrop({ text }, catalog), { kind: "empty" }, text)
+  }
+  // Nor added to what the user did drop.
+  assert.deepEqual(classifyBrowserDrop({ uriList: "file:///tmp/a.txt", text: "/etc/passwd", fileNames: ["a.txt"] }, catalog), {
+    kind: "files",
+    names: ["a.txt"],
+    paths: ["/tmp/a.txt"],
+  })
+  assert.deepEqual(classifyBrowserDrop({ uriList: "https://example.com/", text: "https://example.com/" }, catalog), {
+    kind: "url",
+    urls: ["https://example.com/"],
+  })
 })
 
 test("core JSON converts to the SDK record shape", () => {
@@ -259,6 +283,126 @@ test("the controller drives a host end to end", async () => {
   await bad.load()
   assert.equal(bad.state.step, "error")
   assert.equal(bad.state.error, "no apps")
+})
+
+test("files chosen for one app are not added to another", async () => {
+  let picked
+  const host = { catalog: async () => catalog, chooseFiles: () => new Promise((resolve) => (picked = resolve)) }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  c.choose("vscode")
+  const choosing = c.chooseFiles()
+  c.dispatch({ type: "back" })
+  c.choose("firefox")
+  picked(["/private/vscode-project"])
+  await choosing
+  assert.equal(c.state.entry.id, "firefox")
+  assert.deepEqual(c.state.files, [])
+})
+
+/** A promise and its two ends. */
+function deferred() {
+  const d = {}
+  d.promise = new Promise((resolve, reject) => Object.assign(d, { resolve, reject }))
+  return d
+}
+
+test("a plan for one app is not shown for another", async () => {
+  const plans = []
+  const ran = []
+  const host = {
+    catalog: async () => catalog,
+    plan: (entry) => {
+      const d = deferred()
+      plans.push({ entry, ...d })
+      return d.promise
+    },
+    run: async (plan) => {
+      ran.push(plan.app.id)
+      return runReportFromCore({ app_id: plan.app.id })
+    },
+  }
+  const forApp = (entry) => ({ ...planFromCore(corePlan), app: entry })
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode } })
+  const first = c.plan()
+  c.dispatch({ type: "preselect", entry: firefox })
+  const second = c.plan()
+  plans[0].resolve(forApp(vscode))
+  await first
+  assert.equal(c.state.step, "planning", "still waiting for Firefox's plan")
+  plans[1].resolve(forApp(firefox))
+  await second
+  assert.equal(c.state.plan.app.id, "firefox")
+  await c.confirm()
+  assert.deepEqual(ran, ["firefox"])
+
+  // A late failure does not end the other app's flow either.
+  const failing = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode } })
+  const planning = failing.plan()
+  failing.dispatch({ type: "preselect", entry: firefox })
+  plans.at(-1).reject(new Error("boom"))
+  await planning
+  assert.equal(failing.state.step, "options")
+  assert.equal(failing.state.error, null)
+})
+
+test("a run's events and report stay with its app", async () => {
+  const runs = []
+  const host = {
+    catalog: async () => catalog,
+    plan: async (entry) => ({ ...planFromCore(corePlan), app: entry }),
+    run: (plan, _consent, onEvent) => {
+      const d = deferred()
+      runs.push({ plan, onEvent, ...d })
+      return d.promise
+    },
+  }
+  const event = { step: 0, steps: 1, kind: "install", phase: "started", detail: "", doneBytes: 0, totalBytes: 0 }
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode } })
+  await c.plan()
+  const first = c.confirm()
+  c.dispatch({ type: "preselect", entry: firefox })
+  await c.plan()
+  const second = c.confirm()
+  assert.equal(c.state.step, "running")
+  runs[0].onEvent(event)
+  runs[0].resolve(runReportFromCore({ app_id: "vscode" }))
+  await first
+  assert.equal(c.state.step, "running", "Firefox is still going")
+  assert.deepEqual(c.state.events, [])
+  runs[1].resolve(runReportFromCore({ app_id: "firefox" }))
+  await second
+  assert.equal(c.state.step, "done")
+  assert.equal(c.state.report.appId, "firefox")
+})
+
+test("files stay behind when only the app is moved", async () => {
+  const asked = []
+  const host = {
+    catalog: async () => catalog,
+    plan: async (_entry, options) => {
+      asked.push(options)
+      return planFromCore(corePlan)
+    },
+  }
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode, files: ["/tmp/a"] } })
+  c.dispatch({ type: "move", move: "app_only" })
+  await c.plan()
+  assert.deepEqual(asked, [{ moves: "app_only", files: [] }])
+})
+
+test("a file chooser that fails is shown, and back returns to the options", async () => {
+  const host = { catalog: async () => catalog, chooseFiles: async () => { throw new Error("no file access") } }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  c.choose("vscode")
+  c.dispatch({ type: "files", files: ["/a"] })
+  await c.chooseFiles()
+  assert.equal(c.state.step, "error")
+  assert.equal(c.state.error, "no file access")
+  c.dispatch({ type: "back" })
+  assert.equal(c.state.step, "options")
+  assert.deepEqual(c.state.files, ["/a"])
 })
 
 test("a catalog that fails late does not hide a running teleport", async () => {

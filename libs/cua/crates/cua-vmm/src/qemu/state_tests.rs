@@ -24,6 +24,26 @@ fn vm(r: &QemuRuntime, name: &str) -> QemuState {
     st
 }
 
+/// Guests' memory and disks are below the root: other users get no way in,
+/// also not to one an earlier version made.
+#[test]
+fn the_state_root_is_for_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let new = d.path().join("vmm/qemu");
+    rt(&new).make_root().unwrap();
+    assert_eq!(mode(&new), 0o700);
+    assert_eq!(mode(&d.path().join("vmm")), 0o700);
+    let old = d.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = rt(&old);
+    r.save(&test_instance_state("a", &r.dir("a"), false))
+        .unwrap();
+    assert_eq!(mode(&old), 0o700);
+}
+
 /// A process that waits, ended when dropped.
 struct Waiting(std::process::Child);
 
@@ -697,4 +717,33 @@ async fn a_live_checkpoint_cut_short_resumes_the_vm() {
     assert!(stop.is_some() && stop < cancel && cancel < cont, "{sent:?}");
     assert!(!r.dir("ck").exists());
     assert!(names(&r.layers_dir()).is_empty());
+}
+
+/// A claimed member runs on under its new name: its address and its ingress
+/// socket stay its own, and it is the top of the tree its children name.
+#[tokio::test]
+async fn a_claim_keeps_the_members_tree_address() {
+    crate::host::temp_home();
+    crate::tree::force_enabled_in_this_test();
+    let d = tempfile::tempdir().unwrap();
+    let r = rt(d.path());
+    let mut st = vm(&r, "tree-member");
+    st.set_process(ProcId::of(std::process::id()));
+    r.save(&st).unwrap();
+    let had = crate::tree::join("qemu:tree-member", None, &r.dir("tree-member"), true).unwrap();
+    r.claim("tree-member", "tree-space", &ClaimIdentity::default())
+        .await
+        .unwrap();
+    // The next VM looks at the book.
+    let next = crate::tree::assign("qemu:tree-next", Some("local:tree-space")).unwrap();
+    assert_ne!(next, had.addr);
+    assert_eq!(crate::tree::address_by_name("tree-space"), Some(had.addr));
+    assert_eq!(crate::tree::address_by_name("tree-member"), None);
+    assert_eq!(
+        crate::tree::running_members("local:tree-space"),
+        ["qemu:tree-space"]
+    );
+    let peers = std::fs::read(r.dir("tree-space").join(crate::tree::PEERS_FILE)).unwrap();
+    let peers: serde_json::Value = serde_json::from_slice(&peers).unwrap();
+    assert_eq!(peers["self"], had.addr.to_string());
 }

@@ -54,6 +54,8 @@ const ALL_EVENTS_BYTES: u64 = 8 * 1024 * 1024;
 /// `state.json`) and of a sign-in file. The computer can write anything
 /// there, and this process holds it in memory.
 const RECORD_BYTES: u64 = 16 * 1024 * 1024;
+/// How long [`Agents::wait`] keeps asking a computer that does not answer.
+const WAIT_UNREACHABLE: Duration = Duration::from_secs(60);
 const RS: &str = "\x1e--cua--\x1e";
 
 /// An MCP server the agent gets for the run (ACP `session/new`
@@ -1616,10 +1618,15 @@ impl Agents {
         })
     }
 
+    /// Whether the run's process lives; `None` when the computer did not say.
     async fn alive(&self, run_id: &str) -> Option<bool> {
+        self.has_process(run_id).await.ok()
+    }
+
+    async fn has_process(&self, run_id: &str) -> Result<bool> {
         let tag = format!("{TAG_PREFIX}{run_id}");
-        let procs = self.guest.list_processes(false).await.ok()?;
-        Some(procs.iter().any(|p| p.tag == tag))
+        let procs = self.guest.list_processes(false).await?;
+        Ok(procs.iter().any(|p| p.tag == tag))
     }
 
     async fn json_file(&self, path: &str) -> Result<Option<Value>> {
@@ -1629,42 +1636,45 @@ impl Agents {
             .and_then(|b| serde_json::from_slice(&b).ok()))
     }
 
-    /// One run's status. Never disturbs the run. The three guest reads it
-    /// takes (meta, state, whether the process lives) go out together, so it
-    /// costs one round trip.
-    pub async fn status(&self, run_id: &str) -> Result<RunInfo> {
-        valid_run_id(run_id)?;
+    /// What a status is made of: the run's metadata, its state, and whether
+    /// its process lives. The three guest reads go out together, so it costs
+    /// one round trip.
+    async fn read_run(&self, run_id: &str) -> Result<(RunMeta, Value, Result<bool>)> {
         let rdir = self.run_dir(run_id);
         let (meta_path, state_path) = (format!("{rdir}/meta.json"), format!("{rdir}/state.json"));
         let (meta, state, alive) = tokio::join!(
             self.json_file(&meta_path),
             self.json_file(&state_path),
-            self.alive(run_id)
+            self.has_process(run_id)
         );
-        let (meta, state) = match meta.and_then(|m| Ok((m, state?))) {
-            Ok(read) => read,
-            Err(e) => {
-                return Ok(RunInfo {
-                    run_id: run_id.into(),
-                    harness: None,
-                    status: RunStatus::Unknown,
-                    phase: "unknown".into(),
-                    reason: format!("could not read the run: {e}"),
-                    turn: 0,
-                    session_id: None,
-                    stop_reason: None,
-                    error: None,
-                    alive: None,
-                    accepts_message: false,
-                    meta: None,
-                });
-            }
-        };
+        let (meta, state) = (meta?, state?);
         let Some(meta) = meta.and_then(|v| serde_json::from_value::<RunMeta>(v).ok()) else {
             return Err(Error::NotFound(format!("no run {run_id} in this sandbox")));
         };
-        let state = state.unwrap_or(Value::Null);
-        Ok(info(run_id, meta, &state, alive))
+        Ok((meta, state.unwrap_or(Value::Null), alive))
+    }
+
+    /// One run's status. Never disturbs the run.
+    pub async fn status(&self, run_id: &str) -> Result<RunInfo> {
+        valid_run_id(run_id)?;
+        match self.read_run(run_id).await {
+            Ok((meta, state, alive)) => Ok(info(run_id, meta, &state, alive.ok())),
+            Err(e @ Error::NotFound(_)) => Err(e),
+            Err(e) => Ok(RunInfo {
+                run_id: run_id.into(),
+                harness: None,
+                status: RunStatus::Unknown,
+                phase: "unknown".into(),
+                reason: format!("could not read the run: {e}"),
+                turn: 0,
+                session_id: None,
+                stop_reason: None,
+                error: None,
+                alive: None,
+                accepts_message: false,
+                meta: None,
+            }),
+        }
     }
 
     /// Every run in the sandbox, newest first.
@@ -1963,18 +1973,44 @@ impl Agents {
         Ok(summarize(run_id, s.status, &evs))
     }
 
-    /// Waits until no turn is running (or `timeout`), then returns the result.
+    /// The result once no turn is running, else the phase the run is in.
+    /// Fails when the computer could not say: that is not an end.
+    async fn ended(&self, run_id: &str) -> Result<std::result::Result<RunResult, String>> {
+        let (meta, state, alive) = self.read_run(run_id).await?;
+        let s = info(run_id, meta, &state, Some(alive?));
+        if s.status == RunStatus::Running {
+            return Ok(Err(s.phase));
+        }
+        let evs = self.all_events(run_id).await?;
+        Ok(Ok(summarize(run_id, s.status, &evs)))
+    }
+
+    /// Waits until no turn is running (or `timeout`), then returns the
+    /// result. A computer that stops answering for a while (a lost
+    /// connection) does not end the wait; one that stays away does, with its
+    /// error.
     pub async fn wait(&self, run_id: &str, timeout: Duration) -> Result<RunResult> {
+        valid_run_id(run_id)?;
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut answered = tokio::time::Instant::now();
         loop {
-            let s = self.status(run_id).await?;
-            if s.status != RunStatus::Running {
-                return self.result(run_id).await;
-            }
+            let phase = match self.ended(run_id).await {
+                Ok(Ok(result)) => return Ok(result),
+                Ok(Err(phase)) => {
+                    answered = tokio::time::Instant::now();
+                    phase
+                }
+                Err(Error::Client(e))
+                    if (e.is_retryable() || matches!(e, cua_spacesd_client::Error::Timeout(_)))
+                        && answered.elapsed() < WAIT_UNREACHABLE =>
+                {
+                    format!("not answering ({e})")
+                }
+                Err(e) => return Err(e),
+            };
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::Timeout(format!(
-                    "{run_id} is still {} after {timeout:?}",
-                    s.phase
+                    "{run_id} is still {phase} after {timeout:?}"
                 )));
             }
             tokio::time::sleep(Duration::from_millis(750)).await;
@@ -1989,9 +2025,14 @@ impl Agents {
             .ok_or_else(|| Error::NotFound(format!("no run {run_id}")))?;
         let out = self
             .sh(
+                // Only GNU find has `-printf`; a macOS Space has BSD find and
+                // stat.
                 &format!(
-                    "find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
-                     -printf '%s\\t%T@\\t%p\\n' 2>/dev/null | head -n 2000; true",
+                    "if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then \
+                     set -- -printf '%s\\t%T@\\t%p\\n'; \
+                     else set -- -exec stat -f '%z%t%Fm%t%N' '{{}}' +; fi; \
+                     find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
+                     \"$@\" 2>/dev/null | head -n 2000; true",
                     cwd = quote(&meta.cwd),
                     rdir = quote(&self.run_dir(run_id)),
                 ),
@@ -2087,7 +2128,8 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
     let last: Vec<&AgentEvent> = evs.iter().filter(|e| e.turn == turn).collect();
     let text = last
         .iter()
-        .filter(|e| e.kind == "message")
+        // What a subagent said is its own, not the agent's answer.
+        .filter(|e| e.kind == "message" && e.parent_tool_id.is_none())
         .filter_map(|e| e.text.as_deref())
         .collect::<Vec<_>>()
         .join("");
@@ -2101,7 +2143,7 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
         usage: ended
             .and_then(|e| e.raw.get("usage").cloned())
             .filter(|u| !u.is_null()),
-        error: evs
+        error: last
             .iter()
             .rev()
             .find(|e| e.kind == "error")
@@ -2397,6 +2439,40 @@ mod tests {
         assert_eq!(r.stop_reason.as_deref(), Some("end_turn"));
         assert_eq!(r.tool_calls, 1);
         assert!(r.usage.is_some());
+    }
+
+    fn log(lines: &[Value]) -> Vec<AgentEvent> {
+        let raw: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let evs = events::page(raw.as_bytes(), 0, usize::MAX).events;
+        assert_eq!(evs.len(), lines.len());
+        evs
+    }
+
+    #[test]
+    fn a_subagents_words_are_not_the_result() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "update", "update": {
+                "_meta": {"claudeCode": {"parentToolUseId": "toolu_1"}},
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "I am the subagent. "}}}),
+            json!({"seq": 2, "turn": 1, "type": "update", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "All done."}}}),
+        ]);
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).text, "All done.");
+    }
+
+    #[test]
+    fn a_result_has_the_error_of_its_own_turn_only() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "error", "message": "signed out"}),
+            json!({"seq": 2, "turn": 1, "type": "turn_ended", "stopReason": "error"}),
+            json!({"seq": 3, "turn": 2, "type": "turn_started", "prompt": "again"}),
+            json!({"seq": 4, "turn": 2, "type": "turn_ended", "stopReason": "end_turn"}),
+        ]);
+        let failed = summarize("run-1", RunStatus::Idle, &evs[..2]);
+        assert_eq!(failed.error.as_deref(), Some("signed out"));
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).error, None);
     }
 
     /// Every run's environment names the run, so a Cua program inside it

@@ -305,9 +305,19 @@ fn cpu_jiffies(stat: &str) -> Option<(u64, u64)> {
     }
     // user nice system idle iowait irq softirq steal ...: idle and iowait
     // are not busy; guest time is already counted in user.
-    let total: u64 = v.iter().take(8).sum();
-    let idle = v[3] + v.get(4).copied().unwrap_or(0);
+    // The guest wrote these numbers: any of them may be nonsense.
+    let total = v.iter().take(8).try_fold(0u64, |t, x| t.checked_add(*x))?;
+    let idle = v[3].checked_add(v.get(4).copied().unwrap_or(0))?;
     Some((total - idle, total))
+}
+
+/// Whether the CPUs were nearly idle between two [`cpu_jiffies`]. Counters
+/// that run backwards say nothing.
+fn is_quiet(last: (u64, u64), now: (u64, u64)) -> bool {
+    match (now.0.checked_sub(last.0), now.1.checked_sub(last.1)) {
+        (Some(busy), Some(total)) => total > 0 && (busy as f64) < QUIET_BUSY * total as f64,
+        _ => false,
+    }
 }
 
 /// Golden snapshots kept (oldest removed first).
@@ -743,31 +753,6 @@ async fn identify(child: &mut tokio::process::Child) -> Result<Option<ProcId>> {
 /// A microVM's key in the tree book ([`crate::tree`]).
 fn tree_key(name: &str) -> String {
     crate::tree::key("microvm", name)
-}
-
-fn random_hex(n: usize) -> String {
-    use std::io::Read;
-    let mut b = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    } else if cfg!(windows) {
-        // `RandomState` is keyed from the OS's generator for each value.
-        use std::hash::{BuildHasher, Hasher};
-        for chunk in b.chunks_mut(8) {
-            let r = std::collections::hash_map::RandomState::new()
-                .build_hasher()
-                .finish()
-                .to_le_bytes();
-            chunk.copy_from_slice(&r[..chunk.len()]);
-        }
-    } else {
-        let seed = now_nanos().to_le_bytes();
-        let h = Sha256::digest(seed);
-        for (i, x) in b.iter_mut().enumerate() {
-            *x = h[i % 32];
-        }
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn unsupported_host(vmm: Vmm) -> Option<VmmError> {
@@ -1268,6 +1253,12 @@ impl MicroVmRuntime {
             .clone()
     }
 
+    /// Makes the state root, for its owner only: below it are guests' memory
+    /// and disks, and the environment (with its API keys) they boot with.
+    fn make_root(&self) -> Result<()> {
+        Ok(host::private_dir(&self.cfg.root)?)
+    }
+
     fn instances(&self) -> PathBuf {
         self.cfg.root.join("instances")
     }
@@ -1284,9 +1275,26 @@ impl MicroVmRuntime {
     /// returned file is dropped (or this process ends). `None`: another is
     /// saving or deleting a checkpoint of that name now.
     fn reserve_checkpoint(&self, name: &str) -> Result<Option<std::fs::File>> {
+        self.make_root()?;
         let locks = self.cfg.root.join("checkpoints").join(".locks");
         std::fs::create_dir_all(&locks)?;
         try_lock_exclusive(&locks.join(name))
+    }
+
+    /// Keeps checkpoint `name` from being deleted until the returned file is
+    /// dropped. Waits for a delete that is under way; other users of the
+    /// checkpoint are not in the way.
+    async fn hold_checkpoint(&self, name: &str) -> Result<std::fs::File> {
+        self.make_root()?;
+        let locks = self.cfg.root.join("checkpoints").join(".locks");
+        std::fs::create_dir_all(&locks)?;
+        let path = locks.join(name);
+        blocking(move || {
+            let f = lock_file(&path)?;
+            f.lock_shared()?;
+            Ok(f)
+        })
+        .await
     }
 
     fn base_dir(&self, base: &str) -> PathBuf {
@@ -1347,6 +1355,7 @@ impl MicroVmRuntime {
     }
 
     fn save(&self, st: &VmState) -> Result<()> {
+        self.make_root()?;
         let dir = self.dir(&st.name);
         std::fs::create_dir_all(&dir)?;
         host::write_private(&dir.join("state.json"), &serde_json::to_vec_pretty(st)?)?;
@@ -1596,6 +1605,7 @@ impl MicroVmRuntime {
         }
         let lock = self.lock_for(&format!("base:{base}"));
         let _g = lock.lock().await;
+        self.make_root()?;
         // Other processes (another daemon, a test) may build it too.
         std::fs::create_dir_all(&dir)?;
         let lock_path = dir.join(".build.lock");
@@ -1675,6 +1685,7 @@ impl MicroVmRuntime {
     /// The layer tar that adds the static cua-spacesd to a rootfs, and the
     /// binary's content id (cached under the microVM root by that id).
     async fn spacesd_layer(&self, binary: &Path) -> Result<(PathBuf, String)> {
+        self.make_root()?;
         let binary = binary.to_path_buf();
         let root = self.cfg.root.join("spacesd");
         tokio::task::spawn_blocking(move || {
@@ -1939,9 +1950,9 @@ impl MicroVmRuntime {
             .pop()
             .ok_or_else(|| VmmError::other("no free loopback port"))?;
         st.host_ports = st.ports.iter().copied().zip(host_ports).collect();
-        let key = random_hex(16);
+        let key = host::random_hex(16)?;
         // A short socket path (a Unix socket path holds 107 bytes): the run directory.
-        let sock_id = random_hex(4);
+        let sock_id = host::random_hex(4)?;
         let run = self.run_dir(&sock_id);
         std::fs::create_dir_all(&run)?;
         let qmp_sock = run.join("q.sock");
@@ -2244,7 +2255,7 @@ impl MicroVmRuntime {
         } else {
             (Some(vz::ensure_gvproxy().await?), None)
         };
-        let id = random_hex(4);
+        let id = host::random_hex(4)?;
         let run = self.run_dir(&id);
         let _ = std::fs::remove_dir_all(&run);
         std::fs::create_dir_all(&run)?;
@@ -2439,7 +2450,7 @@ impl MicroVmRuntime {
     /// fork or golden snapshot it came from; older bases are dropped.
     fn own_base(&self, name: &str, file: &Path) -> Option<MemBase> {
         let dir = self.dir(name);
-        let link = dir.join(format!("mem-base-{}", random_hex(4)));
+        let link = dir.join(format!("mem-base-{}", host::random_hex(4).ok()?));
         let kept = match std::fs::hard_link(file, &link) {
             Ok(()) => link.clone(),
             // Another filesystem: the file itself, while it lasts.
@@ -2543,16 +2554,18 @@ impl MicroVmRuntime {
 
     // ------------------------------------------------------------ boot paths
 
-    fn identity(&self, st: &VmState) -> Identity {
-        Identity {
+    /// A fresh identity for `st`. An error, never a guessable one, when the
+    /// system has no randomness to give.
+    fn identity(&self, st: &VmState) -> Result<Identity> {
+        Ok(Identity {
             hostname: Some(st.name.clone()),
             token: st.token.clone(),
             token_group: None,
-            entropy: Some(random_hex(64)),
+            entropy: Some(host::random_hex(64)?),
             unix_nanos: Some(now_nanos() as u64),
-            machine_id: Some(random_hex(16)),
+            machine_id: Some(host::random_hex(16)?),
             env: BTreeMap::new(),
-        }
+        })
     }
 
     /// The configuration a golden snapshot is keyed by: everything that
@@ -2684,7 +2697,7 @@ impl MicroVmRuntime {
         // after the snapshot.
         let mut boot = st.boot.clone();
         if golden.is_none() {
-            boot.identity = Some(self.identity(st));
+            boot.identity = Some(self.identity(st)?);
         }
         agent
             .request(&Request::Boot(boot), Duration::from_secs(30))
@@ -2710,7 +2723,7 @@ impl MicroVmRuntime {
             }
             agent
                 .request(
-                    &Request::Identity(self.identity(st)),
+                    &Request::Identity(self.identity(st)?),
                     Duration::from_secs(10),
                 )
                 .await?;
@@ -2815,7 +2828,7 @@ impl MicroVmRuntime {
             .await?;
         // The guest holds its snapshot's token file: a VM without a token
         // of its own empties it, so it never opens with another's.
-        let mut id = self.identity(st);
+        let mut id = self.identity(st)?;
         id.token.get_or_insert_with(String::new);
         agent
             .request(&Request::Identity(id), Duration::from_secs(10))
@@ -2838,40 +2851,31 @@ impl MicroVmRuntime {
 
     /// Waits (at most `limit`) until the guest's CPUs are nearly idle:
     /// busy under [`QUIET_BUSY`] of the time over two consecutive
-    /// [`QUIET_WINDOW`]s. Whether it settled.
+    /// [`QUIET_WINDOW`]s. Whether it settled. The commands run in the image's
+    /// own shell, which may never answer: `limit` covers them too.
     async fn quiesce(&self, st: &VmState, limit: Duration) -> bool {
         let exec = VsockExec {
             agent: self.agent(&st.name),
         };
         let sample = || async {
             let out = exec
-                .exec(crate::exec::ExecRequest::sh("head -n1 /proc/stat"))
+                .exec(crate::exec::ExecRequest::sh("head -n1 /proc/stat").timeout(limit))
                 .await
                 .ok()?;
             cpu_jiffies(&String::from_utf8_lossy(&out.stdout))
         };
-        let deadline = tokio::time::Instant::now() + limit;
-        let mut quiet = 0;
-        let Some(mut last) = sample().await else {
-            return false;
-        };
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(QUIET_WINDOW).await;
-            let Some(now) = sample().await else {
-                return false;
-            };
-            let (busy, total) = (now.0 - last.0, now.1 - last.1);
-            last = now;
-            if total > 0 && (busy as f64) < QUIET_BUSY * total as f64 {
-                quiet += 1;
-                if quiet >= 2 {
-                    return true;
-                }
-            } else {
-                quiet = 0;
+        let settled = async {
+            let mut quiet = 0;
+            let mut last = sample().await?;
+            while quiet < 2 {
+                tokio::time::sleep(QUIET_WINDOW).await;
+                let now = sample().await?;
+                quiet = if is_quiet(last, now) { quiet + 1 } else { 0 };
+                last = now;
             }
-        }
-        false
+            Some(())
+        };
+        matches!(tokio::time::timeout(limit, settled).await, Ok(Some(())))
     }
 
     async fn wait_probes(&self, st: &VmState, timeout: Duration) -> Result<()> {
@@ -3375,7 +3379,7 @@ impl MicroVmRuntime {
                 return Ok(());
             }
         }
-        let name = format!("sb-{}", random_hex(4));
+        let name = format!("sb-{}", host::random_hex(4)?);
         let mut st = self.new_state(&name, &meta);
         st.standby_of = Some(checkpoint.to_string());
         let dir = self.dir(&name);
@@ -3685,7 +3689,7 @@ impl Runtime for MicroVmRuntime {
                     && st.token.as_deref() != Some(t.as_str())
                 {
                     st.token = Some(t.clone());
-                    let id = self.identity(&st);
+                    let id = self.identity(&st)?;
                     self.agent(&st.name)
                         .request(&Request::Identity(id), Duration::from_secs(10))
                         .await?;
@@ -3915,25 +3919,28 @@ impl Runtime for MicroVmRuntime {
             if self.dir(new_name).exists() {
                 return Err(VmmError::AlreadyExists(new_name.into()));
             }
-            if self.cfg.vmm == Vmm::Qemu {
-                // Windows refuses to rename a directory whose files QEMU holds open:
-                // the VM's files get a second name in the new directory (hard
-                // links), and the member's directory is retired (cleaned once
-                // the VM is gone).
-                let (from, to) = (self.dir(member), self.dir(new_name));
-                std::fs::create_dir_all(&to)?;
-                for f in ["scratch.ext4", "console.log", "qemu.log"] {
-                    if from.join(f).exists() {
-                        std::fs::hard_link(from.join(f), to.join(f))?;
+            let (from, to) = (self.dir(member), self.dir(new_name));
+            crate::tree::rename(&tree_key(member), &tree_key(new_name), &to, || {
+                if self.cfg.vmm == Vmm::Qemu {
+                    // Windows refuses to rename a directory whose files QEMU holds open:
+                    // the VM's files get a second name in the new directory (hard
+                    // links), and the member's directory is retired (cleaned once
+                    // the VM is gone).
+                    std::fs::create_dir_all(&to)?;
+                    for f in ["scratch.ext4", "console.log", "qemu.log"] {
+                        if from.join(f).exists() {
+                            std::fs::hard_link(from.join(f), to.join(f))?;
+                        }
                     }
+                    let _ = std::fs::remove_file(from.join("state.json"));
+                    let _ = std::fs::write(from.join("retired"), b"claimed");
+                } else {
+                    // The VMM's working directory, sockets and console move with
+                    // the directory: it keeps running under its new name.
+                    std::fs::rename(&from, &to)?;
                 }
-                let _ = std::fs::remove_file(from.join("state.json"));
-                let _ = std::fs::write(from.join("retired"), b"claimed");
-            } else {
-                // The VMM's working directory, sockets and console move with
-                // the directory: it keeps running under its new name.
-                std::fs::rename(self.dir(member), self.dir(new_name))?;
-            }
+                Ok(())
+            })?;
             st.name = new_name.to_string();
             if let Some(b) = &mut st.mem_base
                 && let Ok(rest) = b.path.strip_prefix(self.dir(member))
@@ -3960,7 +3967,7 @@ impl Runtime for MicroVmRuntime {
             // Its own token, hostname, clock, entropy and machine id. The
             // guest's address is the same in every VM (each has its own
             // network namespace), so there is no lease to renew.
-            let mut id = self.identity(&st);
+            let mut id = self.identity(&st)?;
             if let Some(h) = identity.hostname.clone().filter(|h| !h.trim().is_empty()) {
                 id.hostname = Some(h);
             }
@@ -3989,8 +3996,18 @@ impl Runtime for MicroVmRuntime {
         let new_dir = self.dir(new_name);
         let ckpt = self.checkpoint_dir(source);
         if ckpt.join("meta.json").is_file() {
-            let meta: SnapshotMeta =
-                serde_json::from_slice(&std::fs::read(ckpt.join("meta.json"))?)?;
+            // Until the fork is saved (it then counts as a user of the
+            // checkpoint) or has its own copy of the disk.
+            let _held = self.hold_checkpoint(source).await?;
+            let meta = match std::fs::read(ckpt.join("meta.json")) {
+                Ok(m) => m,
+                // Deleted while this waited.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(VmmError::NotFound(source.into()));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let meta: SnapshotMeta = serde_json::from_slice(&meta)?;
             if !meta.memory && self.standby_limit() > 0 {
                 // A standby of this checkpoint (booted from its disk and
                 // paused) becomes the fork: it is running when `start` looks.
@@ -4245,9 +4262,22 @@ impl Runtime for MicroVmRuntime {
         }
         let _reserved = self.reserve_checkpoint(checkpoint)?.ok_or_else(|| {
             VmmError::invalid(format!(
-                "checkpoint {checkpoint} is being saved or deleted; try again when that is done"
+                "checkpoint {checkpoint} is being saved, forked or deleted; try again when that \
+                 is done"
             ))
         })?;
+        // A fork made but not started yet has no disk or memory but this one's.
+        if let Some(f) = self
+            .all_states()
+            .into_iter()
+            .find(|s| s.restore_from.as_ref() == Some(&d))
+        {
+            return Err(VmmError::invalid(format!(
+                "checkpoint '{checkpoint}' is still needed by fork '{}', which has not started \
+                 yet; start or delete it first",
+                f.name
+            )));
+        }
         if self.read_meta(&d).is_some_and(|m| m.pinned) {
             return Err(VmmError::invalid(format!(
                 "checkpoint {checkpoint} is pinned (a fork source to keep); unpin it first"
@@ -4598,6 +4628,108 @@ mod tests {
         let s = "cpu  100 5 50 1000 20 3 2 0 0 0\ncpu0 1 2 3 4\n";
         assert_eq!(cpu_jiffies(s), Some((160, 1180)));
         assert_eq!(cpu_jiffies("intr 1 2"), None);
+    }
+
+    fn saved_state(rt: &MicroVmRuntime, name: &str) -> VmState {
+        let meta = SnapshotMeta {
+            name: "c".into(),
+            source: None,
+            image: "img".into(),
+            base: "abc".into(),
+            base_format: BaseFormat::Squashfs,
+            cpus: 1,
+            memory_mb: 512,
+            disk_gb: 1,
+            ports: vec![],
+            boot: Default::default(),
+            probes: vec![],
+            restrict_network: false,
+            egress: None,
+            network: None,
+            memory: false,
+            created_at: 0,
+            pinned: false,
+        };
+        rt.new_state(name, &meta)
+    }
+
+    /// Each identity has its own entropy and machine id, from the system's
+    /// generator.
+    #[test]
+    fn every_identity_is_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: d.path().to_path_buf(),
+            ..Default::default()
+        });
+        let st = saved_state(&rt, "vm");
+        let (a, b) = (rt.identity(&st).unwrap(), rt.identity(&st).unwrap());
+        assert_eq!(a.entropy.as_ref().unwrap().len(), 128);
+        assert_eq!(a.machine_id.as_ref().unwrap().len(), 32);
+        assert_ne!(a.entropy, b.entropy);
+        assert_ne!(a.machine_id, b.machine_id);
+    }
+
+    /// The guest writes these numbers: none may overflow the host's sums.
+    #[test]
+    fn nonsense_cpu_times_are_never_quiet() {
+        let max = u64::MAX;
+        assert_eq!(cpu_jiffies(&format!("cpu  {max} 1 0 0 0")), None);
+        assert_eq!(cpu_jiffies(&format!("cpu  0 0 0 {max} 1")), None);
+        assert!(is_quiet((10, 100), (11, 200)));
+        assert!(!is_quiet((10, 100), (90, 200)));
+        assert!(!is_quiet((10, 100), (10, 100)));
+        assert!(!is_quiet((10, 100), (0, 200)));
+        assert!(!is_quiet((10, 200), (10, 100)));
+    }
+
+    /// An image whose shell never ends holds a create no longer than the
+    /// wait's own limit.
+    #[tokio::test]
+    async fn a_guest_that_never_answers_does_not_hold_up_its_create() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let _silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: d.path().join("root"),
+            vmm: Vmm::Qemu,
+            ..Default::default()
+        });
+        let mut st = saved_state(&rt, "vm");
+        st.agent_port = Some(port);
+        st.agent_key = Some("k".into());
+        rt.save(&st).unwrap();
+        let settled = tokio::time::timeout(
+            Duration::from_secs(10),
+            rt.quiesce(&st, Duration::from_millis(200)),
+        )
+        .await
+        .expect("the wait ends by itself");
+        assert!(!settled);
+    }
+
+    /// Guests' memory, disks and boot environment are below the root.
+    #[cfg(unix)]
+    #[test]
+    fn the_state_root_is_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: root.clone(),
+            ..Default::default()
+        });
+        rt.save(&saved_state(&rt, "vm")).unwrap();
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     /// QEMU's command line for a Windows microVM: WHPX only (never software
@@ -5443,6 +5575,80 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+    }
+
+    /// A claimed member keeps the tree address it runs with.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_claim_keeps_the_members_tree_address() {
+        crate::host::temp_home();
+        crate::tree::force_enabled_in_this_test();
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["tree-vm-member"]);
+        let mut monitor = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(rt.dir("tree-vm-member"))
+            .spawn()
+            .unwrap();
+        let mut st = rt.load("tree-vm-member").unwrap();
+        st.pool_member = true;
+        st.set_process(ProcId::of(monitor.id()));
+        rt.save(&st).unwrap();
+        let had = crate::tree::join(
+            &tree_key("tree-vm-member"),
+            None,
+            &rt.dir("tree-vm-member"),
+            true,
+        )
+        .unwrap();
+        // There is no guest to take the new identity, so the claim ends the
+        // "monitor"; the VM has its new name by then.
+        rt.claim("tree-vm-member", "tree-vm", &ClaimIdentity::default())
+            .await
+            .unwrap_err();
+        monitor.wait().unwrap();
+        let next = crate::tree::assign(&tree_key("tree-vm-next"), None).unwrap();
+        assert_ne!(next, had.addr);
+        assert_eq!(crate::tree::address_by_name("tree-vm"), Some(had.addr));
+    }
+
+    /// A fork of a memory checkpoint has nothing of its own until it starts:
+    /// the checkpoint stays until then.
+    #[tokio::test]
+    async fn a_memory_checkpoint_outlives_its_forks_that_have_not_started() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &[]);
+        let ckpt = rt.checkpoint_dir("ck");
+        std::fs::create_dir_all(&ckpt).unwrap();
+        let saved = SnapshotMeta {
+            memory: true,
+            ..meta("ck")
+        };
+        std::fs::write(ckpt.join("meta.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        std::fs::write(ckpt.join("scratch.ext4"), b"disk").unwrap();
+        rt.fork("ck", "fork").await.unwrap();
+        let e = rt.delete_checkpoint("ck").await.unwrap_err().to_string();
+        assert!(e.contains("fork 'fork'"), "{e}");
+        assert_eq!(std::fs::read(ckpt.join("scratch.ext4")).unwrap(), b"disk");
+        rt.delete("fork").await.unwrap();
+        rt.delete_checkpoint("ck").await.unwrap();
+        assert!(!ckpt.exists());
+    }
+
+    /// A delete never takes a checkpoint a fork is being made from.
+    #[tokio::test]
+    async fn a_checkpoint_being_forked_is_not_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &[]);
+        std::fs::create_dir_all(rt.checkpoint_dir("ck")).unwrap();
+        let held = rt.hold_checkpoint("ck").await.unwrap();
+        // Another fork of it is not in the way.
+        let other = rt.hold_checkpoint("ck").await.unwrap();
+        rt.delete_checkpoint("ck").await.unwrap_err();
+        drop(held);
+        rt.delete_checkpoint("ck").await.unwrap_err();
+        drop(other);
+        rt.delete_checkpoint("ck").await.unwrap();
     }
 
     /// The monitor an older cua started is told by its program and directory;

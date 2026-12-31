@@ -86,8 +86,14 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn capabilities(&self) -> OsCapabilities;
 
     /// Refuse a process that input may not reach, before anything about the
-    /// target is resolved.
+    /// target is resolved. A [`PromptInput::Decline`] press passes here: its
+    /// control is proven by [`Self::admit_press`] or [`Self::click`].
     fn admit_pid(&self, _pid: u32, _prompt: PromptInput) -> Result<(), Refusal> {
+        Ok(())
+    }
+    /// Prove that a [`PromptInput::Decline`] press declines the prompt it
+    /// would reach, for a backend that knows this before it aims.
+    async fn admit_press(&self, _input: &Input<Self, Click>) -> Result<(), Refusal> {
         Ok(())
     }
 
@@ -95,6 +101,25 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         None
     }
     fn applications(&self) -> AppList;
+    /// Native identities only. Core applies the active session policy before
+    /// ranking candidates or publishing any of their fields.
+    fn preferred_app_candidates(&self) -> Arc<[crate::default_apps::Candidate]> {
+        Arc::default()
+    }
+    /// The same native evidence as default_apps, refreshed for dispatch.
+    /// A cached discovery hint cannot establish today's URL recipient.
+    fn launch_app_candidates(&self) -> Arc<[crate::default_apps::Candidate]> {
+        self.preferred_app_candidates()
+    }
+    /// Dispatch a URL-only request to the authorized association. Platforms
+    /// whose bundle IDs are not launch tokens use their native URL opener.
+    async fn launch_default_browser(
+        &self,
+        launch: Launch,
+        _browser: crate::PreferredApp,
+    ) -> Result<Launched, Refusal> {
+        self.launch(launch).await
+    }
     /// Start what the call names in the background, and wait for its window
     /// as long as its kind of app may take.
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal>;
@@ -130,6 +155,14 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// A packaged application can paint into a separate host process.
     fn hosted_app(&self, _pid: u32, _window: u64) -> Option<u32> {
         None
+    }
+    /// Scan only native browser chrome in a verified window. A platform
+    /// without an accessibility provider cannot publish a partial strip.
+    fn browser_tabs(
+        &self,
+        query: &crate::browser::tabs::BrowserQuery<'_>,
+    ) -> Result<crate::browser::tabs::BrowserReport, Refusal> {
+        query.unknown()
     }
     /// Read only the active surface. An unsupported desktop has no attributes.
     fn frontmost(&self) -> crate::active_context::Frontmost {

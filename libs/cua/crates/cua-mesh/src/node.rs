@@ -1086,6 +1086,10 @@ impl Mesh {
     /// [`MeshConfig::lan`]); forbidding forgets the ones learned.
     pub fn set_lan(&self, on: bool) {
         self.inner.engine.set_lan_allowed(on);
+        // The coordinator and the peers it tells forget them too, now.
+        if !on {
+            advertise(&self.inner, None);
+        }
     }
 
     /// Pins the path to every peer ([`crate::engine::Prefer`]); `auto`
@@ -1476,10 +1480,22 @@ async fn refresh_endpoints(inner: &Arc<Inner>) -> Vec<SocketAddr> {
     }
     eps.sort();
     eps.dedup();
-    inner.engine.set_local_endpoints(eps.clone());
-    inner.control.set_endpoints(eps.clone());
-    *inner.endpoints.lock().expect("endpoints") = eps.clone();
-    eps
+    advertise(inner, Some(eps))
+}
+
+/// Advertises `found` (`None`: what is advertised already) to the peers and
+/// the coordinator, without the addresses this node may not use. One at a
+/// time, so a refresh that began before the local network was forbidden
+/// cannot bring its addresses back.
+fn advertise(inner: &Inner, found: Option<Vec<SocketAddr>>) -> Vec<SocketAddr> {
+    let mut endpoints = inner.endpoints.lock().expect("endpoints");
+    if let Some(found) = found {
+        *endpoints = found;
+    }
+    endpoints.retain(|a| inner.engine.may_use(a));
+    inner.engine.set_local_endpoints(endpoints.clone());
+    inner.control.set_endpoints(endpoints.clone());
+    endpoints.clone()
 }
 
 async fn discovery_loop(inner: std::sync::Weak<Inner>) {
@@ -2101,6 +2117,7 @@ mod tests {
 mod limit_tests {
     use super::*;
     use crate::testing::FakeCoordinator;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     async fn node(coord: &FakeCoordinator, kind: NodeKind) -> Mesh {
         let headers = match kind {
@@ -2157,6 +2174,72 @@ mod limit_tests {
         assert!(held[23].0.close_reason().is_none(), "the newest stays");
         client.shutdown();
         machine.shutdown();
+    }
+
+    /// A machine that died and started again (same identity) knows nothing of
+    /// the connections its peers still hold to it. They find out and dial it
+    /// again, rather than hang until the connection's idle timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_machine_is_reached_before_the_idle_timeout() {
+        async fn start(coord: &FakeCoordinator, identity: &std::path::Path) -> Mesh {
+            let mut cfg = MeshConfig::new(
+                coord.url.clone(),
+                NodeKind::Machine,
+                Some(identity.to_owned()),
+                crate::static_auth(vec![("x-cua-machine-id".into(), "machine-m".into())]),
+            );
+            cfg.relay_only = true;
+            let m = Mesh::start(cfg).await.unwrap();
+            m.wait_ready(Duration::from_secs(10)).await.unwrap();
+            let serving = m.clone();
+            tokio::spawn(async move {
+                while let Some(i) = serving.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = tokio::io::split(i.stream);
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+            m
+        }
+        async fn echoed(client: &Mesh, key: &PublicKey) -> bool {
+            let echo = async {
+                let mut s = client.open_stream(key, "echo", None).await.ok()?;
+                s.write_all(b"ping").await.ok()?;
+                let mut got = [0u8; 4];
+                s.read_exact(&mut got).await.ok()?;
+                (&got == b"ping").then_some(())
+            };
+            let answer = tokio::time::timeout(Duration::from_secs(3), echo).await;
+            matches!(answer, Ok(Some(())))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("m.json");
+        let coord = FakeCoordinator::start(proto::Mode::Account).await;
+        let machine = start(&coord, &identity).await;
+        let client = node(&coord, NodeKind::Client).await;
+        let key = client
+            .wait_machine("machine-m", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .node_key;
+        assert!(echoed(&client, &key).await);
+
+        // It dies: nothing it would say to its peers goes out.
+        machine.inner.shutdown.cancel();
+        machine.inner.engine.shutdown();
+        let again = start(&coord, &identity).await;
+        assert_eq!(again.node_key(), key);
+        let restarted = Instant::now();
+        while !echoed(&client, &key).await {
+            assert!(
+                restarted.elapsed() < Duration::from_secs(60),
+                "still on the connection of the machine that died"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        client.shutdown();
+        again.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

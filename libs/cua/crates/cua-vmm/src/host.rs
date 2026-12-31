@@ -213,7 +213,15 @@ fn write_atomic_with_mode(
 
 /// Makes a rename to `path` durable by syncing its directory. A file system
 /// that cannot sync a directory is no error; Windows has no such call.
-#[cfg(all(any(feature = "lume", feature = "microvm", feature = "qemu"), unix))]
+#[cfg(all(
+    any(
+        feature = "lume",
+        feature = "microvm",
+        feature = "qemu",
+        feature = "container"
+    ),
+    unix
+))]
 pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -233,7 +241,12 @@ pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(all(
-    any(feature = "lume", feature = "microvm", feature = "qemu"),
+    any(
+        feature = "lume",
+        feature = "microvm",
+        feature = "qemu",
+        feature = "container"
+    ),
     not(unix)
 ))]
 pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
@@ -270,7 +283,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// are on disk before the rename makes them visible, and the rename before
 /// this returns. `path` holds its old contents or the new ones, never an
 /// empty or cut-off file.
-#[cfg(any(feature = "lume", feature = "microvm"))]
+#[cfg(any(feature = "lume", feature = "microvm", feature = "container"))]
 pub(crate) fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic_with_mode(path, data, false, true)?;
     sync_parent(path)
@@ -281,6 +294,21 @@ pub(crate) fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// so the contents are never readable by others, even briefly.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic_with_mode(path, data, true, true)
+}
+
+/// Makes `dir` (and its missing parents) for its owner only, and takes other
+/// users' access to one that is already there: what is below it need not
+/// each be private. On Windows the user's profile already is.
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    cua_home::create_private_dirs(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 /// A shared temp `CUA_HOME` for unit tests in this crate (set once so tests

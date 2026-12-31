@@ -102,6 +102,7 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
             try_cached_preflight_window_owner(pid, wid)
         {
             crate::events::adopt_observed_window(&seen);
+            crate::windows::prewarm_panel_service_for_pid(seen.pid);
             return Ok(Window {
                 target,
                 seen,
@@ -112,6 +113,7 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
     }
     let seen = look_up(target)?;
     crate::events::adopt_observed_window(&seen);
+    crate::windows::prewarm_panel_service_for_pid(seen.pid);
     Ok(Window {
         target,
         on_current_space: on_current_space_for_description(&seen),
@@ -298,30 +300,10 @@ fn renderer(pid: i32) -> Renderer {
 }
 
 fn is_chromium(pid: i32) -> bool {
-    let identity = format!(
-        "{} {}",
-        apps::get_app_name_for_pid(pid).unwrap_or_default(),
-        apps::bundle_id_for_pid(pid).unwrap_or_default()
+    crate::browser::platform::is_chromium(
+        &apps::get_app_name_for_pid(pid).unwrap_or_default(),
+        &apps::bundle_id_for_pid(pid).unwrap_or_default(),
     )
-    .to_ascii_lowercase();
-    let browser = |token: &str| {
-        matches!(
-            token,
-            "chrome"
-                | "chromium"
-                | "brave"
-                | "edge"
-                | "vivaldi"
-                | "opera"
-                | "arc"
-                | "thorium"
-                | "iridium"
-                | "yandex"
-                | "helium"
-        )
-    };
-    let mut tokens = identity.split(|ch: char| !ch.is_ascii_alphanumeric());
-    tokens.any(browser)
 }
 
 /// Frameworks of apps that draw themselves, which can stop painting while the window is hidden.

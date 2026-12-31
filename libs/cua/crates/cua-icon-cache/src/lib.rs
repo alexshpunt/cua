@@ -51,9 +51,10 @@ const STALE_TEMP: Duration = Duration::from_secs(60 * 60);
 /// How every complete PNG ends.
 const PNG_END: &[u8] = b"IEND\xae\x42\x60\x82";
 
-/// A stable app identity.
+/// A stable app identity: the SHA-256 of its parts. The cache keeps thousands
+/// of keys, and a guest names its apps, so a key never holds the name itself.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct IconKey(String);
+pub struct IconKey([u8; 32]);
 
 impl IconKey {
     /// `scope` is where the app lives (`guest-linux:<image digest>`,
@@ -61,23 +62,21 @@ impl IconKey {
     /// hash) and `version` its version, when known. Case and surrounding
     /// space do not matter.
     pub fn new(scope: &str, app: &str, version: &str) -> Self {
-        let norm = |s: &str| s.trim().to_lowercase();
-        IconKey(format!(
-            "{}\u{1f}{}\u{1f}{}",
-            norm(scope),
-            norm(app),
-            norm(version)
-        ))
+        // The separator inside a part is escaped: a guest names its apps, and
+        // two different ones must not make the same key.
+        let norm = |s: &str| {
+            s.trim()
+                .to_lowercase()
+                .replace('\u{1e}', "\u{1e}e")
+                .replace('\u{1f}', "\u{1e}f")
+        };
+        let text = format!("{}\u{1f}{}\u{1f}{}", norm(scope), norm(app), norm(version));
+        IconKey(Sha256::digest(text.as_bytes()).into())
     }
 
-    /// The readable key.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// The file name stem on disk (hex of the key's SHA-256, 32 chars).
+    /// The file name stem on disk (the start of the key in hex, 32 chars).
     pub fn stem(&self) -> String {
-        hex::encode(&Sha256::digest(self.0.as_bytes())[..16])
+        hex::encode(&self.0[..16])
     }
 }
 
@@ -323,6 +322,14 @@ impl IconCache {
 
     /// Memory, then a remembered negative, then disk.
     pub fn lookup(&self, key: &IconKey) -> Lookup {
+        match self.lookup_memory(key) {
+            Lookup::Miss => self.lookup_disk(key),
+            known => known,
+        }
+    }
+
+    /// The part of [`IconCache::lookup`] that reads no file.
+    fn lookup_memory(&self, key: &IconKey) -> Lookup {
         {
             let mut m = self.memory.lock().expect("memory");
             m.tick += 1;
@@ -349,8 +356,12 @@ impl IconCache {
                 None => {}
             }
         }
-        if self.disk_negative(key) {
-            self.remember_negative(key);
+        Lookup::Miss
+    }
+
+    fn lookup_disk(&self, key: &IconKey) -> Lookup {
+        if let Some(age) = self.disk_negative(key) {
+            self.remember_negative(key, age);
             self.stats.lock().expect("stats").negative_hits += 1;
             return Lookup::Negative;
         }
@@ -364,16 +375,19 @@ impl IconCache {
     }
 
     /// Stores a fetched source (`None`: the app has no icon, remembered for
-    /// the negative TTL). Returns the normalized icon.
+    /// the negative TTL), in place of whatever was known about `key`. Returns
+    /// the normalized icon.
     pub fn put(&self, key: &IconKey, source: Option<&[u8]>) -> Option<Arc<Icon>> {
         let Some(icon) = source.and_then(normalize) else {
-            self.remember_negative(key);
+            self.forget(key);
+            self.remember_negative(key, Duration::ZERO);
             self.write_negative(key);
             return None;
         };
         self.write_disk(key, &icon);
         let icon = Arc::new(icon);
         self.remember(key, icon.clone());
+        self.negatives.lock().expect("negatives").remove(key);
         Some(icon)
     }
 
@@ -424,11 +438,19 @@ impl IconCache {
                     let mut inflight = locked(&self.inflight);
                     if let Some(rx) = inflight.get(key) {
                         waits.push((i, rx.clone()));
-                    } else {
-                        let (tx, rx) = watch::channel(None);
-                        inflight.insert(key.clone(), rx);
-                        owned.pending.insert(key.clone(), tx);
-                        indices.push(i);
+                        continue;
+                    }
+                    // Another caller's fetch may have landed since the lookup:
+                    // it is remembered before it stops being in flight.
+                    match self.lookup_memory(key) {
+                        Lookup::Hit(icon) => results[i] = Some(icon),
+                        Lookup::Negative => {}
+                        Lookup::Miss => {
+                            let (tx, rx) = watch::channel(None);
+                            inflight.insert(key.clone(), rx);
+                            owned.pending.insert(key.clone(), tx);
+                            indices.push(i);
+                        }
                     }
                 }
             }
@@ -480,10 +502,18 @@ impl IconCache {
         }
     }
 
-    /// Remembers in memory that the app has no icon, dropping answers that
-    /// expired (and, past [`MAX_NEGATIVES`], all of them: the disk still
-    /// knows).
-    fn remember_negative(&self, key: &IconKey) {
+    /// Drops the icon kept in memory for `key`.
+    fn forget(&self, key: &IconKey) {
+        let mut m = self.memory.lock().expect("memory");
+        if let Some((old, _)) = m.entries.remove(key) {
+            m.bytes -= old.size();
+        }
+    }
+
+    /// Remembers in memory that the app has no icon, as was found `age` ago,
+    /// dropping answers that expired (and, past [`MAX_NEGATIVES`], all of
+    /// them: the disk still knows).
+    fn remember_negative(&self, key: &IconKey, age: Duration) {
         let mut n = self.negatives.lock().expect("negatives");
         if n.len() >= MAX_NEGATIVES {
             n.retain(|_, at| at.elapsed() < self.config.negative_ttl);
@@ -491,7 +521,8 @@ impl IconCache {
                 n.clear();
             }
         }
-        n.insert(key.clone(), Instant::now());
+        let now = Instant::now();
+        n.insert(key.clone(), now.checked_sub(age).unwrap_or(now));
     }
 
     fn paths(&self, key: &IconKey) -> Option<(PathBuf, PathBuf, PathBuf)> {
@@ -508,24 +539,19 @@ impl IconCache {
         Some(self.dir.as_ref()?.join(format!("{}.none", key.stem())))
     }
 
-    /// A `<key>.none` file younger than the negative TTL.
-    fn disk_negative(&self, key: &IconKey) -> bool {
-        let Some(path) = self.negative_path(key) else {
-            return false;
-        };
-        let Some(age) = std::fs::symlink_metadata(&path)
+    /// The age of a `<key>.none` file younger than the negative TTL.
+    fn disk_negative(&self, key: &IconKey) -> Option<Duration> {
+        let path = self.negative_path(key)?;
+        let age = std::fs::symlink_metadata(&path)
             .ok()
             .filter(std::fs::Metadata::is_file)
             .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-        else {
-            return false;
-        };
+            .and_then(|t| t.elapsed().ok())?;
         if age < self.config.negative_ttl {
-            return true;
+            return Some(age);
         }
         let _ = std::fs::remove_file(&path);
-        false
+        None
     }
 
     fn write_negative(&self, key: &IconKey) {
@@ -534,6 +560,12 @@ impl IconCache {
         };
         if cua_home::guard_write(dir).is_err() {
             return;
+        }
+        // The icon it had would be found again once the negative expires.
+        if let Some((png2, png1, svg)) = self.paths(key) {
+            for old in [png2, png1, svg] {
+                let _ = std::fs::remove_file(old);
+            }
         }
         match std::fs::create_dir_all(dir).and_then(|_| write_atomic(&path, b"")) {
             Ok(()) => self.trim_disk(),
@@ -704,8 +736,9 @@ fn touch(path: &Path) {
 #[cfg(test)]
 mod tests;
 
-/// Most memory the previews of a [`Thumbnails`] take. The guest picks a
-/// preview's bytes, so their number alone bounds nothing.
+/// Most memory the previews of a [`Thumbnails`] take, with their keys. The
+/// guest picks a preview's bytes and its window's id, so their number alone
+/// bounds nothing.
 const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
 
 /// Live window previews (the teleport picker's tiles, window-drag
@@ -757,13 +790,14 @@ impl Thumbnails {
         let value = png.map(Arc::new);
         let mut entries = self.entries.lock().expect("thumbnails");
         entries.retain(|k, (at, _)| k != key && at.elapsed() < self.ttl);
-        let size = |v: &Option<Arc<Vec<u8>>>| v.as_ref().map_or(0, |b| b.len());
-        let new = size(&value);
+        let size =
+            |key: &str, v: &Option<Arc<Vec<u8>>>| key.len() + v.as_ref().map_or(0, |b| b.len());
+        let new = size(key, &value);
         if new > MAX_PREVIEW_BYTES {
             return value;
         }
         while entries.len() >= self.capacity
-            || entries.values().map(|(_, v)| size(v)).sum::<usize>() + new > MAX_PREVIEW_BYTES
+            || entries.iter().map(|(k, (_, v))| size(k, v)).sum::<usize>() + new > MAX_PREVIEW_BYTES
         {
             let Some(oldest) = entries
                 .iter()

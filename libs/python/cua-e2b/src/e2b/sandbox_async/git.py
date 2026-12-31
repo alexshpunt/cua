@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Literal, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
-from e2b.exceptions import GitUpstreamException
+from e2b.exceptions import GitUpstreamException, InvalidArgumentException
 
 GitResetMode = Literal["soft", "mixed", "hard", "merge", "keep"]
 
@@ -175,6 +175,16 @@ def _lines(*values: Optional[str]) -> str:
     return "".join(f"{v or ''}\n" for v in values)
 
 
+def _name(what: str, value: str) -> str:
+    """The name of a remote, branch or commit for a git command line. git would
+    take one that starts with a dash as an option, and some of those run a
+    program (`--upload-pack=<command>`). `--` is no guard: `git pull` hands the
+    name on without it. No remote, branch or commit has such a name."""
+    if value.startswith("-") and value != "-":  # `-` is the previous branch
+        raise InvalidArgumentException(f"a git {what} cannot start with '-': {value!r}")
+    return value
+
+
 # A credential helper that answers from its environment.
 _HELPER = (
     '!f() { test "$1" = get || exit 0; '
@@ -292,11 +302,12 @@ class Git:
         clean, url_username, url_password = _split_credentials(url)
         if not (username or password):
             username, password = url_username, url_password
-        args = ["clone", clean]
+        args = ["clone"]
         if branch:
             args += ["--branch", branch, "--single-branch"]
         if depth:
             args += ["--depth", str(depth)]
+        args += ["--", clean]  # a URL like `--upload-pack=<program>` is no option
         if path:
             args.append(path)
         if not (username or password):
@@ -332,6 +343,7 @@ class Git:
             "init",
             *(["--bare"] if bare else []),
             *(["--initial-branch", initial_branch] if initial_branch else []),
+            "--",
             path,
         ]
         return await self._git(args, None, envs, user, cwd, timeout, request_timeout)
@@ -349,6 +361,7 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
+        _name("remote", name)
         clean, username, password = _split_credentials(url)
         if (
             overwrite
@@ -356,11 +369,23 @@ class Git:
             is not None
         ):
             r = await self._git(
-                ["remote", "set-url", name, clean], path, envs, user, cwd, timeout, request_timeout
+                ["remote", "set-url", "--", name, clean],
+                path,
+                envs,
+                user,
+                cwd,
+                timeout,
+                request_timeout,
             )
         else:
             r = await self._git(
-                ["remote", "add", name, clean], path, envs, user, cwd, timeout, request_timeout
+                ["remote", "add", "--", name, clean],
+                path,
+                envs,
+                user,
+                cwd,
+                timeout,
+                request_timeout,
             )
         if username or password:
             await self._store_url(path, name, url, envs, user, cwd, timeout, request_timeout)
@@ -379,7 +404,8 @@ class Git:
         request_timeout=None,
     ) -> Optional[str]:
         r = await self._commands.run(
-            shlex.join(["git", "-C", path, "remote", "get-url", name]) + " 2>/dev/null || true",
+            shlex.join(["git", "-C", path, "remote", "get-url", _name("remote", name)])
+            + " 2>/dev/null || true",
             envs=envs,
             user=user,
             cwd=cwd,
@@ -450,8 +476,15 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
+        # Without `--`, a name that is no branch but a file discards its changes.
         return await self._git(
-            ["checkout", branch], path, envs, user, cwd, timeout, request_timeout
+            ["checkout", _name("branch", branch), "--"],
+            path,
+            envs,
+            user,
+            cwd,
+            timeout,
+            request_timeout,
         )
 
     async def delete_branch(
@@ -466,7 +499,7 @@ class Git:
         request_timeout=None,
     ):
         return await self._git(
-            ["branch", "-D" if force else "-d", branch],
+            ["branch", "-D" if force else "-d", _name("branch", branch)],
             path,
             envs,
             user,
@@ -527,7 +560,7 @@ class Git:
         args = [
             "reset",
             *([f"--{mode}"] if mode else []),
-            *([target] if target else []),
+            *([_name("target", target)] if target else []),
             *(["--", *paths] if paths else []),
         ]
         return await self._git(args, path, envs, user, cwd, timeout, request_timeout)
@@ -580,7 +613,7 @@ class Git:
     async def _with_remote_auth(
         self, op, path, remote, username, password, envs, user, cwd, timeout, request_timeout, extra
     ):
-        remote = remote or "origin"
+        remote = _name("remote", remote or "origin")
         if not (username or password):
             return await self._git(
                 [op, remote, *extra], path, envs, user, cwd, timeout, request_timeout
@@ -620,9 +653,9 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
-        extra = [*([branch] if branch else [])]
+        extra = [*([_name("branch", branch)] if branch else [])]
         if set_upstream and branch:
-            name = remote or "origin"
+            name = _name("remote", remote or "origin")
             rest = (envs, user, cwd, timeout, request_timeout)
             if not (username or password):
                 return await self._git(["push", "-u", name, branch], path, *rest)
@@ -666,7 +699,7 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
-        extra = [*([branch] if branch else [])]
+        extra = [*([_name("branch", branch)] if branch else [])]
         if not remote and not branch and not (username or password):
             return await self._git(["pull"], path, envs, user, cwd, timeout, request_timeout)
         if not branch and (username or password):
@@ -707,7 +740,7 @@ class Git:
         request_timeout=None,
     ):
         return await self._git(
-            ["config", *self._scope(scope, path), key, value],
+            ["config", *self._scope(scope, path), "--", key, value],
             path if scope == "local" else None,
             envs,
             user,

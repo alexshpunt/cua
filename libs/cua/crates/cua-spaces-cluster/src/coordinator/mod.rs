@@ -1306,7 +1306,7 @@ impl Coordinator {
     // ---- submitting -------------------------------------------------------
 
     /// Puts back the limit run `run` was recorded with: a submit that is
-    /// refused leaves none of its own on somebody else's run.
+    /// refused or not recorded leaves none of its own on the run.
     async fn restore_run_limit(&self, run: &str) {
         let r = run.to_string();
         let recorded = self.store.call(move |c| store::run_limit(c, &r)).await;
@@ -1332,9 +1332,12 @@ impl Coordinator {
         if run.trim().is_empty() {
             return Err(CoordError::Invalid("a run needs an id".into()));
         }
+        if let Some(why) = cua_cluster::model::bad_run_id(run) {
+            return Err(CoordError::Invalid(why));
+        }
         for j in &jobs {
-            if j.spec.argv.is_empty() {
-                return Err(CoordError::Invalid(format!("job {} has no command", j.key)));
+            if let Some(why) = j.spec.unrunnable() {
+                return Err(CoordError::Invalid(format!("job {:?}: {why}", j.key)));
             }
         }
         let n = jobs.len();
@@ -1356,17 +1359,19 @@ impl Coordinator {
                 now_ms: now_ms(),
                 jobs,
             }])
-            .await
-            .map_err(CoordError::Store)?;
-        let out = match outs.into_iter().next() {
-            Some(OpOut::Submitted(v)) => v,
-            Some(OpOut::Refused(why)) => {
+            .await;
+        let out = match outs.map(|o| o.into_iter().next()) {
+            Ok(Some(OpOut::Submitted(v))) => v,
+            other => {
                 if concurrency > 0 {
                     self.restore_run_limit(run).await;
                 }
-                return Err(CoordError::Conflict(why));
+                return Err(match other {
+                    Ok(Some(OpOut::Refused(why))) => CoordError::Conflict(why),
+                    Ok(_) => CoordError::Store("the submit was not recorded".into()),
+                    Err(e) => CoordError::Store(e),
+                });
             }
-            _ => return Err(CoordError::Store("the submit was not recorded".into())),
         };
         if let Some(top) = out.iter().map(|(id, _)| *id).max() {
             self.max_job
@@ -3862,6 +3867,105 @@ mod tests {
             let g = c.sched.lock().unwrap();
             assert_eq!(g.run_limits.get(run).copied().unwrap_or(0), own, "{run}");
         }
+    }
+
+    /// A job every host refuses is refused at the submit: a host's refusal
+    /// means "no room here", so it would be offered again for ever.
+    #[tokio::test]
+    async fn a_job_no_host_runs_is_refused_at_the_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = coordinator(dir.path()).await;
+        let ok = || JobSpec {
+            argv: vec!["true".into()],
+            ..Default::default()
+        };
+        let blank = JobSpec {
+            argv: vec![" ".into()],
+            ..ok()
+        };
+        let large = JobSpec {
+            bundle: vec![0; cua_cluster::model::MAX_BUNDLE + 1],
+            ..ok()
+        };
+        let control = JobSpec {
+            run_id: "r\u{1}".into(),
+            ..ok()
+        };
+        for (run, spec) in [("r", blank), ("r", large), ("r", control), ("r\u{1}", ok())] {
+            let job = NewJob {
+                key: "k".into(),
+                spec: spec.clone(),
+                max_attempts: 1,
+            };
+            let e = c.submit(run, 1, vec![job]).await;
+            assert!(matches!(e, Err(CoordError::Invalid(_))), "{e:?}");
+            let gang = gang::GangSpec {
+                min: 1,
+                max: 1,
+                retries: 1,
+                spec,
+                policy: Default::default(),
+            };
+            let e = c.submit_gang(run, gang).await;
+            assert!(matches!(e, Err(CoordError::Invalid(_))), "{e:?}");
+        }
+        let rows: i64 = c
+            .store()
+            .call(|c| {
+                c.query_row(
+                    "SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM gangs)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "nothing was recorded");
+        assert!(c.sched.lock().unwrap().run_limits.is_empty());
+        c.stop();
+    }
+
+    /// A submit the pool log does not take leaves no limit behind either: the
+    /// run is submitted again with another one.
+    #[tokio::test]
+    async fn a_submit_that_is_not_recorded_leaves_no_limit_on_the_run() {
+        struct NoRoom;
+        #[async_trait::async_trait]
+        impl Journal for NoRoom {
+            fn replicated(&self) -> bool {
+                true
+            }
+            async fn append(
+                &self,
+                from: u64,
+                entries: Vec<journal::LogEntry>,
+            ) -> Result<u64, JournalError> {
+                if entries.iter().any(|e| e.kind == "submit") {
+                    return Err(JournalError::TooLarge("over the limit".into()));
+                }
+                Ok(from + entries.len() as u64)
+            }
+            async fn snapshot(&self, _: u64, _: Vec<u8>) -> Result<(), JournalError> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = Coordinator::start_with(Config::new(dir.path()), None, Arc::new(NoRoom))
+            .await
+            .unwrap();
+        let job = NewJob {
+            key: "r/0".into(),
+            spec: JobSpec {
+                argv: vec!["true".into()],
+                ..Default::default()
+            },
+            max_attempts: 1,
+        };
+        let e = c.submit("r", 1, vec![job]).await;
+        assert!(matches!(e, Err(CoordError::Store(_))), "{e:?}");
+        assert_eq!(c.sched.lock().unwrap().run_limits.get("r"), None);
+        c.stop();
     }
 
     /// A removed host that is added again while it is still out of reach has

@@ -118,7 +118,10 @@ pub struct ProcessEntry {
     /// `StartProcessRequest.epoch` (0: unfenced).
     epoch: u64,
     config: ProcessConfig,
-    pty: Option<PtyMaster>,
+    /// Set when it runs under a PTY. The master is let go as the process
+    /// ends: an ended entry is kept for a while, and must not keep a
+    /// terminal with it.
+    pty: Option<Mutex<Option<PtyMaster>>>,
     started_at: SystemTime,
     output: Arc<Output>,
     input: tokio::sync::Mutex<InputState>,
@@ -142,6 +145,11 @@ impl ProcessEntry {
     /// Its output ring.
     pub fn output(&self) -> &Arc<Output> {
         &self.output
+    }
+
+    /// Its PTY, while it has one and has not ended.
+    fn pty_master(&self) -> Option<PtyMaster> {
+        self.pty.as_ref()?.lock().expect("pty lock").clone()
     }
 
     /// Waits until it has ended, and how.
@@ -375,7 +383,11 @@ impl ProcessEntry {
 /// Registry of managed processes.
 pub struct ProcessManager {
     ctx: ServerContext,
+    /// Held briefly: calls take it on the runtime's workers.
     entries: Mutex<Vec<Arc<ProcessEntry>>>,
+    /// Held by one start at a time, from its checks until its process is in
+    /// `entries`. Taken before `entries`, and only on a blocking thread.
+    starting: Mutex<()>,
     next_id: AtomicU64,
     /// The exec ledger and fencing epoch, opened on first use so servers
     /// that never see a `request_id` or epoch never touch the data dir.
@@ -411,6 +423,7 @@ impl ProcessManager {
         let manager = Arc::new(Self {
             ctx,
             entries: Mutex::new(Vec::new()),
+            starting: Mutex::new(()),
             next_id: AtomicU64::new(1),
             ledger: Mutex::new(None),
         });
@@ -467,6 +480,7 @@ impl ProcessManager {
     /// Applies a request's fencing epoch: 0 passes, lower than current is
     /// refused, higher advances the epoch and kills every running process
     /// started with a lower non-zero epoch. Returns how many were killed.
+    /// Blocking: it waits for a start that is under way.
     pub fn fence(&self, epoch: u64) -> Result<u32, Status> {
         if epoch == 0 {
             return Ok(0);
@@ -485,6 +499,8 @@ impl ProcessManager {
         if !advanced {
             return Ok(0);
         }
+        // A start that saw the old epoch lists its process first.
+        let _starting = self.starting.lock().expect("start lock");
         let stale: Vec<Arc<ProcessEntry>> = self
             .entries
             .lock()
@@ -681,8 +697,26 @@ impl ProcessManager {
         })
     }
 
+    /// [`Self::start`] on a blocking thread, then `with` what it did. A caller
+    /// that goes away does not stop the start: `with` runs all the same, and
+    /// its result is dropped.
+    pub async fn start_off_worker<T: Send + 'static>(
+        self: &Arc<Self>,
+        request: StartProcessRequest,
+        with: impl FnOnce(Started) -> T + Send + 'static,
+    ) -> Result<T, Status> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.start(&request).map(with))
+            .await
+            .map_err(|e| crate::error::internal(format!("process start: {e}")))?
+    }
+
     /// Starts a process. Returns the entry, or a `ProcessEnd` describing why
     /// it could not start.
+    ///
+    /// Blocking: the working directory or the executable may be on the Cua
+    /// Volume, which this runtime serves, so on a worker it could wait for
+    /// itself ([`Self::start_off_worker`]).
     pub fn start(self: &Arc<Self>, request: &StartProcessRequest) -> Result<Started, Status> {
         if request.request_id.len() > ledger::MAX_REQUEST_ID {
             return Err(crate::error::invalid(format!(
@@ -699,9 +733,10 @@ impl ProcessManager {
         self.fence(request.epoch)?;
         let request_id = request.request_id.as_str();
 
+        let starting = self.starting.lock().expect("start lock");
         let mut entries = self.entries.lock().expect("registry lock");
         if request.epoch != 0 {
-            // Again under the registry lock: the epoch may have advanced since
+            // Again under the start lock: the epoch may have advanced since
             // `fence`, and whoever advanced it has then listed the processes
             // to kill without this one.
             let current = self.with_ledger(|ledger| ledger.epoch())?;
@@ -713,7 +748,7 @@ impl ProcessManager {
             if let Some(existing) = entries.iter().rev().find(|e| e.request_id == request_id) {
                 return Ok(Started::Attached(existing.clone()));
             }
-            // Under the registry lock, so a concurrent start of the same key
+            // Under the start lock, so a concurrent start of the same key
             // cannot slip between the lookup and the `started` record.
             let known = self.with_ledger(|ledger| ledger.get(request_id).cloned())?;
             if let Some(record) = known {
@@ -739,6 +774,7 @@ impl ProcessManager {
             // An exited process's tag may be reused: evict the old entry.
             entries.retain(|e| e.tag != request.tag);
         }
+        drop(entries);
         let started_at = SystemTime::now();
         if !request_id.is_empty() {
             let record = ledger::Record {
@@ -761,11 +797,25 @@ impl ProcessManager {
             }
             Ok(Started::Failed(end))
         };
-        if !spec.cwd.is_dir() {
+        #[cfg(test)]
+        crate::filesystem::offworker::testing::arming(&spec.cwd);
+        // Only what is certain is refused here. This process may not be able to
+        // look at a directory that the process's own user can enter.
+        let bad_cwd = match std::fs::metadata(&spec.cwd) {
+            Ok(meta) if meta.is_dir() => None,
+            Ok(_) => Some("is not a directory"),
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                    Some("does not exist")
+                }
+                _ => None,
+            },
+        };
+        if let Some(why) = bad_cwd {
             return failed(
                 self,
                 ProcessEnd {
-                    error: format!("working directory {} does not exist", spec.cwd.display()),
+                    error: format!("working directory {} {why}", spec.cwd.display()),
                     ended_at: Some(crate::util::now_ts()),
                     ..Default::default()
                 },
@@ -782,7 +832,11 @@ impl ProcessManager {
                 let message = if error.kind() == std::io::ErrorKind::NotFound {
                     format!("executable not found: {}", spec.command)
                 } else {
-                    format!("failed to start {}: {error}", spec.command)
+                    format!(
+                        "failed to start {} in {}: {error}",
+                        spec.command,
+                        spec.cwd.display()
+                    )
                 };
                 return failed(
                     self,
@@ -815,7 +869,7 @@ impl ProcessManager {
             request_id: request.request_id.clone(),
             epoch: request.epoch,
             config,
-            pty: pty.clone(),
+            pty: pty.clone().map(|master| Mutex::new(Some(master))),
             started_at,
             output: Arc::new(if request_id.is_empty() {
                 Output::new(scrollback)
@@ -831,8 +885,11 @@ impl ProcessManager {
             #[cfg(not(unix))]
             kill: Mutex::new(Some(kill_tx)),
         });
-        entries.push(entry.clone());
-        drop(entries);
+        self.entries
+            .lock()
+            .expect("registry lock")
+            .push(entry.clone());
+        drop(starting);
 
         // Readers.
         let mut readers = Vec::new();
@@ -895,7 +952,7 @@ impl ProcessManager {
             // ConPTY keeps the output pipe open after the child exits;
             // closing the pseudo console lets the reader reach EOF.
             #[cfg(windows)]
-            if let Some(master) = waited.pty.clone() {
+            if let Some(master) = waited.pty_master() {
                 let _ = tokio::task::spawn_blocking(move || master.close()).await;
             }
             // Drain what the readers still have, bounded.
@@ -925,6 +982,9 @@ impl ProcessManager {
                 Err(error) => end.error = format!("wait failed: {error}"),
             }
             *waited.end.lock().expect("end lock") = Some((end.clone(), Instant::now()));
+            if let Some(pty) = &waited.pty {
+                pty.lock().expect("pty lock").take();
+            }
             if !waited.request_id.is_empty() {
                 // Recorded before the output closes, so a client that saw
                 // `ProcessEnd` finds the outcome in the ledger.
@@ -1060,7 +1120,7 @@ fn inherited_env(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> BTreeMap<String, String> {
     vars.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(key, _)| !spawn::SCRUBBED_ENV.contains(&key.as_str()))
+        .filter(|(key, _)| !crate::secrets::ENV_VARS.contains(&key.as_str()))
         .collect()
 }
 
@@ -1451,45 +1511,56 @@ impl ProcessService for ProcessServiceImpl {
         let keepalive = keepalive_interval(request.get_ref().keepalive_interval.as_ref(), &request);
         let body = request.into_inner();
         let wrap = |event| StartProcessResponse { event: Some(event) };
-        match self.manager.start(&body)? {
-            Started::New(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry,
-                0,
-                keepalive,
-                body.kill_on_disconnect,
-                false,
-                wrap,
-            )))),
-            // A retry of a known request: replay everything retained from
-            // the start, never run it again. A retry never kills the
-            // original on disconnect.
-            Started::Attached(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry, 0, keepalive, false, true, wrap,
-            )))),
-            Started::Replay(record) => {
-                let events: Vec<_> = replay_events(record)
-                    .into_iter()
-                    .map(|e| Ok(wrap(e)))
-                    .collect();
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
-            }
-            Started::Failed(end) => {
-                let events = vec![
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::Start(ProcessStart {
-                            tag: body.tag.clone(),
-                            started_at: end.ended_at,
-                            request_id: body.request_id.clone(),
-                            ..Default::default()
+        let (kill_on_disconnect, tag, request_id) = (
+            body.kill_on_disconnect,
+            body.tag.clone(),
+            body.request_id.clone(),
+        );
+        // Subscribed where it starts: a caller that is gone by then has
+        // disconnected, which may have to end the process.
+        let events = move |started| -> Self::StartProcessStream {
+            match started {
+                Started::New(entry) => Box::pin(subscribe(
+                    entry,
+                    0,
+                    keepalive,
+                    kill_on_disconnect,
+                    false,
+                    wrap,
+                )),
+                // A retry of a known request: replay everything retained from
+                // the start, never run it again. A retry never kills the
+                // original on disconnect.
+                Started::Attached(entry) => {
+                    Box::pin(subscribe(entry, 0, keepalive, false, true, wrap))
+                }
+                Started::Replay(record) => {
+                    let events: Vec<_> = replay_events(record)
+                        .into_iter()
+                        .map(|e| Ok(wrap(e)))
+                        .collect();
+                    Box::pin(tokio_stream::iter(events))
+                }
+                Started::Failed(end) => {
+                    let events = vec![
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::Start(ProcessStart {
+                                tag,
+                                started_at: end.ended_at,
+                                request_id,
+                                ..Default::default()
+                            })),
                         })),
-                    })),
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::End(end)),
-                    })),
-                ];
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::End(end)),
+                        })),
+                    ];
+                    Box::pin(tokio_stream::iter(events))
+                }
             }
-        }
+        };
+        let stream = self.manager.start_off_worker(body, events).await?;
+        Ok(Response::new(stream))
     }
 
     async fn connect_process(
@@ -1611,20 +1682,22 @@ impl ProcessService for ProcessServiceImpl {
     ) -> Result<Response<ResizePtyResponse>, Status> {
         let body = request.into_inner();
         let entry = self.manager.select(body.process.as_ref())?;
-        let Some(master) = &entry.pty else {
+        if entry.pty.is_none() {
             return Err(status(
                 Code::FailedPrecondition,
                 ErrorReason::Unspecified,
                 "process does not run under a PTY",
             ));
-        };
+        }
         let size = body
             .size
             .ok_or_else(|| crate::error::invalid("size is required"))?;
         if size.cols == 0 || size.rows == 0 {
             return Err(crate::error::invalid("cols and rows must be at least 1"));
         }
-        master
+        entry
+            .pty_master()
+            .ok_or_else(process_exited)?
             .resize(
                 size.cols.min(u16::MAX as u32) as u16,
                 size.rows.min(u16::MAX as u32) as u16,
@@ -1655,7 +1728,10 @@ impl ProcessService for ProcessServiceImpl {
         request: Request<AdvanceEpochRequest>,
     ) -> Result<Response<AdvanceEpochResponse>, Status> {
         let body = request.into_inner();
-        let killed = self.manager.fence(body.epoch)?;
+        let manager = self.manager.clone();
+        let killed = tokio::task::spawn_blocking(move || manager.fence(body.epoch))
+            .await
+            .map_err(|e| crate::error::internal(format!("epoch change: {e}")))??;
         Ok(Response::new(AdvanceEpochResponse {
             epoch: self.manager.epoch()?,
             killed,
@@ -1941,6 +2017,101 @@ mod tests {
         }
     }
 
+    /// Whether this process holds the master of the terminal `slave`.
+    #[cfg(unix)]
+    fn holds_master_of(slave: &str) -> bool {
+        extern "C" {
+            fn ptsname_r(fd: libc::c_int, buf: *mut libc::c_char, len: usize) -> libc::c_int;
+        }
+        (0..4096).any(|fd| {
+            let mut name = [0u8; 128];
+            // SAFETY: a buffer of the given length; a descriptor that is
+            // closed or not a master is an error.
+            let rc = unsafe { ptsname_r(fd, name.as_mut_ptr().cast(), name.len()) };
+            let len = name.iter().position(|b| *b == 0).unwrap_or(0);
+            rc == 0 && &name[..len] == slave.as_bytes()
+        })
+    }
+
+    /// Ended processes stay listed; their terminals must not stay open, or
+    /// enough short commands use up every terminal and descriptor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_process_lets_go_of_its_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        // The line end is printf's: not every `tty` ends its line (uutils
+        // 0.10, the one in Ubuntu 26.04, does not).
+        let line = r#"printf '%s\n' "$(tty)"; read line"#;
+        let mut request = sh(dir.path(), line, "", 0);
+        request.pty = Some(cua_proto::env::v1::PtyConfig::default());
+        let entry = new_entry(manager.start(&request).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let slave = loop {
+            let read = entry.output.read_from(0, 1024);
+            let text: Vec<u8> = read.chunks.iter().flat_map(|c| c.data.to_vec()).collect();
+            let text = String::from_utf8(text).unwrap();
+            if let Some((name, _)) = text.split_once("\r\n") {
+                break name.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line with the terminal's name: output {text:?}, end {:?}",
+                entry.end_event()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            holds_master_of(&slave),
+            "{slave} is not found while it runs"
+        );
+
+        let input = cua_proto::env::v1::ProcessInput {
+            input: Some(Input::Pty(b"\n".to_vec())),
+        };
+        apply_input(&entry, Some(&input), 0, "").await.unwrap();
+        exited(&entry).await;
+        while holds_master_of(&slave) {
+            assert!(Instant::now() < deadline, "{slave} is still open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let listed = manager.list(true, "");
+        assert!(listed.iter().any(|p| p.pid == entry.pid() && p.pty));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_working_directory_out_of_reach_is_not_called_missing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root reaches everything.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        let cwd = locked.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let manager = manager_in(dir.path());
+        let error = |cwd: &std::path::Path| match manager.start(&sh(cwd, "true", "", 0)) {
+            Ok(Started::Failed(end)) => end.error,
+            _ => panic!("it started"),
+        };
+        mode(0o000);
+        let out_of_reach = error(&cwd);
+        mode(0o700);
+        assert!(
+            out_of_reach.contains("ermission denied") && !out_of_reach.contains("does not exist"),
+            "{out_of_reach}"
+        );
+        assert!(error(&locked.join("none")).contains("does not exist"));
+        let file = locked.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(error(&file).contains("is not a directory"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn request_id_runs_once_across_retries_and_restarts() {
@@ -2219,6 +2390,76 @@ mod tests {
         let refused = starting.await.unwrap().unwrap_err();
         let info = crate::error::error_info(&refused).unwrap();
         assert_eq!(info.reason, ErrorReason::StaleEpoch as i32);
+    }
+
+    /// A working directory on the Cua Volume answers only once this runtime
+    /// has served it, so a start must not hold the runtime's worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let service = ProcessServiceImpl::new(manager_in(dir.path()));
+        let ran = runs_while_arming(dir.path());
+        let request = Request::new(sh(dir.path(), "true", "", 0));
+        assert!(service.start_process(request).await.is_ok());
+        ran.await.unwrap();
+    }
+
+    /// Nor may it hold the registry, which every other process call takes on
+    /// a worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_calls_are_answered_while_a_process_starts() {
+        use crate::filesystem::offworker::testing::works_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        let answered = {
+            let manager = manager.clone();
+            works_while_arming(dir.path(), move || {
+                assert!(manager.list(true, "").is_empty(), "not started yet");
+            })
+        };
+        let starting = {
+            let request = sh(dir.path(), "true", "", 0);
+            tokio::task::spawn_blocking(move || manager.start(&request).map(new_entry))
+        };
+        starting.await.unwrap().unwrap();
+        answered.await.unwrap();
+    }
+
+    /// The supervisor of a service starts its process on the same runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_service_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let services =
+            services::ServiceManager::start(manager_in(dir.path()), &dir.path().join("data"));
+        let ran = runs_while_arming(&cwd);
+        let spec = cua_proto::env::v1::ServiceSpec {
+            name: "web".into(),
+            config: sh(&cwd, "sleep 30", "", 0).config,
+            ..Default::default()
+        };
+        services.put(spec).await.unwrap();
+        ran.await.unwrap();
+        services.delete("web").await.unwrap();
+    }
+
+    #[test]
+    fn no_secret_is_inherited_in_any_spelling() {
+        let mut vars = vec![("KEPT".into(), "value".into())];
+        for prefix in ["CUA_ENV", "CUA_SPACESD", "CUA_GUESTD"] {
+            for secret in ["TOKEN", "LOGIN_KEYCHAIN_PW"] {
+                vars.push((format!("{prefix}_{secret}").into(), "secret".into()));
+            }
+        }
+        vars.push(("CUA_RELAY_TOKEN".into(), "secret".into()));
+        let env = inherited_env(vars.into_iter());
+        assert_eq!(env, BTreeMap::from([("KEPT".into(), "value".into())]));
     }
 
     #[cfg(unix)]

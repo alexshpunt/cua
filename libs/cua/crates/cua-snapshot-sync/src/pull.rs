@@ -8,13 +8,20 @@
 //! thrown away and asked of the next source (of the same one again when the
 //! bytes it added to came from another). A source that sends more than the
 //! file's size is cut off there. A few files download at once, for as long as
-//! somebody waits for the pull.
+//! somebody waits for the pull, and as long as they leave the disk some free
+//! space: a pull that cannot fit is refused before it starts.
 //!
 //! A host is asked with a read grant, so [`HttpSource`] sends it only where
 //! it was meant to go: over `https`, or over plain `http` to an address of
-//! your own network, and never on to where a redirect points.
+//! your own network (which a cloud's metadata service is not, wherever it
+//! answers), only for a snapshot file, and never on to where a redirect
+//! points.
+//!
+//! This host makes the request, so whoever names a source reaches what this
+//! host reaches. One that somebody other than its owner names
+//! ([`NamedBy::Another`]) must also be another machine.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,10 +31,15 @@ use futures_util::StreamExt as _;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::store::Store;
-use crate::{Error, Manifest, Progress, ProgressFn, Result};
+use crate::{Error, HTTP_BASE, Manifest, Progress, ProgressFn, Result};
 
 /// Files downloading at once.
 pub const PARALLEL_FILES: usize = 4;
+
+/// Free disk a pull leaves alone: the sandboxes of this host write to it too.
+const KEEP_FREE_BYTES: u64 = 1 << 30;
+/// How often a running pull looks at the free disk.
+const DISK_CHECK: Duration = Duration::from_millis(250);
 
 /// Somewhere a file can come from.
 #[async_trait::async_trait]
@@ -46,10 +58,39 @@ pub trait BlobSource: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Whether `ip` is a cloud's metadata service at an address that otherwise
+/// looks like one of your own network. The link-local ones
+/// (`169.254.169.254`, ...) and Azure's public `168.63.129.16` never do.
+fn is_cloud_metadata(ip: IpAddr) -> bool {
+    match ip {
+        // Alibaba Cloud, in a block Tailscale gives to no machine.
+        IpAddr::V4(v4) => v4 == Ipv4Addr::new(100, 100, 100, 200),
+        IpAddr::V6(v6) => {
+            // All of AWS's fd00:ec2::/32: instance metadata (::254), EKS
+            // credentials (::23), DNS and time.
+            v6.segments()[..2] == [0xfd00, 0xec2]
+                || [
+                    // Google Cloud
+                    Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+                    // Oracle Cloud
+                    Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+                    // Scaleway
+                    Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42),
+                ]
+                .contains(&v6)
+        }
+    }
+}
+
 /// Whether plain HTTP may carry a read grant to `ip`: loopback, a private LAN
-/// address or a Tailscale one, the peers a host serves its files to.
+/// address or a Tailscale one, the peers a host serves its files to, and
+/// never a cloud's metadata service.
 fn is_own_network(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
+    let ip = ip.to_canonical();
+    if is_cloud_metadata(ip) {
+        return false;
+    }
+    match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
             // RFC 6598 shared address space (Tailscale's range).
@@ -60,12 +101,62 @@ fn is_own_network(ip: IpAddr) -> bool {
     }
 }
 
-/// The addresses of a plain-HTTP host name, all of them on your own network.
-/// The client connects to exactly these: there is no second lookup.
-struct OwnNetworkOnly;
+/// Who named a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedBy {
+    /// This host's owner.
+    Owner,
+    /// Another account the host is shared with.
+    Another,
+}
 
-impl reqwest::dns::Resolve for OwnNetworkOnly {
+/// Whether `ip` is this machine's: loopback, or an address one of its
+/// interfaces has (only those can be bound).
+fn is_this_machine(ip: IpAddr) -> bool {
+    ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// Whether `ip` can only be something near this machine that is no host of
+/// yours: link-local, a cloud's own services, or no single machine at all.
+fn is_no_host(ip: IpAddr) -> bool {
+    is_cloud_metadata(ip)
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || match ip {
+            IpAddr::V4(v4) => {
+                v4.is_link_local()
+                    || v4.is_broadcast()
+                    // Azure's wireserver.
+                    || v4 == Ipv4Addr::new(168, 63, 129, 16)
+            }
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        }
+}
+
+/// Why a source `by` named may not be at `ip`, or `None`.
+fn address_refusal(by: NamedBy, https: bool, ip: IpAddr) -> Option<String> {
+    let real = ip.to_canonical();
+    if !https && !is_own_network(real) {
+        return Some(format!(
+            "plain HTTP is only used on your own network, and {ip} is not on it"
+        ));
+    }
+    if by == NamedBy::Another && (is_no_host(real) || is_this_machine(real)) {
+        return Some(format!("{ip} is not another machine"));
+    }
+    None
+}
+
+/// The addresses of a source's host name, all of them ones it may be at. The
+/// client connects to exactly these: there is no second lookup.
+struct Checked {
+    by: NamedBy,
+    https: bool,
+}
+
+impl reqwest::dns::Resolve for Checked {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let Checked { by, https } = *self;
         Box::pin(async move {
             let host = name.as_str().to_owned();
             let addrs = tokio::task::spawn_blocking(move || {
@@ -73,13 +164,11 @@ impl reqwest::dns::Resolve for OwnNetworkOnly {
                     .map(|a| a.collect::<Vec<SocketAddr>>())
             })
             .await??;
-            if let Some(a) = addrs.iter().find(|a| !is_own_network(a.ip())) {
-                return Err(format!(
-                    "{} is {}, which is not on your own network",
-                    name.as_str(),
-                    a.ip()
-                )
-                .into());
+            if let Some(why) = addrs
+                .iter()
+                .find_map(|a| address_refusal(by, https, a.ip()))
+            {
+                return Err(format!("{}: {why}", name.as_str()).into());
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -100,30 +189,52 @@ pub struct HttpSource {
     refused: Option<String>,
 }
 
-/// Why no read grant may be sent to `url`, or `None`.
-fn refusal(url: &str) -> Option<String> {
+/// Why no read grant may be sent to `url`, which `by` named, or `None`.
+fn refusal(by: NamedBy, url: &str) -> Option<String> {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return Some("its address is not a URL".into());
     };
-    match (parsed.scheme(), parsed.host_str()) {
-        ("https", Some(_)) => None,
-        ("http", Some(host)) => {
-            let literal = host.trim_start_matches('[').trim_end_matches(']');
-            match literal.parse::<IpAddr>() {
-                Ok(ip) if !is_own_network(ip) => Some(format!(
-                    "plain HTTP is only used on your own network, and {ip} is not on it"
-                )),
-                // A name is checked when it is looked up ([`OwnNetworkOnly`]).
-                _ => None,
-            }
-        }
-        (scheme, _) => Some(format!("{scheme} is not https or http")),
+    let https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        scheme => return Some(format!("{scheme} is not https or http")),
+    };
+    let Some(host) = parsed.host_str() else {
+        return Some("its address names no host".into());
+    };
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    // A name is checked when it is looked up ([`Checked`]).
+    if let Ok(ip) = literal.parse::<IpAddr>()
+        && let Some(why) = address_refusal(by, https, ip)
+    {
+        return Some(why);
     }
+    // The file's path goes after it: a query or a fragment would swallow that
+    // and leave a request for anything else.
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Some("its address has a query or a fragment".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Some("its address carries a user or password".into());
+    }
+    // Whoever may copy a checkpoint here names the URL, and is told what it
+    // answered. Without this, that is any page of any server this host reaches.
+    if !parsed.path().trim_end_matches('/').ends_with(HTTP_BASE) {
+        return Some(format!(
+            "its address does not end in {HTTP_BASE}, where hosts serve snapshot files"
+        ));
+    }
+    None
 }
 
 impl HttpSource {
-    /// A source at `url` with `grant`.
+    /// A source this host's owner named, at `url` with `grant`.
     pub fn new(url: &str, grant: &str, name: &str) -> Result<HttpSource> {
+        HttpSource::named_by(NamedBy::Owner, url, grant, name)
+    }
+
+    /// A source `by` named, at `url` with `grant`.
+    pub fn named_by(by: NamedBy, url: &str, grant: &str, name: &str) -> Result<HttpSource> {
         let mut client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             // A stalled transfer fails (and the next source is asked)
@@ -131,10 +242,14 @@ impl HttpSource {
             .read_timeout(Duration::from_secs(30))
             // The grant is for this host only.
             .redirect(reqwest::redirect::Policy::none());
-        let refused = refusal(url);
-        if !reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https") {
-            // Straight to the peer: a proxy would read the grant.
-            client = client.no_proxy().dns_resolver(Arc::new(OwnNetworkOnly));
+        let refused = refusal(by, url);
+        let https = reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
+        if !https || by == NamedBy::Another {
+            // Straight to the peer: a proxy would read the grant of a plain
+            // request, and look the name up itself, unchecked.
+            client = client
+                .no_proxy()
+                .dns_resolver(Arc::new(Checked { by, https }));
         }
         let client = client
             .build()
@@ -294,12 +409,28 @@ pub struct PullReport {
 
 /// Fetches every file of `m` this host does not have, from `sources` in
 /// order, verifying each. Reports progress at most every 250 ms (and at
-/// the end, `done` and `verified`).
+/// the end, `done` and `verified`). Fails when the disk has no room for them,
+/// before anything is fetched or as soon as it runs low.
 pub async fn pull(
     store: &Store,
     m: &Manifest,
     sources: Vec<Arc<dyn BlobSource>>,
     progress: Option<ProgressFn>,
+) -> Result<PullReport> {
+    pull_while(store, m, sources, progress, crate::store::free_bytes).await
+}
+
+fn disk_full(why: String) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, why))
+}
+
+/// [`pull`], with `free` telling the free bytes of the disk a path is on.
+async fn pull_while(
+    store: &Store,
+    m: &Manifest,
+    sources: Vec<Arc<dyn BlobSource>>,
+    progress: Option<ProgressFn>,
+    free: impl Fn(&Path) -> Option<u64>,
 ) -> Result<PullReport> {
     m.validate()?;
     let digest = m.digest();
@@ -313,6 +444,23 @@ pub async fn pull(
         }
     }
     let total: u64 = missing.iter().map(|(_, s)| *s).sum();
+    if !missing.is_empty() {
+        // The sizes are the manifest's word: one that is wrong, or a snapshot
+        // that is simply too big, must not fill the disk.
+        let mut to_write = 0u64;
+        for (sha, size) in &missing {
+            let have = std::fs::metadata(store.partial_path(sha)?).map_or(0, |m| m.len());
+            to_write += size - have.min(*size);
+        }
+        if let Some(free) = free(store.root())
+            && free < to_write.saturating_add(KEEP_FREE_BYTES)
+        {
+            return Err(disk_full(format!(
+                "{} needs {to_write} more bytes here and {KEEP_FREE_BYTES} must stay free, but the disk has {free} left",
+                m.name
+            )));
+        }
+    }
     let done = Arc::new(AtomicU64::new(0));
     let last = Arc::new(std::sync::Mutex::new((Instant::now(), String::new())));
     let report = {
@@ -397,10 +545,13 @@ pub async fn pull(
                 // source resumes from what is on disk.
                 let before = tokio::fs::metadata(&partial).await.map(|m| m.len()).unwrap_or(0);
                 let counted = AtomicU64::new(0);
-                done.fetch_add(before, Ordering::Relaxed);
+                // What this attempt adds to `done`. Never more than the file:
+                // a host that cannot resume sends all of it again.
+                let share = |counted: u64| before.saturating_add(counted).min(size);
+                done.fetch_add(share(0), Ordering::Relaxed);
                 let on = |n: u64| {
-                    counted.fetch_add(n, Ordering::Relaxed);
-                    done.fetch_add(n, Ordering::Relaxed);
+                    let was = counted.fetch_add(n, Ordering::Relaxed);
+                    done.fetch_add(share(was + n) - share(was), Ordering::Relaxed);
                     report(&label, false);
                 };
                 let got = src.fetch(&sha, size, &partial, &on).await;
@@ -416,7 +567,7 @@ pub async fn pull(
                         if matches!(e, Error::Unavailable(_)) && counted.load(Ordering::Relaxed) == 0 {
                             dead.lock().unwrap().insert(si);
                         }
-                        done.fetch_sub(before + counted.load(Ordering::Relaxed), Ordering::Relaxed);
+                        done.fetch_sub(share(counted.load(Ordering::Relaxed)), Ordering::Relaxed);
                         tracing::info!(sha, source = %label, "snapshot file not copied from this source: {e}");
                         errors.push(format!("{label}: {e}"));
                         // The file it added to was thrown away: the bad bytes
@@ -443,7 +594,25 @@ pub async fn pull(
     }
     let mut out = PullReport::default();
     let mut first_err = None;
-    while let Some(t) = tasks.join_next().await {
+    let mut look = tokio::time::interval(DISK_CHECK);
+    loop {
+        let t = tokio::select! {
+            // First: a pull that has everything needs no room.
+            biased;
+            t = tasks.join_next() => t,
+            // Something else may be filling the disk, other pulls included.
+            // Leaving stops the downloads; what they have is resumed later.
+            _ = look.tick() => {
+                if free(store.root()).is_some_and(|free| free < KEEP_FREE_BYTES) {
+                    return Err(disk_full(format!(
+                        "stopped copying {}: the disk is almost full",
+                        m.name
+                    )));
+                }
+                continue;
+            }
+        };
+        let Some(t) = t else { break };
         match t {
             // Another pull here fetched it meanwhile.
             Ok(Ok((sha, from))) if from.is_empty() => {
@@ -488,6 +657,12 @@ mod tests {
     use super::*;
     use crate::{FileSpec, Manifest};
     use std::path::PathBuf;
+
+    /// Lookups of a plain-HTTP source the owner named.
+    const PLAIN: Checked = Checked {
+        by: NamedBy::Owner,
+        https: false,
+    };
 
     async fn exported(dir: &Path) -> (Store, Manifest, String, Vec<PathBuf>) {
         let src = dir.join("src");
@@ -650,6 +825,46 @@ mod tests {
         assert_eq!(std::fs::read(b.blob_path(&big.sha256)).unwrap(), full);
     }
 
+    /// A host without range support sends a resumed file from its start: the
+    /// bytes that were here are not counted a second time.
+    #[tokio::test]
+    async fn a_file_sent_again_from_its_start_is_counted_once() {
+        let (dir, served, m, _url, grant) = setup().await;
+        let big = m.files.iter().find(|f| f.size == 3 << 20).unwrap().clone();
+        let idx = served
+            .export_index(&served.digest_of("w0").unwrap())
+            .unwrap();
+        let files: std::collections::HashMap<String, Vec<u8>> = m
+            .files
+            .iter()
+            .map(|f| {
+                let bytes = std::fs::read(&idx.files[&f.sha256].path).unwrap();
+                (format!("{HTTP_BASE}/blobs/{}", f.sha256), bytes)
+            })
+            .collect();
+        let b = Store::at(dir.path().join("b"));
+        let start = &files[&format!("{HTTP_BASE}/blobs/{}", big.sha256)][..1 << 20];
+        std::fs::write(b.partial_path(&big.sha256).unwrap(), start).unwrap();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let body = files[uri.path()].clone();
+            async move { body }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{HTTP_BASE}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "old").unwrap());
+        let most = Arc::new(AtomicU64::new(0));
+        let seen = most.clone();
+        let progress: ProgressFn = Arc::new(move |p: Progress| {
+            assert_eq!(p.bytes_total, 4 << 20);
+            seen.fetch_max(p.bytes_done, Ordering::Relaxed);
+        });
+        let r = pull(&b, &m, vec![src], Some(progress)).await.unwrap();
+        assert_eq!(r.bytes_done, 4 << 20);
+        assert_eq!(most.load(Ordering::Relaxed), 4 << 20);
+        assert!(b.has_blob(&big.sha256, big.size));
+    }
+
     #[tokio::test]
     async fn bad_grants_and_peers_are_refused() {
         let (dir, served, m, url, _grant) = setup().await;
@@ -805,7 +1020,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        format!("http://{addr}")
+        format!("http://{addr}{HTTP_BASE}")
     }
 
     /// A host that sends more than the file has (or never stops) used to
@@ -1010,7 +1225,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (format!("http://{addr}"), sent)
+        (format!("http://{addr}{HTTP_BASE}"), sent)
     }
 
     /// A host that never stops sending does not fill this disk.
@@ -1203,7 +1418,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (format!("http://{addr}"), seen)
+        (format!("http://{addr}{HTTP_BASE}"), seen)
     }
 
     #[tokio::test]
@@ -1211,7 +1426,7 @@ mod tests {
         let (dir, _served, m, url, grant) = setup().await;
         for status in [301, 302, 303, 307, 308] {
             let (target, reached) = redirecting(404, String::new()).await;
-            let (from, asked) = redirecting(status, format!("{target}/v1/snapshots")).await;
+            let (from, asked) = redirecting(status, target).await;
             let b = Store::at(dir.path().join(format!("b{status}")));
             let src: Arc<dyn BlobSource> =
                 Arc::new(HttpSource::new(&from, &grant, "mac-a").unwrap());
@@ -1233,6 +1448,10 @@ mod tests {
             "http://{}:3211/v1/snapshots",
             std::net::Ipv4Addr::new(100, 64, 0, 9)
         );
+        let next_to_alibaba = format!(
+            "http://{}:3211/v1/snapshots",
+            Ipv4Addr::new(100, 100, 100, 201)
+        );
         for ok in [
             "https://203.0.113.7/v1/snapshots",
             "https://mac.example.com/v1/snapshots",
@@ -1243,10 +1462,14 @@ mod tests {
             "http://172.16.4.4:3211/v1/snapshots",
             ts.as_str(),
             "http://[fd7a:115c:a1e0::1]:3211/v1/snapshots",
+            "http://[fd12:3456:789a::1]:3211/v1/snapshots",
+            // Next to a metadata address, but not one.
+            "http://[fd20:ce::255]:3211/v1/snapshots",
+            next_to_alibaba.as_str(),
             // Checked when it is looked up.
             "http://studio.local:3211/v1/snapshots",
         ] {
-            assert_eq!(refusal(ok), None, "{ok}");
+            assert_eq!(refusal(NamedBy::Owner, ok), None, "{ok}");
         }
         for bad in [
             "http://203.0.113.7:3211/v1/snapshots",
@@ -1260,8 +1483,62 @@ mod tests {
             "192.168.1.20:3211",
             "",
         ] {
-            assert!(refusal(bad).is_some(), "{bad}");
+            assert!(refusal(NamedBy::Owner, bad).is_some(), "{bad}");
         }
+    }
+
+    /// A cloud's metadata service hands out the machine's credentials, and
+    /// some answer at private addresses: neither a URL nor a name leads there.
+    #[tokio::test]
+    async fn a_metadata_service_is_not_your_own_network() {
+        use reqwest::dns::Resolve as _;
+        let alibaba = Ipv4Addr::new(100, 100, 100, 200);
+        let alibaba_ip = alibaba.to_string();
+        let alibaba_mapped = format!("::ffff:{alibaba}");
+        let alibaba_dot = format!("http://{alibaba}./v1/snapshots");
+        let mut allowed = vec![];
+        for ip in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.170.23",
+            "168.63.129.16",
+            alibaba_ip.as_str(),
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd00:ec2::253",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:42::42",
+            "fe80::a9fe:a9fe",
+            "::ffff:169.254.169.254",
+            alibaba_mapped.as_str(),
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let addr: IpAddr = ip.parse().unwrap();
+            let url = format!("http://{}/v1/snapshots", SocketAddr::new(addr, 80));
+            if refusal(NamedBy::Owner, &url).is_none() {
+                allowed.push(url);
+            }
+            // An address in a name's place resolves to itself.
+            let name = ip.parse::<reqwest::dns::Name>().unwrap();
+            if PLAIN.resolve(name).await.is_ok() {
+                allowed.push(format!("a name for {ip}"));
+            }
+        }
+        // Other ways to write the same addresses.
+        for url in [
+            "http://1684301000/v1/snapshots",
+            "http://0x64.0x64.0x64.0xc8/v1/snapshots",
+            alibaba_dot.as_str(),
+            "http://[fd00:0ec2:0:0:0:0:0:254]/v1/snapshots",
+            "http://[FD20:CE::254]:80/v1/snapshots",
+        ] {
+            if refusal(NamedBy::Owner, url).is_none() {
+                allowed.push(url.into());
+            }
+        }
+        assert!(allowed.is_empty(), "{allowed:#?}");
     }
 
     #[tokio::test]
@@ -1284,17 +1561,187 @@ mod tests {
     async fn a_plain_http_name_is_used_when_it_is_on_your_own_network() {
         use reqwest::dns::Resolve as _;
         let name = |s: &str| s.parse::<reqwest::dns::Name>().unwrap();
-        let got = OwnNetworkOnly.resolve(name("localhost")).await.unwrap();
+        let got = PLAIN.resolve(name("localhost")).await.unwrap();
         assert!(got.into_iter().all(|a| a.ip().is_loopback()));
         // An address in a name's place resolves to itself: no network needed.
-        let e = OwnNetworkOnly.resolve(name("203.0.113.7")).await;
+        let e = PLAIN.resolve(name("203.0.113.7")).await;
         let e = e.err().unwrap().to_string();
-        assert!(e.contains("not on your own network"), "{e}");
+        assert!(e.contains("only used on your own network"), "{e}");
         // End to end by name.
         let (dir, _served, m, url, grant) = setup().await;
         let b = Store::at(dir.path().join("b"));
         let url = url.replace("127.0.0.1", "localhost");
         let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "mac-a").unwrap());
         pull(&b, &m, vec![src], None).await.unwrap();
+    }
+
+    /// What an editor names, this host asks: never itself, what is around it
+    /// or anything but snapshot files.
+    #[tokio::test]
+    async fn a_source_another_account_names_is_another_machines_snapshot_files() {
+        use reqwest::dns::Resolve as _;
+        let refusal = |url: &str| refusal(NamedBy::Another, url);
+        for ok in [
+            "http://192.168.254.253:3211/v1/snapshots",
+            "http://[fd12:3456:789a::1]:3211/v1/snapshots/",
+            "https://203.0.113.7/v1/snapshots",
+            "https://mac.example.com/some/prefix/v1/snapshots",
+            // Checked when it is looked up.
+            "http://studio.local:3211/v1/snapshots",
+        ] {
+            assert_eq!(refusal(ok), None, "{ok}");
+        }
+        let mut allowed = vec![];
+        for host in [
+            "127.0.0.1:3211",
+            "127.1:3211",
+            "2130706433",
+            "[::1]:3211",
+            "[::ffff:127.0.0.1]",
+            "0.0.0.0:3211",
+            "[::]:3211",
+            "169.254.169.254",
+            "[fe80::1]",
+            "[fd00:ec2::254]",
+            "168.63.129.16",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            for scheme in ["http", "https"] {
+                let url = format!("{scheme}://{host}/v1/snapshots");
+                if refusal(&url).is_none() {
+                    allowed.push(url);
+                }
+            }
+        }
+        for url in [
+            "http://192.168.254.253:3211",
+            "http://192.168.254.253:3211/admin/restart",
+            "http://192.168.254.253:3211/admin?x=/v1/snapshots",
+            "https://mac.example.com/admin#/v1/snapshots",
+        ] {
+            if refusal(url).is_none() {
+                allowed.push(url.into());
+            }
+        }
+        for https in [false, true] {
+            let by = NamedBy::Another;
+            let name = "localhost".parse::<reqwest::dns::Name>().unwrap();
+            if (Checked { by, https }).resolve(name).await.is_ok() {
+                allowed.push(format!("a name for this machine ({https})"));
+            }
+        }
+        assert!(allowed.is_empty(), "{allowed:#?}");
+    }
+
+    /// The path of the file is part of what is asked for, whoever named the
+    /// source.
+    #[tokio::test]
+    async fn a_source_cannot_be_an_address_that_swallows_the_file() {
+        let (at, asked) = redirecting(404, String::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        for url in [format!("{at}/admin?x="), format!("{at}/admin#")] {
+            let e = HttpSource::new(&url, "g", "mac-a")
+                .unwrap()
+                .fetch(&"a".repeat(64), 10, &dir.path().join("p"), &|_| {})
+                .await
+                .unwrap_err();
+            assert!(matches!(e, Error::Denied(_)), "{url}: {e}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "it was asked");
+    }
+
+    /// Whoever may copy a checkpoint to this host names the sources and reads
+    /// what they answered: that is never another page of a server only this
+    /// host reaches.
+    #[tokio::test]
+    async fn only_a_snapshot_file_is_asked_of_a_source() {
+        let (dir, _served, m, _url, grant) = setup().await;
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log = asked.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            log.lock().unwrap().push(uri.to_string());
+            async { (axum::http::StatusCode::BAD_REQUEST, "SECRET") }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let b = Store::at(dir.path().join("b"));
+        for url in [
+            format!("http://{at}/admin/keys?x="),
+            format!("http://{at}/admin/keys?x={HTTP_BASE}"),
+            format!("http://{at}/admin/keys#{HTTP_BASE}"),
+            format!("http://{at}{HTTP_BASE}?x="),
+            format!("http://{at}{HTTP_BASE}/../../admin"),
+            format!("http://user:pw@{at}{HTTP_BASE}"),
+            format!("http://{at}"),
+        ] {
+            let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "peer").unwrap());
+            let e = pull(&b, &m, vec![src], None).await.unwrap_err().to_string();
+            assert!(!e.contains("SECRET"), "{url}: {e}");
+            assert!(asked.lock().unwrap().is_empty(), "{url} was asked");
+        }
+        // Behind a path of its own, a host still serves them.
+        assert_eq!(
+            refusal(NamedBy::Owner, "https://example.com/mac-a/v1/snapshots/"),
+            None
+        );
+    }
+
+    /// A manifest says how much is copied: one that does not fit is refused
+    /// before a byte is written, and what is here already is not counted.
+    #[tokio::test]
+    async fn a_pull_that_does_not_fit_is_refused_before_it_starts() {
+        let (dir, _served, m, url, grant) = setup().await;
+        let b = Store::at(dir.path().join("b"));
+        let src = || -> Vec<Arc<dyn BlobSource>> {
+            vec![Arc::new(HttpSource::new(&url, &grant, "mac-a").unwrap())]
+        };
+        let room = |n: u64| move |_: &Path| Some(KEEP_FREE_BYTES + n);
+        let e = pull_while(&b, &m, src(), None, room((4 << 20) - 1)).await;
+        let e = e.unwrap_err();
+        assert!(
+            matches!(&e, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull),
+            "{e:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(b.root().join("partial")).unwrap().count(),
+            0
+        );
+        // A download cut off before needs only its rest.
+        let big = m.files.iter().find(|f| f.size == 3 << 20).unwrap();
+        let start = std::fs::read(dir.path().join("x/src/file0")).unwrap();
+        std::fs::write(b.partial_path(&big.sha256).unwrap(), &start[..1 << 20]).unwrap();
+        pull_while(&b, &m, src(), None, room(3 << 20))
+            .await
+            .unwrap();
+        // With every file here, a full disk is no reason to fail.
+        pull_while(&b, &m, src(), None, |_| Some(0)).await.unwrap();
+    }
+
+    /// The disk runs low while files are downloading: they stop.
+    #[tokio::test]
+    async fn a_pull_stops_when_the_disk_runs_low() {
+        let (dir, _served, m, _url, _grant) = setup().await;
+        let b = Store::at(dir.path().join("b"));
+        let (began, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let src: Arc<dyn BlobSource> = Arc::new(Stuck(began.clone(), ended.clone()));
+        let filling = began.clone();
+        let free = move |_: &Path| {
+            let low = filling.load(Ordering::SeqCst) > 0;
+            Some(if low { KEEP_FREE_BYTES - 1 } else { u64::MAX })
+        };
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            pull_while(&b, &m, vec![src], None, free),
+        );
+        let e = r.await.expect("the pull went on").unwrap_err();
+        assert!(e.to_string().contains("almost full"), "{e}");
+        let all_ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while ended.load(Ordering::SeqCst) < began.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(all_ended.await.is_ok(), "the downloads went on");
     }
 }

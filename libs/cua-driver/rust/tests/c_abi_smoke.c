@@ -66,6 +66,9 @@ int main(void) {
   if (cua_driver_abi_version_v1(&version) != CUA_DRIVER_STATUS_OK ||
       version.struct_size != sizeof(CuaDriverAbiVersion) ||
       version.major != CUA_DRIVER_ABI_MAJOR ||
+      !cua_driver_abi_is_compatible_v1(1, 1) ||
+      !cua_driver_abi_is_compatible_v1(1, 2) ||
+      !cua_driver_abi_is_compatible_v1(1, 3) ||
       !cua_driver_abi_is_compatible_v1(CUA_DRIVER_ABI_MAJOR,
                                        CUA_DRIVER_ABI_MINOR)) {
     return fail("ABI version negotiation failed", NULL);
@@ -109,6 +112,8 @@ int main(void) {
       tools.len == 0 ||
       !contains(tools, "get_desktop_state") ||
       !contains(tools, "active_context") || !contains(tools, "screen_lock") ||
+      !contains(tools, "browser_window_tabs") ||
+      !contains(tools, "select_browser_tab") ||
       !contains(tools, "capture_filter")) {
     return fail("tool discovery contract failed", &error);
   }
@@ -131,6 +136,15 @@ int main(void) {
   }
   cua_driver_operation_release_v1(&operation);
 
+  atomic_store(&completion.done, 0);
+  completion.expected = "\"default_apps\"";
+  if (cua_driver_default_apps_v1(driver, complete, &completion, &operation,
+                                 &error) != CUA_DRIVER_STATUS_OK ||
+      operation == NULL || !wait_for_completion(&completion) ||
+      atomic_load(&completion.status) != CUA_DRIVER_STATUS_OK) {
+    return fail("default apps callback failed", &error);
+  }
+  cua_driver_operation_release_v1(&operation);
   atomic_store(&completion.done, 0);
   completion.expected = "frontmost_window_id";
   if (cua_driver_active_context_v1(driver, complete, &completion, &operation,
@@ -189,6 +203,26 @@ int main(void) {
       operation == NULL || !wait_for_completion(&completion) ||
       atomic_load(&completion.status) != CUA_DRIVER_STATUS_OK) {
     return fail("capture did not return structured policy refusal", &error);
+  }
+  cua_driver_operation_release_v1(&operation);
+  atomic_store(&completion.done, 0);
+  const char *tabs = "{\"pid\":1,\"window_id\":1}";
+  if (cua_driver_browser_window_tabs_v1(
+          guarded, (const uint8_t *)tabs, strlen(tabs), complete, &completion,
+          &operation, &error) != CUA_DRIVER_STATUS_OK ||
+      operation == NULL || !wait_for_completion(&completion) ||
+      atomic_load(&completion.status) != CUA_DRIVER_STATUS_OK) {
+    return fail("tab read did not return structured policy refusal", &error);
+  }
+  cua_driver_operation_release_v1(&operation);
+  atomic_store(&completion.done, 0);
+  const char *select_tab = "{\"pid\":1,\"window_id\":1,\"tab_ref\":\"tab\"}";
+  if (cua_driver_select_browser_tab_v1(
+          guarded, (const uint8_t *)select_tab, strlen(select_tab), complete,
+          &completion, &operation, &error) != CUA_DRIVER_STATUS_OK ||
+      operation == NULL || !wait_for_completion(&completion) ||
+      atomic_load(&completion.status) != CUA_DRIVER_STATUS_OK) {
+    return fail("tab selection did not return structured policy refusal", &error);
   }
   cua_driver_operation_release_v1(&operation);
   atomic_store(&completion.done, 0);

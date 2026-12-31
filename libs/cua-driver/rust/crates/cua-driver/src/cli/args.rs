@@ -120,6 +120,13 @@ Examples:
 Examples:
   # Call a tool with no arguments
   cua-driver call list_apps
+  # Read preferred apps without the full inventory
+  cua-driver call list_apps '{\"defaults_only\":true}'
+  # Open a web URL with the OS default browser
+  cua-driver call launch_app '{\"urls\":[\"https://example.org/\"]}'
+  # Inspect browser chrome or select a tab by its returned reference
+  cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'
+  cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'
   # Click at window coordinates
   cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'
   # Save the screenshot from a tool response
@@ -803,6 +810,10 @@ pub struct SkillsFetchArgs {
     /// Keep platform-specific skill files for every platform.
     #[arg(long)]
     pub all_platforms: bool,
+    /// Replace plain copies of the skill pack in agent folders with links, so
+    /// they receive updates. Each copy is moved to a backup folder first.
+    #[arg(long, alias = "migrate-copies")]
+    pub replace_copies: bool,
 }
 
 #[derive(Debug, Default, Subcommand)]
@@ -823,7 +834,7 @@ Examples:
     },
     /// Refresh the local skill pack and links.
     #[command(
-        after_help = "Examples:\n  # Refresh the skill pack and links\n  cua-driver skills update"
+        after_help = "Examples:\n  # Refresh the skill pack and links\n  cua-driver skills update\n  # Also turn old plain copies in agent folders into links\n  cua-driver skills update --replace-copies"
     )]
     Update(SkillsFetchArgs),
     /// Remove agent skill links.

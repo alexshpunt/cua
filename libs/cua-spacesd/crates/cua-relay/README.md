@@ -606,7 +606,7 @@ Everything the relay keeps lives next to the state file, on one volume:
 | Audit log | `<devices>.audit.jsonl` | One fsynced line per event; the last 5000 per account and nothing older than `CUA_RELAY_AUDIT_RETENTION_DAYS` in memory; rewritten when trimmed lines pass 50 000 and at once when entries expire by age. A failed write drops the event (counted). |
 | Device sessions | `<devices>.sessions.jsonl` | One fsynced line per session opened or ended; rewritten with the live ones when it holds 4096 lines more than twice their number. Best effort: a lost line only costs a client a new session (an ended device's sessions are refused regardless). |
 | Mesh registry | `<state>.mesh.json` | Compact JSON, one coalesced write per burst of changes (off the async workers), retried with backoff on failure. A new node waits for the write that covers it; a pairing is confirmed only once saved. Soft state: nodes register again on reconnect. Endpoint addresses nodes report are never written to it. |
-| Pools | `<state>.pool/<account>/` | `log.jsonl` and `terminal.txt` appended (fsynced) per append; `lease.json`, `keys.json`, `snapshot.bin` replaced whole. A failed append is cut back (no torn line) and answered `500 storage`. |
+| Pools | `<state>.pool/<account>/` | `log.jsonl` and `terminal.txt` appended (fsynced) per append; `lease.json`, `keys.json`, `snapshot.bin` replaced whole. A new snapshot is written as `snapshot-<seq>.bin` and becomes `snapshot.bin` once `lease.json` names its seq, so a stop in between leaves the old one or the new one, never a mix. A failed append is cut back (no torn line) and answered `500 storage`. |
 | Pairing codes | `<state>.pairing.json` | Compact JSON, rewritten (streamed) per mint, spend or revoke. A failed write refuses the mint or spend (`500`); the code stays as it was. |
 | Space settings | `<state>.spaces.json` | Compact JSON of each account's default Space and fallback, rewritten (streamed) per change. A failed write refuses the change (`500`). |
 | Pending deletions | `<state>.pending-deletions.json` | Compact JSON of removed computers' Spaces still to delete on them, rewritten (streamed) per removal and ack; records older than 90 days are dropped. A failed write refuses the removal (`500`, nothing removed). |
@@ -918,8 +918,9 @@ Also required, and not something the relay can check: account mode with device e
 approval, `/metrics` and `/readyz` details off the public listener (they need the admin bearer; block them at the
 ingress too), and an identity provider where only those clients carry the relay's audience.
 
-- **Slow-header clients.** With phone support on, the relay drops a client that takes more than 10 seconds to send a
-  request's headers and refuses headers over 32 KiB (it serves through its own bounded listener).
+- **Slow and silent clients.** Every relay, with phone support or without, drops a client that takes more than 10
+  seconds to send a request's headers, closes a connection that has had no request open for 10 seconds (HTTP/1.1 and
+  HTTP/2), and refuses headers over 32 KiB. Streams and WebSockets in use are not idle.
 - **Computers that predate phones.** A computer says (`x-cua-phone-support`) that it serves phones when it connects.
   One that does not is sent nothing of a phone's; the phone is told to update that computer. For the ones that do,
   a phone's `CreateViewerTicket` is rewritten before it is forwarded: view only, five minutes at most, nothing else.

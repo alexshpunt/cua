@@ -261,9 +261,9 @@ impl ChromeCookies {
         self
     }
 
-    /// The macOS Keychain service holding this app's Safe Storage key, for an
-    /// app that is not a catalog browser (an Electron app: `"Slack Safe
-    /// Storage"`).
+    /// The Safe Storage name this app keeps its key under (the macOS Keychain
+    /// service; on Linux it names the libsecret item), for an app that is not a
+    /// catalog browser (an Electron app: `"Slack Safe Storage"`).
     pub fn with_safe_storage_service(mut self, service: &'static str) -> Self {
         self.service = Some(service);
         self
@@ -366,9 +366,19 @@ impl ChromeCookies {
     /// Every cookie, decrypted, optionally restricted to the registrable
     /// domains in `sites` (empty reads every cookie). A row that fails to
     /// decrypt fails the whole read: a partial import would silently drop a
-    /// cookie the destination needs and still report success.
+    /// cookie the destination needs and still report success. So does a store
+    /// none of whose cookies can be read (every one app-bound, as Chrome on
+    /// Windows writes them): that is not a store without cookies.
     pub fn read(&self, sites: &[String]) -> Result<Vec<DecryptedCookie>, TeleportError> {
         let read = self.read_report(sites)?;
+        if let (true, Some(first)) = (read.cookies.is_empty(), read.unavailable.first()) {
+            return Err(TeleportError::Provider(format!(
+                "none of the {} cookies in this profile can be read: {}. Deselect the \
+                 cookies to send the rest",
+                read.unavailable.len(),
+                first.reason
+            )));
+        }
         if !read.unavailable.is_empty() {
             tracing::warn!(
                 count = read.unavailable.len(),
@@ -388,18 +398,17 @@ impl ChromeCookies {
             return Err(self.missing_store(&dir));
         }
         let service = match self.platform {
-            Platform::MacOS if self.service.is_some() => self.service.unwrap_or_default(),
-            Platform::MacOS => chromium_crypto::macos_safe_storage_service(&self.browser_id)
-                .ok_or_else(|| {
+            // Its key is in Local State, not under a name.
+            Platform::Windows => "",
+            _ if self.service.is_some() => self.service.unwrap_or_default(),
+            _ => {
+                chromium_crypto::macos_safe_storage_service(&self.browser_id).ok_or_else(|| {
                     TeleportError::Provider(format!(
                         "{} is not a Chromium-family browser this build can decrypt",
                         self.browser_id
                     ))
-                })?,
-            // Linux keys don't depend on the browser's own service name
-            // (the v10 password is fixed and v11 reads the shared "chrome"
-            // libsecret application); Windows is refused before it matters.
-            Platform::Linux | Platform::Windows => "",
+                })?
+            }
         };
         let rows = read_rows(&db).map_err(plain)?;
         let wanted: Vec<String> = sites
@@ -1088,6 +1097,25 @@ mod tests {
         assert_eq!(read.cookies.len(), 1);
         assert_eq!(read.cookies[0].value.as_slice(), b"win-session");
         assert_eq!(read.unavailable.len(), 1);
+    }
+
+    /// A store whose every cookie is app-bound is not an empty one: a send
+    /// that chose the cookies must not succeed without a single one.
+    #[test]
+    fn a_store_with_no_readable_cookie_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v20 = b"v20".to_vec();
+        v20.extend_from_slice(&[7u8; 40]);
+        let bound = |name| modern_row(".bank.test", name, v20.clone(), CookieExtras::default());
+        write_modern_cookies_db_for_tests(dir.path(), &[bound("a"), bound("b")]).unwrap();
+        let err = read_linux(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("none of the 2 cookies"), "{err}");
+        assert!(err.contains("app-bound"), "{err}");
+
+        // No cookies at all is still no cookies.
+        let empty = tempfile::tempdir().unwrap();
+        write_modern_cookies_db_for_tests(empty.path(), &[]).unwrap();
+        assert!(read_linux(empty.path()).unwrap().is_empty());
     }
 
     /// Modern Chrome (96+): only `Network/Cookies` exists.

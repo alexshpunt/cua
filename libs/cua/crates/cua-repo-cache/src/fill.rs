@@ -9,6 +9,9 @@ use crate::url::{self, RepoUrl};
 use crate::{EVICTION_GRACE, Policy, RepoCache, shim, state};
 
 const LS_REMOTE_LIMIT: Duration = Duration::from_secs(25);
+/// The most memory git may take to list a remote's refs: several times what
+/// the longest list the cache takes needs.
+const LS_REMOTE_MEMORY: u64 = 512 << 20;
 const FILL_LIMIT: Duration = Duration::from_secs(20 * 60);
 const VERIFY_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// A repository found private is not asked again for this long; one that
@@ -24,6 +27,8 @@ const FILL_FAILED_FOR: Duration = Duration::from_secs(5 * 60);
 const CONFIRMED_FOR_SECS: u64 = 5;
 /// Packs a mirror may hold before it is repacked into one.
 const MAX_PACKS: usize = 8;
+/// How often a fill looks whether another process is done with the cache.
+const LOCK_POLL: Duration = Duration::from_millis(200);
 /// Free disk the cache leaves alone.
 pub(crate) const KEEP_FREE_BYTES: u64 = 1 << 30;
 /// A partial download not written to for this long belongs to no running git.
@@ -52,7 +57,7 @@ pub enum Reason {
     /// Needs a credential, or is not found without one.
     Private,
     Unreachable,
-    /// Larger than the cache may hold.
+    /// Larger than the cache may hold, or than git may take memory for.
     TooBig,
     /// No room, with everything in it recently used.
     CacheFull,
@@ -196,10 +201,22 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
     if let Some(reason) = refused() {
         return skip(c, reason);
     }
-    if c.prepare().is_err() {
+    if c.make_ready().is_err() {
         return skip(c, Reason::DiskFull);
     }
     let _gate = state().gate.lock().await;
+    // The gate is this process's; other processes fill the same root.
+    let _lock = loop {
+        match store::try_lock(&c.root) {
+            Ok(Some(lock)) => break lock,
+            Ok(None) => tokio::time::sleep(LOCK_POLL).await,
+            Err(_) => return skip(c, Reason::DiskFull),
+        }
+    };
+    // Turned off while this waited.
+    if store::is_off(&c.root) {
+        return skip(c, Reason::Disabled);
+    }
     // Found so by the one that had the gate before.
     if let Some(reason) = refused() {
         return skip(c, reason);
@@ -275,7 +292,8 @@ async fn ls_remote(
         "refs/tags/*",
     ]);
     let asked_ms = now_ms();
-    match git::run(cmd, LS_REMOTE_LIMIT).await {
+    cmd.env("GIT_ALLOC_LIMIT", LS_REMOTE_MEMORY.to_string());
+    match git::run_within(cmd, LS_REMOTE_LIMIT, LS_REMOTE_MEMORY).await {
         Ok(r) if r.ok => {
             // A public host can send git to one that is not. The download
             // follows no redirect, so it only ever comes from `from`.
@@ -298,7 +316,8 @@ async fn ls_remote(
                 "authentication failed",
                 "could not read username",
                 "terminal prompts disabled",
-                "repository not found",
+                // What a host answers for one that is gone or turned private.
+                "' not found",
                 "returned error: 40",
                 "invalid credentials",
             ]
@@ -315,7 +334,9 @@ async fn ls_remote(
             tracing::debug!(%why, "repo cache: git could not be started");
             Err(Reason::Unreachable)
         }
-        Err(GitError::TimedOut | GitError::TooMuchOutput) => Err(Reason::Unreachable),
+        Err(GitError::TimedOut | GitError::TooMuchOutput | GitError::TooMuchMemory) => {
+            Err(Reason::Unreachable)
+        }
     }
 }
 
@@ -491,15 +512,26 @@ fn sweep_partial_packs(dir: &Path, idle: Duration) {
 }
 
 /// Runs `cmd` (which writes `dir`) until it ends, stopping it when `dir`
-/// grows past `room` or `limit` passes. `Ok(true)`: it succeeded.
+/// grows past `room`, git past [`git::MEMORY_MAX`], or `limit` passes.
+/// `Ok(true)`: it succeeded.
 ///
 /// `cmd` reports its progress, which is read and dropped: with no reader left
 /// git ends by itself, so a download does not go on after this process.
 async fn run_bounded(
+    cmd: tokio::process::Command,
+    dir: &Path,
+    room: Room,
+    limit: Duration,
+) -> Result<bool, Reason> {
+    run_bounded_within(cmd, dir, room, limit, git::MEMORY_MAX).await
+}
+
+async fn run_bounded_within(
     mut cmd: tokio::process::Command,
     dir: &Path,
     room: Room,
     limit: Duration,
+    memory: u64,
 ) -> Result<bool, Reason> {
     use std::process::Stdio;
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
@@ -511,6 +543,7 @@ async fn run_bounded(
         }
     })?;
     let (_, progress) = git.output();
+    let too_big = git::past_memory(git.group(), memory);
     let deadline = Instant::now() + limit;
     let stopped_for = {
         let ended = async {
@@ -519,12 +552,13 @@ async fn run_bounded(
             }
             git.wait().await
         };
-        tokio::pin!(ended);
+        tokio::pin!(ended, too_big);
         loop {
             tokio::select! {
                 status = &mut ended => {
                     return Ok(status.is_ok_and(|s| s.success()));
                 }
+                () = &mut too_big => break Reason::TooBig,
                 () = tokio::time::sleep(Duration::from_millis(400)) => {
                     if store::dir_size(dir) > room.bytes {
                         break room.over;
@@ -890,5 +924,18 @@ mod tests {
         let download = run_bounded(with_a_helper(&pid), t.path(), room(u64::MAX), FILL_LIMIT);
         assert!(tokio::time::timeout(second, download).await.is_err());
         assert!(helper_ends(&pid).await, "nobody waits for it");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_takes_too_much_memory_is_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let room = Room {
+            bytes: u64::MAX,
+            over: Reason::DiskFull,
+        };
+        let (hog, limit) = (crate::git::tests::hog(), Duration::from_secs(30));
+        let r = run_bounded_within(hog, t.path(), room, limit, 64 << 20).await;
+        assert_eq!(r, Err(Reason::TooBig));
     }
 }

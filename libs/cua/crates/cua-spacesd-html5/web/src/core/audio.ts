@@ -9,13 +9,16 @@
  * Loss handling: a sequence gap is loss (DTX does not advance the sequence).
  * WebCodecs exposes neither Opus in-band FEC nor packet-loss concealment, so a
  * lost packet is concealed with silence of its duration, which keeps the
- * playout clock aligned. Late/duplicate packets are dropped, never played.
+ * playout clock aligned. Audio the sender dropped (`discontinuity`) is not
+ * concealed: it was dropped to catch up, and silence would add the delay back.
+ * Late/duplicate packets are dropped, never played.
  *
  * Everything degrades to a no-op where WebCodecs/AudioWorklet are absent
  * (jsdom, older webviews): the video keeps streaming.
  */
 
 import {
+  audioTrackRestarted,
   classifyAudioSequence,
   JitterController,
   type AudioPacketHeader,
@@ -75,11 +78,20 @@ interface Track {
   node: AudioWorkletNode | null;
   jitter: JitterController;
   lastSequence: number | null;
+  lastPtsUs: number;
   stats: AudioTrackStats;
 }
 
 /** Most channels the playout worklet mixes. */
 const MAX_CHANNELS = 8;
+
+/** Most tracks at once, as in the native clients: each has a decoder and a
+ * playout node, and the server picks the ids. */
+export const MAX_AUDIO_TRACKS = 256;
+
+/** Longest frame concealed (the longest Opus packet), at up to 192 kHz. */
+const MAX_FRAME_SECONDS = 0.12;
+const MAX_SAMPLE_RATE = 192_000;
 
 /** Minimum gap between two decoders of one track. */
 const DECODER_RETRY_MS = 1000;
@@ -114,6 +126,8 @@ export class AudioPlayer {
     this.dropTrack(config.track_id);
     // Every buffer is sized by this number, which comes from the wire.
     if (!Number.isInteger(config.channels) || config.channels < 1 || config.channels > MAX_CHANNELS) return;
+    // A track that was there has just made room for itself.
+    if (this.tracks.size >= MAX_AUDIO_TRACKS) return;
     const track: Track = {
       config,
       decoder: null,
@@ -121,6 +135,7 @@ export class AudioPlayer {
       node: null,
       jitter: new JitterController(Math.max(2.5, config.frame_ms || 20)),
       lastSequence: null,
+      lastPtsUs: 0,
       stats: {
         trackId: config.track_id,
         packets: 0,
@@ -187,19 +202,24 @@ export class AudioPlayer {
     const track = this.tracks.get(header.trackId);
     if (!track) return; // unknown track: drop (§12.2)
     if (header.configEpoch !== (track.config.config_epoch & 0xff)) return; // stale epoch
-    const verdict = classifyAudioSequence(track.lastSequence, header.sequence);
+    const restarted = audioTrackRestarted(header.discontinuity, header.ptsUs, track.lastPtsUs);
+    const verdict = classifyAudioSequence(restarted ? null : track.lastSequence, header.sequence);
     if (verdict.kind === "late") {
       track.stats.late += 1;
       return;
     }
     track.lastSequence = header.sequence;
+    track.lastPtsUs = header.ptsUs;
     track.stats.packets += 1;
     track.jitter.onPacket(header.ptsUs, performance.now());
     if (verdict.kind === "gap") {
       track.stats.lost += verdict.lost;
-      // Conceal each lost packet with silence of its duration (no WebCodecs PLC).
+      // Conceal each lost packet with silence of its duration (no WebCodecs
+      // PLC). The duration is a number in the header: an impossible one is not
+      // worth the memory it asks for.
       const lostFrames = Math.min(verdict.lost, 10) * header.frameSamples;
-      if (lostFrames > 0) {
+      const longest = Math.min(track.config.sample_rate_hz, MAX_SAMPLE_RATE) * MAX_FRAME_SECONDS;
+      if (lostFrames > 0 && header.frameSamples <= longest) {
         track.stats.concealed += Math.min(verdict.lost, 10);
         this.play(
           track,

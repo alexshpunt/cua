@@ -19,6 +19,7 @@ from e2b import (
     AsyncSandbox,
     CommandExitException,
     GitUpstreamException,
+    InvalidArgumentException,
     Sandbox,
     SandboxException,
 )
@@ -333,6 +334,31 @@ def test_status_reports_file_names_as_they_are(guest):
     assert renamed.status == "renamed" and renamed.staged
 
 
+def test_checking_out_a_missing_branch_keeps_the_file_of_that_name(guest):
+    """`git checkout notes` restores the file `notes` when there is no such branch."""
+    git, repo = guest.sb.git, guest.home / "c"
+    do(git.init(str(repo)))
+    (repo / "notes").write_text("committed")
+    do(git.add(str(repo)))
+    do(git.commit(str(repo), "one"))
+    (repo / "notes").write_text("not committed yet")
+    with pytest.raises(CommandExitException):
+        do(git.checkout_branch(str(repo), "notes"))
+    assert (repo / "notes").read_text() == "not committed yet"
+    do(git.create_branch(str(repo), "topic"))
+    do(git.checkout_branch(str(repo), "main"))
+    assert do(git.status(str(repo))).current_branch == "main"
+
+
+def test_a_clone_url_is_not_read_as_an_option(guest, tmp_path):
+    """git runs the program that `--upload-pack` names."""
+    git, source, ran = guest.sb.git, tmp_path / "source", tmp_path / "ran"
+    do(git.init(str(source)))
+    with pytest.raises(CommandExitException):
+        do(git.clone(f"--upload-pack=touch {ran};", str(source), cwd=str(guest.home)))
+    assert not ran.exists()
+
+
 def test_credentials_in_the_clone_url_are_taken_out_of_it(guest, remote):
     url = remote.url.replace("://", f"://bot%40corp:{QUOTED}@")
     do(guest.sb.git.clone(url, cwd=str(guest.home)))
@@ -484,3 +510,73 @@ def test_a_command_whose_input_cannot_be_written(running):
         assert procs[0].done
     finally:
         set_backend(None)
+
+
+# ── names that look like git options ──────────────────────────────────────────
+
+
+@pytest.fixture
+def cloned(guest, remote):
+    """A clone (from a path) with one change that is not committed."""
+    repo = guest.home / "r"
+    do(guest.sb.git.clone(str(remote.path), str(repo)))
+    (repo / "a.txt").write_text("changed\n")
+    return repo
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda git, repo, run: git.pull(repo, f"--upload-pack={run}"),
+        lambda git, repo, run: git.pull(repo, branch=f"--upload-pack={run}"),
+        lambda git, repo, run: git.push(repo, f"--receive-pack={run}"),
+        lambda git, repo, run: git.push(repo, branch=f"--receive-pack={run}"),
+        lambda git, repo, run: git.push(repo, branch=f"--receive-pack={run}", set_upstream=False),
+    ],
+    ids=["pull-remote", "pull-branch", "push-remote", "push-branch", "push-branch-only"],
+)
+def test_a_remote_or_branch_name_runs_no_program(guest, cloned, call):
+    ran = guest.home / "ran"
+    try:
+        do(call(guest.sb.git, str(cloned), f"touch {ran};"))
+    except (InvalidArgumentException, CommandExitException) as e:
+        error = e
+    assert not ran.exists()
+    assert isinstance(error, InvalidArgumentException) and "start with '-'" in str(error)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda git, repo: git.checkout_branch(repo, "--force"),
+        lambda git, repo: git.reset(repo, target="--hard"),
+        lambda git, repo: git.delete_branch(repo, "--list"),
+        lambda git, repo: git.remote_get(repo, "--all"),
+        lambda git, repo: git.remote_add(repo, "--mirror=fetch", "https://example.com/r.git"),
+    ],
+    ids=["checkout", "reset", "delete", "remote-get", "remote-add"],
+)
+def test_a_name_is_no_option_of_a_local_command(guest, cloned, call):
+    try:
+        do(call(guest.sb.git, str(cloned)))
+        error = None
+    except (InvalidArgumentException, CommandExitException) as e:
+        error = e
+    assert (cloned / "a.txt").read_text() == "changed\n"  # `--force` and `--hard` discard it
+    assert isinstance(error, InvalidArgumentException) and "start with '-'" in str(error)
+
+
+def test_the_previous_branch_can_be_checked_out(guest, cloned):
+    git, repo = guest.sb.git, str(cloned)
+    do(git.create_branch(repo, "topic"))
+    do(git.checkout_branch(repo, "main"))
+    do(git.checkout_branch(repo, "-"))
+    assert do(git.status(repo)).current_branch == "topic"
+
+
+def test_a_path_or_value_that_starts_with_a_dash_is_taken_as_it_is(guest):
+    git = guest.sb.git
+    do(git.init("--bare"))
+    assert (guest.home / "--bare" / ".git").is_dir()
+    do(git.set_config("core.pager", "-R"))
+    assert do(git.get_config("core.pager")) == "-R"

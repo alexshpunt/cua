@@ -481,19 +481,19 @@ impl Spaces {
     }
 
     /// Changes the attached Spaces under a lock, so Spaces attached and
-    /// detached side by side do not overwrite each other. A record that
+    /// detached side by side (by the daemon and the CLI, too) do not
+    /// overwrite each other. A record that
     /// can't be read is left as it is: its Spaces are still on the relay.
     fn update_attached(&self, f: impl FnOnce(&mut BTreeMap<String, Attached>)) -> Result<()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.shares_path();
+        cua_home::guard_write(&path)?;
+        let _lock = crate::state_file::lock(&path)?;
         let before = self.try_attached()?;
         let mut all = before.clone();
         f(&mut all);
         if all == before {
             return Ok(());
         }
-        let path = self.shares_path();
-        cua_home::guard_write(&path)?;
         cua_home::write_private(&path, &serde_json::to_vec_pretty(&all)?)?;
         Ok(())
     }
@@ -526,11 +526,14 @@ impl Spaces {
 
     /// The relay machine `space` is (or would be) shared as, when it is one
     /// of the account's machines or was attached before.
-    fn share_machine(&self, space: &str, id: &SpaceId) -> Option<String> {
-        match id {
+    ///
+    /// An error when the record can't be read: "not shared" would tell someone
+    /// taking access away that nobody has it.
+    fn share_machine(&self, space: &str, id: &SpaceId) -> Result<Option<String>> {
+        Ok(match id {
             SpaceId::Relay { machine_id } => Some(machine_id.clone()),
-            _ => self.attached().get(space).map(|a| a.machine.clone()),
-        }
+            _ => self.try_attached()?.remove(space).map(|a| a.machine),
+        })
     }
 
     /// [`Spaces::rename`] on the relay: a `relay:` Space, a Space you
@@ -844,7 +847,7 @@ impl Spaces {
         }
         let id = self.resolve(space)?;
         let canonical = id.to_string();
-        let Some(machine) = self.share_machine(&canonical, &id) else {
+        let Some(machine) = self.share_machine(&canonical, &id)? else {
             self.info(&id)?;
             return Ok(SpaceShares {
                 space: canonical,
@@ -1069,7 +1072,7 @@ impl Spaces {
     pub async fn unshare_from_team(&self, space: &str, team: &str) -> Result<SpaceShares> {
         let id = self.resolve(space)?;
         let canonical = id.to_string();
-        let Some(machine) = self.share_machine(&canonical, &id) else {
+        let Some(machine) = self.share_machine(&canonical, &id)? else {
             return Err(Error::NotFound(format!("{canonical} is not shared")));
         };
         let relay = self.relay()?;
@@ -1206,7 +1209,7 @@ impl Spaces {
         // delete could not reach the relay, CUA-2841): its machine is still
         // remembered, so `relay-unregister local:<name>` removes it.
         if matches!(self.resolve(space), Err(Error::NotFound(_)))
-            && let Some(machine) = self.attached().get(space).map(|a| a.machine.clone())
+            && let Some(machine) = self.try_attached()?.remove(space).map(|a| a.machine)
         {
             self.detach(space, &machine).await?;
             return Ok(true);
@@ -1228,7 +1231,7 @@ impl Spaces {
             }
             return Ok(removed.is_some());
         }
-        let Some(machine) = self.share_machine(&canonical, &id) else {
+        let Some(machine) = self.share_machine(&canonical, &id)? else {
             return Ok(false);
         };
         self.detach(&canonical, &machine).await?;
@@ -1283,7 +1286,16 @@ impl Spaces {
     /// behind. Best effort: a failure is logged and returned as a note for
     /// the delete's message.
     pub(crate) async fn release_attached(&self, canonical: &str) -> Option<String> {
-        let machine = self.attached().get(canonical).map(|a| a.machine.clone())?;
+        let machine = match self.try_attached() {
+            Ok(mut all) => all.remove(canonical)?.machine,
+            Err(e) => {
+                tracing::warn!(space = canonical, "shared spaces: {e}");
+                return Some(format!(
+                    "it may still be on the relay: which relay computer it has could not be read \
+                     ({e})"
+                ));
+            }
+        };
         let removed = async {
             let relay = self.relay()?;
             let token = relay.tokens.access_token().await?;
@@ -1314,7 +1326,7 @@ impl Spaces {
     pub async fn space_shares(&self, space: &str) -> Result<SpaceShares> {
         let id = self.resolve(space)?;
         let canonical = id.to_string();
-        match self.share_machine(&canonical, &id) {
+        match self.share_machine(&canonical, &id)? {
             Some(machine) => self.shares_of(&canonical, &machine).await,
             None => {
                 self.info(&id)?;
@@ -1444,6 +1456,23 @@ mod tests {
         want.sort();
         let got: Vec<String> = spaces.attached().into_keys().collect();
         assert_eq!(got, want);
+    }
+
+    /// The daemon and the CLI both share: a Space the other recorded
+    /// meanwhile could no longer be taken off the relay.
+    #[test]
+    fn an_attached_space_waits_for_another_process_recording_one() {
+        let (_home, spaces) = spaces();
+        let theirs = serde_json::to_vec(&BTreeMap::from([("local:theirs", on("space-1"))]));
+        crate::state_file::tests::changed_beside(&spaces.shares_path(), &theirs.unwrap(), || {
+            spaces
+                .update_attached(|all| {
+                    all.insert("local:ours".into(), on("space-2"));
+                })
+                .unwrap();
+        });
+        let got: Vec<String> = spaces.attached().into_keys().collect();
+        assert_eq!(got, ["local:ours", "local:theirs"]);
     }
 
     /// A record that can't be read is not an empty one: writing over it

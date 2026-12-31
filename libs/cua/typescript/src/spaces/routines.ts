@@ -36,6 +36,8 @@
  * the routine twice.
  */
 
+import { timerDelay } from "./timer.js"
+
 /** The three recurrence shapes. `weekday` is 1 = Sunday … 7 = Saturday. */
 export type RoutineSchedule =
   | { kind: "everyMinutes"; minutes: number }
@@ -380,9 +382,6 @@ function history(r: Routine): Partial<Routine> {
   return JSON.parse(JSON.stringify({ lastFiredAt, lastClaimID, lastRunID, lastOutcome })) as Partial<Routine>
 }
 
-/** The longest delay a timer takes. */
-const MAX_TIMER_MS = 2 ** 31 - 1
-
 function newId(): string {
   return globalThis.crypto.randomUUID().toUpperCase()
 }
@@ -423,8 +422,15 @@ export class RoutineStore {
     return () => this.listeners.delete(fn)
   }
 
+  /** The change is made and saved: a subscriber that throws must not look like it failed. */
   private changed(): void {
-    for (const l of this.listeners) l()
+    for (const l of this.listeners) {
+      try {
+        l()
+      } catch (e) {
+        this.note(`a subscriber failed: ${messageOf(e)}`)
+      }
+    }
   }
 
   /**
@@ -665,7 +671,7 @@ export class RoutineStore {
           timedOut = true
           resolve({ kind: "failed", reason: `timed out after ${seconds} s` })
         },
-        Math.min(seconds * 1000, MAX_TIMER_MS),
+        timerDelay(seconds * 1000),
       )
     })
     const firing = await Promise.race([run, limit])
@@ -714,7 +720,7 @@ export class RoutineStore {
           this.ticking = false
         }
       }
-      if (current()) this.timer = setTimeout(loop, intervalMs)
+      if (current()) this.timer = setTimeout(loop, timerDelay(intervalMs))
     }
     this.timer = setTimeout(loop, 0)
   }

@@ -317,23 +317,47 @@ impl RepoCache {
     }
 
     /// Creates what a Space reads (the helper, the git config) and removes
-    /// what an interrupted run left. Call before mounting.
+    /// what an interrupted run left. Call before mounting, with the settings
+    /// as they are now.
     pub fn prepare(&self) -> std::io::Result<()> {
+        self.make_ready()?;
+        if self.cfg.enabled && store::is_off(&self.root) {
+            self.sync_config();
+        }
+        Ok(())
+    }
+
+    /// [`RepoCache::prepare`] for work that may have read its settings long
+    /// ago: a cache turned off since stays off.
+    fn make_ready(&self) -> std::io::Result<()> {
         store::make_dirs(&self.root)?;
+        let swept = self.sweep_once()?;
+        shim::write_helper(&self.root)?;
+        if !self.root.join("gitconfig").exists() || swept {
+            shim::write_config(&self.root)?;
+        }
+        Ok(())
+    }
+
+    /// Removes what an interrupted run left, once in this process. While
+    /// another process changes the mirrors nothing is removed (its work in
+    /// progress looks the same), and the next call tries again.
+    fn sweep_once(&self) -> std::io::Result<bool> {
+        if state().swept.lock().is_ok_and(|s| s.contains(&self.root)) {
+            return Ok(false);
+        }
+        let Some(_lock) = store::try_lock(&self.root)? else {
+            return Ok(false);
+        };
         let first = state()
             .swept
             .lock()
-            .map(|mut s| s.insert(self.root.clone()))
-            .unwrap_or(false);
+            .is_ok_and(|mut s| s.insert(self.root.clone()));
         if first {
             self.retire_legacy();
             store::sweep_leftovers(&self.root);
         }
-        shim::write_helper(&self.root)?;
-        if !self.root.join("gitconfig").exists() || first {
-            shim::write_config(&self.root)?;
-        }
-        Ok(())
+        Ok(first)
     }
 
     /// Empties the directory an older version kept the cache in.
@@ -357,6 +381,10 @@ impl RepoCache {
     pub fn sync_config(&self) {
         if !self.root.exists() {
             return;
+        }
+        // First the mark: a fill that ends now writes the config too.
+        if let Err(e) = store::set_off(&self.root, !self.cfg.enabled) {
+            tracing::debug!(error = %e, "repo cache: the switch was not recorded");
         }
         let _ = if self.cfg.enabled {
             shim::write_config(&self.root)
@@ -407,6 +435,9 @@ impl RepoCache {
         if repos.is_empty() {
             return;
         }
+        if store::is_off(&self.root) {
+            self.sync_config();
+        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -435,15 +466,20 @@ impl RepoCache {
 
     /// Takes what a Space's helper logged (see
     /// [`shim::take_log_command`]): counts the hits, with what each saved,
-    /// and the mirrors it could not use.
+    /// and the mirrors it could not use. A mirror's use is written down once
+    /// for the whole log: that waits for the disk, and a Space can log a
+    /// thousand uses at once.
     pub fn ingest_guest_log(&self, text: &str) {
+        let mut touched = std::collections::HashSet::new();
         for l in shim::parse_log(text) {
             match l.kind {
                 shim::LogKind::HitLease | shim::LogKind::HitChecked => {
                     let Some(e) = store::entry(&self.root, &l.key) else {
                         continue;
                     };
-                    store::touch(&self.root, &l.key);
+                    if touched.insert(l.key.clone()) {
+                        store::touch(&self.root, &l.key);
+                    }
                     let saved = (e.fill_secs - f64::from(l.secs)).max(0.0);
                     stats::hit(&self.root, saved, e.bytes);
                     cua_telemetry::global().repo_cache(
@@ -472,8 +508,13 @@ impl RepoCache {
         }
     }
 
-    /// Checks one mirror again and removes it when it does not pass.
+    /// Checks one mirror again and removes it when it does not pass. Not while
+    /// mirrors are being changed: one whose packs a refresh just replaced is
+    /// not damaged, and the refresh verifies it.
     fn drop_if_damaged(&self, key: &str) {
+        let Ok(Some(_lock)) = store::try_lock(&self.root) else {
+            return;
+        };
         let Some(e) = store::entry(&self.root, key) else {
             return;
         };
@@ -484,7 +525,8 @@ impl RepoCache {
         });
         if !intact {
             store::drop_entry(&self.root, key);
-            let _ = shim::write_config(&self.root);
+            // Spaces report what they logged with the cache off, too.
+            self.sync_config();
         }
     }
 

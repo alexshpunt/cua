@@ -236,20 +236,22 @@ impl SpacesdClient {
             let version = self
                 .capabilities()
                 .await
-                .map(|c| c.version)
+                .map(|c| crate::error::printable(&c.version))
                 .unwrap_or_default();
             return Err(unsupported(format!(
                 "cua-spacesd {version} does not advertise {TUNNEL_FORWARD_FEATURE:?}; \
                  upgrade the driver in the sandbox image"
             )));
         }
-        let ticket = mint(self, &options).await?;
+        // Before the guest opens its end: that one would stay open when this
+        // one can't.
         let listener = TcpListener::bind(options.bind)
             .await
             .map_err(|e| Error::Transport(format!("cannot listen on {}: {e}", options.bind)))?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| Error::Transport(e.to_string()))?;
+        let ticket = mint(self, &options).await?;
         let shared = Arc::new(Shared {
             client: self.clone(),
             forward_ids: Mutex::new(vec![ticket.forward_id.clone()]),

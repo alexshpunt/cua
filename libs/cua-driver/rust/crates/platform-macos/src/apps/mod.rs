@@ -3,6 +3,7 @@
 
 //! macOS app enumeration via NSWorkspace and NSRunningApplication.
 
+pub(crate) mod defaults;
 pub(crate) mod launch_env;
 pub mod launch_helper;
 mod names;
@@ -342,7 +343,7 @@ fn running_apps_from_processes(
 /// AppKit's view of the running apps: the fallback when the process table
 /// is unreadable.
 fn list_running_apps_native() -> Vec<AppInfo> {
-    enumerate_running_apps().0
+    enumerate_running_apps(false).0
 }
 
 /// Live `(pid, active, bundle path)` entries per bundle identifier.
@@ -362,7 +363,7 @@ type RunningAppStates = std::collections::HashMap<String, Vec<(i32, bool, Option
 ///   apps) run as `Accessory`, never enter the standalone list, and would
 ///   otherwise surface as `running = false / pid = 0` while windows and the
 ///   accessibility tree see the live process (#3060).
-fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
+fn enumerate_running_apps(include_states: bool) -> (Vec<AppInfo>, RunningAppStates) {
     use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 
     let mut standalone = Vec::new();
@@ -375,6 +376,10 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
             if app.isTerminated() {
                 continue;
             }
+            let regular = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+            if !include_states && !regular {
+                continue;
+            }
             let pid = app.processIdentifier();
             if pid <= 0 {
                 continue;
@@ -384,16 +389,17 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
                 .bundleURL()
                 .and_then(|url| url.path())
                 .map(|path| path.to_string());
-            if let Some(bid) = bundle_id.as_deref() {
-                if !bid.is_empty() {
-                    states.entry(bid.to_owned()).or_insert_with(Vec::new).push((
-                        pid,
-                        app.isActive(),
-                        launch_path.clone(),
-                    ));
-                }
+            if let Some(bid) = bundle_id
+                .as_deref()
+                .filter(|id| include_states && !id.is_empty())
+            {
+                states.entry(bid.to_owned()).or_insert_with(Vec::new).push((
+                    pid,
+                    app.isActive(),
+                    launch_path.clone(),
+                ));
             }
-            if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            if !regular {
                 continue;
             }
             let Some(name) = app.localizedName().map(|value| value.to_string()) else {
@@ -695,7 +701,7 @@ pub fn list_all_apps() -> Vec<AppInfo> {
     // its cache can go stale in a long-lived daemon.
     let running = list_running_apps();
     let live: std::collections::HashSet<i32> = all_pids().into_iter().collect();
-    let (_, mut running_states) = enumerate_running_apps();
+    let (_, mut running_states) = enumerate_running_apps(true);
     if !live.is_empty() {
         for entries in running_states.values_mut() {
             entries.retain(|(pid, _, _)| live.contains(pid));
@@ -961,7 +967,7 @@ fn plist_value(plist: &CFDictionary, key: &str) -> Option<CFType> {
 
 fn plist_string(plist: &CFDictionary, key: &str) -> Option<String> {
     let value = plist_value(plist, key)?.downcast::<CFString>()?;
-    let value = value.to_string().trim().to_owned();
+    let value = crate::ax::bindings::lossy_string(&value).trim().to_owned();
     (!value.is_empty()).then_some(value)
 }
 
@@ -977,7 +983,7 @@ fn plist_flag(plist: &CFDictionary, key: &str) -> bool {
             && value.to_i64() == Some(1);
     }
     value.downcast::<CFString>().is_some_and(|value| {
-        let raw = value.to_string();
+        let raw = crate::ax::bindings::lossy_string(&value);
         let raw = raw.trim();
         raw == "1" || raw.eq_ignore_ascii_case("true")
     })
@@ -1059,6 +1065,7 @@ pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     crate::input::skylight::invalidate_primed_key_windows();
     if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
         crate::windows::invalidate_window_description_cache();
+        crate::windows::invalidate_panel_negative_cache();
         crate::capture::invalidate_window_parent_cache();
         crate::capture::invalidate_visible_frame_cache();
     }

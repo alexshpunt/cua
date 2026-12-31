@@ -1,7 +1,7 @@
 {
   "name": "@cua/cua-spaces",
   "private": true,
-  "version": "0.46.45",
+  "version": "0.46.63",
   "packageManager": "pnpm@9.0.4",
   "license": "FSL-1.1-MIT",
   "description": "Cua Spaces notch portal - Tauri 2 prototype with synthetic data",
@@ -46,7 +46,7 @@
   },
   "pnpm": {
     "overrides": {
-      "ws@>=8.0.0 <8.23.0": "8.23.1"
+      "ws@>=8.0.0 <8.23.4": "8.23.4"
     }
   }
 }

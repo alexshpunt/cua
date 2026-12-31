@@ -23,7 +23,7 @@
 
 #define CUA_DRIVER_ABI_MAJOR 1
 
-#define CUA_DRIVER_ABI_MINOR 1
+#define CUA_DRIVER_ABI_MINOR 3
 
 #define CUA_DRIVER_ABI_PATCH 0
 
@@ -179,6 +179,17 @@ CuaDriverStatus cua_driver_invoke_v1(CuaDriverHandle *handle,
                                      CuaDriverBuffer *out_error);
 
 /**
+ * Read the permitted default_apps summary in the list_apps result envelope.
+ * Uses the completion and buffer ownership rules of cua_driver_invoke_v1.
+ */
+CUA_DRIVER_API
+CuaDriverStatus cua_driver_default_apps_v1(CuaDriverHandle *handle,
+                                           CuaDriverCompletionV1 callback,
+                                           void *context,
+                                           CuaDriverOperation **out_operation,
+                                           CuaDriverBuffer *out_error);
+
+/**
  * Read the foreground context. Uses the same completion and ownership
  * rules as cua_driver_invoke_v1. Protected titles and documents are null.
  */
@@ -188,6 +199,32 @@ CuaDriverStatus cua_driver_active_context_v1(CuaDriverHandle *handle,
                                              void *context,
                                              CuaDriverOperation **out_operation,
                                              CuaDriverBuffer *out_error);
+
+/**
+ * Read a native browser tab strip with JSON {pid, window_id}.
+ * Uses the completion and buffer ownership rules of cua_driver_invoke_v1.
+ */
+CUA_DRIVER_API
+CuaDriverStatus cua_driver_browser_window_tabs_v1(CuaDriverHandle *handle,
+                                                  const uint8_t *arguments_json,
+                                                  size_t arguments_len,
+                                                  CuaDriverCompletionV1 callback,
+                                                  void *context,
+                                                  CuaDriverOperation **out_operation,
+                                                  CuaDriverBuffer *out_error);
+
+/**
+ * Select a native tab with JSON {pid, window_id, tab_ref}.
+ * Uses the completion and buffer ownership rules of cua_driver_invoke_v1.
+ */
+CUA_DRIVER_API
+CuaDriverStatus cua_driver_select_browser_tab_v1(CuaDriverHandle *handle,
+                                                 const uint8_t *arguments_json,
+                                                 size_t arguments_len,
+                                                 CuaDriverCompletionV1 callback,
+                                                 void *context,
+                                                 CuaDriverOperation **out_operation,
+                                                 CuaDriverBuffer *out_error);
 
 /**
  * Read lock status with {} or wait for a change with {"after":"unlocked",

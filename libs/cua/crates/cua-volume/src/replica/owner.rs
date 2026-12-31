@@ -25,7 +25,7 @@ use super::oplog::{Op, Record};
 use super::status::Durability;
 use super::wire::{Chan, Cond, MAX_CONTENT, Msg, Outcome, Pending, Rep, Req, Src};
 use crate::backend::{Backend, Condition, ObjectMeta};
-use crate::fs::{ApplySource, FsBackend, check_content};
+use crate::fs::{ApplySource, FsBackend, Temp, check_content};
 use crate::{Error, Result};
 
 /// What the owner says when asked to write and it is not the owner (the
@@ -661,21 +661,26 @@ impl Inner {
             };
         }
         let mut remap: HashMap<String, String> = HashMap::new();
+        let mut stuck = HashSet::new();
         let mut outcomes = Vec::with_capacity(ops.len());
         for op in &ops {
-            let o = self.apply_pending(Some(link), op, &data, &mut remap).await;
+            let o = self
+                .apply_in_order(Some(link), op, &data, &mut remap, &mut stuck)
+                .await;
             outcomes.push(o);
         }
         self.wake.notify_one();
         Msg::Submitted { outcomes }
     }
 
+    /// The bytes of a pending write. A file fetched for it is a second copy
+    /// (the store makes its own), gone when the [`Temp`] is dropped.
     async fn fetch_body(
         self: &Arc<Self>,
         link: Option<&Arc<Link>>,
         op: &Pending,
         data: &[u8],
-    ) -> Result<Body> {
+    ) -> Result<(Body, Option<Temp>)> {
         let meta = op.meta.as_ref().expect("a put");
         // The owner's own outbox: the bytes are on this machine.
         let Some(link) = link else {
@@ -683,13 +688,13 @@ impl Inner {
                 Src::Spool { key, version } => self.spool.version_file(key, version)?,
                 Src::Data { key, version } => self.store.version_file(key, version)?,
             };
-            return Ok(Body::File(path));
+            return Ok((Body::File(path), None));
         };
         if let Some((off, len)) = op.body {
             let bytes = part_of(data, off, len)
                 .ok_or_else(|| Error::Backend("a body outside its frame".into()))?;
             check_content(meta, bytes)?;
-            return Ok(Body::Bytes(bytes.to_vec()));
+            return Ok((Body::Bytes(bytes.to_vec()), None));
         }
         let dl = match self.data_link(&link.peer).await {
             Some(l) => l,
@@ -697,7 +702,7 @@ impl Inner {
         };
         let seed = self.store.head(&op.key).await.ok().flatten();
         let path = self.pull(&dl, op.src.clone(), meta, seed.as_ref()).await?;
-        Ok(Body::File(path))
+        Ok((Body::File(path.clone()), Some(Temp(path))))
     }
 
     /// [`Inner::begin_write`] for a pending change.
@@ -759,6 +764,30 @@ impl Inner {
         }
     }
 
+    /// [`Inner::apply_pending`], unless an earlier change to the same key could
+    /// not be applied (`stuck`). The two stay in order: applied alone, a later
+    /// write would become a conflict copy and the earlier one, when it is tried
+    /// again, the file, and a later delete would be undone.
+    async fn apply_in_order(
+        self: &Arc<Self>,
+        link: Option<&Arc<Link>>,
+        op: &Pending,
+        data: &[u8],
+        remap: &mut HashMap<String, String>,
+        stuck: &mut HashSet<String>,
+    ) -> Outcome {
+        if stuck.contains(&op.key) {
+            return Outcome::Failed {
+                message: "an earlier change to this file has to go first".into(),
+            };
+        }
+        let o = self.apply_pending(link, op, data, remap).await;
+        if matches!(o, Outcome::Failed { .. }) {
+            stuck.insert(op.key.clone());
+        }
+        o
+    }
+
     async fn apply_pending(
         self: &Arc<Self>,
         link: Option<&Arc<Link>>,
@@ -800,7 +829,7 @@ impl Inner {
         };
         if op.overwrite {
             // Judged as any forwarded write: nothing to merge with.
-            let body = match self.fetch_body(link, op, data).await {
+            let (body, _fetched) = match self.fetch_body(link, op, data).await {
                 Ok(b) => b,
                 Err(e) => {
                     return Outcome::Failed {
@@ -833,12 +862,15 @@ impl Inner {
         // Content first, before taking a turn.
         let cond: Condition = op.cond.clone().into();
         let head0 = self.store.head(&op.key).await.ok().flatten();
-        let have_same = head0.as_ref().is_some_and(|h| h.etag == meta.etag);
-        let body = if have_same {
-            None
+        // Only an unconditional write is done when its content is there
+        // already; a conditional one still has to be judged.
+        let have_same =
+            matches!(cond, Condition::None) && head0.as_ref().is_some_and(|h| h.etag == meta.etag);
+        let (body, _fetched) = if have_same {
+            (None, None)
         } else {
             match self.fetch_body(link, op, data).await {
-                Ok(b) => Some(b),
+                Ok((b, fetched)) => (Some(b), fetched),
                 Err(e) => {
                     return Outcome::Failed {
                         message: e.to_string(),
@@ -1586,8 +1618,11 @@ impl Inner {
             return true;
         }
         let mut remap: HashMap<String, String> = HashMap::new();
+        let mut stuck = HashSet::new();
         for op in &ops {
-            let o = self.apply_pending(None, op, &[], &mut remap).await;
+            let o = self
+                .apply_in_order(None, op, &[], &mut remap, &mut stuck)
+                .await;
             tracing::debug!(key = %op.key, detail = ?o, "replica: applied own saved change");
             if let Outcome::Failed { message } = &o {
                 tracing::warn!(key = %op.key, %message, "replica: could not apply a saved change here yet");
@@ -2879,5 +2914,156 @@ mod tests {
             ),
             "expected era 2 put, got {era2:?}"
         );
+    }
+
+    /// Two changes to one file were saved while the owner was away, and the
+    /// first cannot be applied yet: the second waits for it. Alone it would
+    /// end up as a conflict copy, or be a delete that the first one undoes.
+    #[tokio::test]
+    async fn a_later_change_waits_for_an_earlier_one_that_failed() {
+        for deleted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            let base = put(&node, "a", b"base").await;
+            let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+            let data = b"firstsecond";
+            let pending = |key: &str, bytes: &[u8], at: (u64, u64), base: &str| {
+                let version = FsBackend::new_version();
+                Pending {
+                    id: crate::new_id(),
+                    key: key.into(),
+                    meta: Some(ObjectMeta {
+                        key: key.into(),
+                        size: bytes.len() as u64,
+                        etag: crate::sha256_hex(bytes),
+                        version: version.clone(),
+                        modified_ms: 0,
+                    }),
+                    base: Some(base.into()),
+                    cond: Cond::None,
+                    machine: "laptop".into(),
+                    name: "laptop".into(),
+                    ts_ms: crate::now_ms(),
+                    src: Src::Spool {
+                        key: key.into(),
+                        version,
+                    },
+                    body: Some(at),
+                    overwrite: false,
+                }
+            };
+            let first = pending("a", b"first", (0, 5), &base.version);
+            let first_version = first.meta.as_ref().unwrap().version.clone();
+            let mut second = pending("a", b"second", (5, 6), &first_version);
+            if deleted {
+                (second.meta, second.body) = (None, None);
+            }
+            let other = pending("b", b"second", (5, 6), "gone");
+            let submit = async |ops: Vec<Pending>| {
+                let m = node.inner.handle_submit(&link, ops, data.to_vec()).await;
+                let Msg::Submitted { outcomes } = m else {
+                    panic!("{m:?}");
+                };
+                outcomes
+            };
+            // Its content does not arrive.
+            let mut lost = first.clone();
+            lost.body = Some((100, 5));
+            let o = submit(vec![lost, second.clone(), other]).await;
+            assert!(matches!(o[0], Outcome::Failed { .. }), "{o:?}");
+            assert!(matches!(o[1], Outcome::Failed { .. }), "{o:?}");
+            assert!(matches!(o[2], Outcome::Applied { .. }), "{o:?}");
+            let o = submit(vec![first, second]).await;
+            assert!(matches!(o[0], Outcome::Applied { .. }), "{o:?}");
+            let store = &node.inner.store;
+            if deleted {
+                assert!(matches!(o[1], Outcome::Deleted { .. }), "{o:?}");
+                assert_eq!(store.head("a").await.unwrap(), None);
+            } else {
+                assert_eq!(store.get("a", None).await.unwrap().0, b"second");
+            }
+            let keys = store.list("").await.unwrap();
+            assert!(!keys.iter().any(|m| m.key.contains("conflict")), "{keys:?}");
+        }
+    }
+
+    /// A change to `key` that another machine made and sends in.
+    fn sent_in(key: &str, bytes: &[u8], base: Option<&str>, cond: Cond) -> Pending {
+        let version = FsBackend::new_version();
+        Pending {
+            id: crate::new_id(),
+            key: key.into(),
+            meta: Some(ObjectMeta {
+                key: key.into(),
+                size: bytes.len() as u64,
+                etag: crate::sha256_hex(bytes),
+                version: version.clone(),
+                modified_ms: 0,
+            }),
+            base: base.map(Into::into),
+            cond,
+            machine: "laptop".into(),
+            name: "laptop".into(),
+            ts_ms: crate::now_ms(),
+            src: Src::Spool {
+                key: key.into(),
+                version,
+            },
+            body: Some((0, bytes.len() as u64)),
+            overwrite: false,
+        }
+    }
+
+    /// A conditional write is answered by its condition, also when the file
+    /// already has the content it carries.
+    #[tokio::test]
+    async fn a_conditional_change_with_the_content_already_there_gets_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let head = put(&node, "a", b"same").await;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let submit = async |cond: Cond| {
+            let op = sent_in("a", b"same", None, cond);
+            let m = node
+                .inner
+                .handle_submit(&link, vec![op], b"same".to_vec())
+                .await;
+            let Msg::Submitted { mut outcomes } = m else {
+                panic!("{m:?}");
+            };
+            outcomes.remove(0)
+        };
+        let o = submit(Cond::IfNoneMatch).await;
+        assert!(matches!(o, Outcome::Precondition { .. }), "{o:?}");
+        let o = submit(Cond::IfMatch("other".into())).await;
+        assert!(matches!(o, Outcome::Precondition { .. }), "{o:?}");
+        let o = submit(Cond::IfMatch(head.etag)).await;
+        assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+        // Without a condition there is nothing to write.
+        let o = submit(Cond::None).await;
+        assert!(matches!(o, Outcome::Merged), "{o:?}");
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_change_to_a_file_with_a_long_name_is_kept_as_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let key = format!("{}.md", "n".repeat(240));
+        put(&node, &key, b"ours").await;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let op = sent_in(&key, b"theirs", Some("gone"), Cond::None);
+        let m = node
+            .inner
+            .handle_submit(&link, vec![op], b"theirs".to_vec())
+            .await;
+        let Msg::Submitted { outcomes } = m else {
+            panic!("{m:?}");
+        };
+        let [Outcome::Copy { key: copy, .. }] = &outcomes[..] else {
+            panic!("{outcomes:?}");
+        };
+        let store = &node.inner.store;
+        assert_eq!(store.get(copy, None).await.unwrap().0, b"theirs");
+        assert_eq!(store.get(&key, None).await.unwrap().0, b"ours");
     }
 }

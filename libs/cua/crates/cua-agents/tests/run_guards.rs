@@ -3,8 +3,8 @@
 //! id is never a path, and a repository's credentials are not kept.
 
 use cua_agents::{Agents, Attachment, RunOptions, RunStatus};
-use cua_spacesd_client::testing::{MockAuth, MockServer};
-use cua_spacesd_client::{Command, ConnectOptions, SpacesdClient, pb};
+use cua_spacesd_client::testing::{Fault, FaultProxy, MockAuth, MockServer};
+use cua_spacesd_client::{Command, ConnectOptions, RetryPolicy, SpacesdClient, pb};
 use serde_json::{Value, json};
 
 async fn agents(server: &MockServer) -> Agents {
@@ -66,6 +66,56 @@ async fn the_result_of_a_long_run_is_its_last_turns() {
         .put_file(&format!("{dir}/events.jsonl"), log.into());
     let r = agents.result("run-1").await.unwrap();
     assert_eq!((r.turn, r.text.as_str()), (2, "the answer"));
+}
+
+/// The script the computer is sent, run here: Linux and macOS have different
+/// `find`s.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_artifacts_script_lists_changed_files_on_this_system() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = agents.run_dir("run-1");
+    let here = tempfile::tempdir().unwrap();
+    let (cwd, run) = (here.path().join("work dir"), here.path().join("run"));
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let meta = json!({"run_id": "run-1", "harness": "goose", "prompt": "hi", "cwd": cwd,
+        "created_at": 1.0})
+    .to_string();
+    server
+        .state
+        .put_file(&format!("{dir}/meta.json"), meta.clone().into());
+    server.state.put_file(
+        &format!("{dir}/state.json"),
+        br#"{"status":"idle","turn":1}"#.to_vec(),
+    );
+    // The mock computer runs nothing; it keeps what it was asked to run.
+    let _ = agents.artifacts("run-1").await;
+    let script = server
+        .state
+        .started_processes()
+        .into_iter()
+        .filter_map(|p| p.config)
+        .flat_map(|c| c.args)
+        .find(|a| a.contains("-newer"))
+        .expect("the script")
+        .replace(&dir, run.to_str().unwrap());
+    let meta_file = std::fs::File::create(run.join("meta.json")).unwrap();
+    meta_file
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    std::fs::write(cwd.join("a b.txt"), "hello").unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let row: Vec<&str> = out.trim_end().split('\t').collect();
+    assert_eq!(row.len(), 3, "size, time and path: {out:?}");
+    assert_eq!(row[0], "5");
+    assert!(row[1].parse::<f64>().unwrap() > 1e9, "{out:?}");
+    assert_eq!(row[2], cwd.join("a b.txt").to_str().unwrap());
 }
 
 #[tokio::test]
@@ -363,4 +413,67 @@ async fn a_run_that_does_not_stop_is_not_removed() {
     back.abort();
     assert!(e.to_string().contains("did not stop"), "{e}");
     assert!(server.state.file(&format!("{dir}/meta.json")).is_some());
+}
+
+/// Agents over a link that can fail, on a client that gives up at once.
+async fn agents_over(link: &FaultProxy) -> Agents {
+    let mut opts = ConnectOptions::parse(&link.url()).unwrap();
+    opts.retry = RetryPolicy {
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let guest = SpacesdClient::connect(opts).await.unwrap();
+    Agents::new(guest).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_lost_connection_does_not_end_a_wait_while_the_agent_works() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let link = FaultProxy::start(server.addr).await;
+    let agents = agents_over(&link).await;
+    let dir = put_run(
+        &server,
+        &agents,
+        br#"{"status":"running","turn":1}"#.to_vec(),
+    );
+    agents.guest().spawn(runner()).await.unwrap().detach();
+    let waiting = {
+        let agents = agents.clone();
+        tokio::spawn(async move {
+            agents
+                .wait("run-1", std::time::Duration::from_secs(30))
+                .await
+        })
+    };
+    let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+    pause(300).await;
+    link.set(Fault::Reset);
+    pause(2500).await;
+    assert!(!waiting.is_finished(), "the wait ended with the connection");
+    link.set(Fault::Pass);
+    pause(1500).await;
+    assert!(!waiting.is_finished(), "the agent still works");
+    let said = json!({"seq": 1, "turn": 1, "type": "update", "update":
+        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}});
+    server
+        .state
+        .put_file(&format!("{dir}/events.jsonl"), format!("{said}\n").into());
+    put_run(&server, &agents, br#"{"status":"idle","turn":1}"#.to_vec());
+    let r = waiting.await.unwrap().unwrap();
+    assert_eq!((r.status, r.text.as_str()), (RunStatus::Idle, "done"));
+}
+
+#[tokio::test]
+async fn a_wait_on_a_run_that_cannot_be_read_fails() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = put_run(&server, &agents, vec![b'x'; 17 * 1024 * 1024]);
+    server
+        .state
+        .put_file(&format!("{dir}/events.jsonl"), b"".to_vec());
+    let e = agents
+        .wait("run-1", std::time::Duration::from_secs(30))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("is over 16 MB"), "{e}");
 }

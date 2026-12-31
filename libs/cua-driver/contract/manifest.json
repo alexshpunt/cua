@@ -96,6 +96,169 @@
       }
     },
     {
+      "name": "browser_window_tabs",
+      "description": "Inspect one native browser window through accessibility only. Private or unverified windows expose no tabs or page. URLs are HTTP(S) origins. No browser debugging session is needed.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "accessibility.browser.tabs"
+      ],
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false
+      },
+      "schema_mode": "canonical_runtime",
+      "cursor_semantics": {
+        "action": "observe"
+      },
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "pid": {
+            "description": "Process ID of the application that owns this window.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "window_id": {
+            "description": "Native window ID from list_windows for this process.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "window_id"
+        ],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "active_tab_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "family": {
+            "enum": [
+              "chromium",
+              "gecko",
+              "webkit",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "is_browser": {
+            "type": "boolean"
+          },
+          "is_private": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "page": {
+            "properties": {
+              "host": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "pid": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "product": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "enum": [
+                  "available",
+                  "not_browser",
+                  "private"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ]
+          },
+          "tabs": {
+            "items": {
+              "properties": {
+                "active": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "tab_ref": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "tab_ref"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "window_id": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "window_id",
+          "is_browser",
+          "family",
+          "status",
+          "tabs"
+        ],
+        "type": "object"
+      }
+    },
+    {
       "name": "click",
       "description": "Click coordinates or a snapshot-bound element with an explicit target and delivery mode. Use count 2 for a double-click or button right for a context menu.",
       "platforms": [
@@ -2480,7 +2643,7 @@
     },
     {
       "name": "list_apps",
-      "description": "Discover installed and running native applications.",
+      "description": "Discover installed and running applications and the user's default or preferred apps.",
       "platforms": [
         "macos",
         "windows",
@@ -2501,7 +2664,12 @@
       },
       "input_schema": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "defaults_only": {
+            "description": "Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty.",
+            "type": "boolean"
+          }
+        },
         "required": [],
         "type": "object"
       },
@@ -2558,6 +2726,203 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "default_apps": {
+            "properties": {
+              "browser": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "chat": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "editor": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "mail": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "music": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "notes": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "pdf": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "terminal": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "object"
           }
         },
         "required": [
@@ -3997,6 +4362,78 @@
         "required": [
           "effect",
           "route"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "select_browser_tab",
+      "description": "Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. Uses native accessibility and verifies selection. May activate the window.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "accessibility.browser.select_tab"
+      ],
+      "annotations": {
+        "read_only": false,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": true
+      },
+      "schema_mode": "canonical_runtime",
+      "cursor_semantics": {
+        "action": "app"
+      },
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "pid": {
+            "description": "Process ID of the application that owns this window.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tab_ref": {
+            "description": "Opaque native tab reference from browser_window_tabs in this session and window.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "window_id": {
+            "description": "Native window ID from list_windows for this process.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "window_id",
+          "tab_ref"
+        ],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "pid": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tab_ref": {
+            "type": "string"
+          },
+          "window_id": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "window_id",
+          "tab_ref"
         ],
         "type": "object"
       }

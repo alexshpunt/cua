@@ -29,10 +29,17 @@ pub(crate) use covering::{
     is_visible_window, same_app_surface_over_in, same_app_surface_over_targeted, window_covering,
     Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
 };
+#[cfg(test)]
 pub(crate) use services::{
-    is_description_indicator_shaped, is_indicator_shaped, is_open_save_panel,
-    is_open_save_panel_among, panel_key_recipient, window_sharing_indicator_ids,
-    window_sharing_indicator_ids_in, PanelRoute,
+    has_cached_panel_negative_for_test, has_cached_panel_service_windows_for_test,
+    seed_panel_negative_for_test, seed_panel_service_windows_for_test,
+};
+pub(crate) use services::{
+    invalidate_panel_negative_cache, invalidate_panel_negative_for_pid,
+    invalidate_panel_negative_window, is_description_indicator_shaped, is_indicator_shaped,
+    is_open_save_panel_within, panel_key_recipient, prewarm_panel_service_cache,
+    prewarm_panel_service_for_pid, window_sharing_indicator_ids, window_sharing_indicator_ids_in,
+    PanelRoute,
 };
 
 use crate::input::skylight::SpaceQuery;
@@ -425,6 +432,7 @@ fn clear_on_screen_cache_slot(cache: &Mutex<OnScreenCache>) {
 /// snapshot.
 pub(crate) fn clear_on_screen_cache() {
     clear_on_screen_cache_slot(&ON_SCREEN_CACHE);
+    services::invalidate_panel_service_windows_cache();
 }
 
 fn current_on_screen_fence_with_generations(

@@ -16,7 +16,6 @@ use super::{
         LOCKED_KEYS_STOPPED,
     },
     pixel_focus::focus_by_pixel,
-    popup::app_counts_itself_active,
     refuse::{input_failed, needs_window, refuse_if_disabled},
     value::is_binding_target_role,
     Native,
@@ -434,20 +433,17 @@ fn type_in_front(
             skylight::focus_exact_window(pid, wid);
         }
     }
-    // Even now the surface is not ready for some tens of ms, and the first character would be lost.
+    // The first responder may still be changing after activation.
     if let Some(ptr) = element {
         ax_actions::ensure_ax_action_enabled_after_activation(pid, ptr, "type_text")?;
     }
     insert.focus()?;
-    if reports_focus_in_process(pid, element, insert.window_id) {
-        // The app announced its activation, and its main thread answers these
-        // reads, so AppKit is done moving the focus.
-        front.settle(Some(&|| {
-            app_counts_itself_active(pid)
-                && element.is_none_or(|ptr| ax_actions::element_has_keyboard_focus(pid, ptr))
-        }));
-    } else {
-        front.settle(None);
+    if let Some(window) = insert.window_id {
+        front.settle(
+            pid,
+            window,
+            aim.element.as_ref().and_then(|(field, _)| field.ax()),
+        );
     }
     insert.focus()?;
     if aim.forwards_keys {
@@ -777,7 +773,8 @@ pub(crate) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> 
 /// typing rung must activate fully (see the browser branch of the rung).
 pub(crate) fn is_browser_pid(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    bundle_id == "com.apple.Safari" || is_chromium_identity(&bundle_id)
+    cua_driver_core::browser::BrowserProduct::identify(&bundle_id).is_some()
+        || is_chromium_identity(&bundle_id)
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
@@ -831,15 +828,11 @@ pub(crate) fn post_unicode_keys(
 }
 
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
-    bundle_id
-        .to_ascii_lowercase()
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| {
-            matches!(
-                token,
-                "chrome" | "chromium" | "brave" | "edgemac" | "vivaldi" | "opera" | "thorium"
-            )
-        })
+    use cua_driver_core::browser::{BrowserClassification, BrowserProduct};
+    // Keep the broader renderer guard for vendor-specific Chromium bundles
+    // even when they aren't a recognized product for native tab inspection.
+    let browser = BrowserClassification::of(bundle_id, false, &[]);
+    browser.supports_cdp() && browser.product_kind != BrowserProduct::Electron
 }
 
 pub(super) const SELECTED_RANGE: &str = "AXSelectedTextRange";
@@ -971,14 +964,6 @@ impl Insert {
             || Ok(()),
         )
     }
-}
-
-/// Whether the app's own notices show when its field is ready. A page's focus lives in a renderer
-/// that follows later and says nothing.
-fn reports_focus_in_process(pid: i32, element: Option<usize>, window_id: Option<u32>) -> bool {
-    !is_browser_pid(pid)
-        && !is_chromium_embedder(pid)
-        && classify_target_web_area(pid, element, window_id) == WebAreaClassification::NonWebContent
 }
 
 /// The element an AX insert writes to, or `None` when only keys can deliver. Keys to a focus that

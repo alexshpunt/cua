@@ -17,6 +17,7 @@
 //! `RUN --mount/--network/--security`, `ONBUILD`, heredocs, `ADD` of a URL or
 //! git reference, and flags that change what is copied.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// A parsed single-stage Dockerfile.
@@ -221,6 +222,27 @@ pub fn logical_lines(text: &str) -> Vec<(usize, String)> {
 /// Splits a word list on unquoted whitespace, removing quotes and
 /// backslash escapes.
 pub fn words(s: &str) -> Result<Vec<String>, String> {
+    split_words(s, |cur, _| cur.push('$'))
+}
+
+/// [`words`] still to be expanded: a dollar that quotes or a backslash made
+/// literal stays escaped, so that [`expand`] keeps it.
+fn unexpanded_words(s: &str) -> Result<Vec<String>, String> {
+    split_words(s, |cur, literal| {
+        // Backslashes before a dollar are escapes to `expand`.
+        let before = cur.len() - cur.trim_end_matches('\\').len();
+        cur.extend(std::iter::repeat_n('\\', before + usize::from(literal)));
+        cur.push('$');
+    })
+}
+
+/// The words of `s`; `dollar` adds each `$` to its word, told whether it is
+/// literal (quoted or escaped).
+fn split_words(s: &str, dollar: impl Fn(&mut String, bool)) -> Result<Vec<String>, String> {
+    let add = |cur: &mut String, c: char, literal: bool| match c {
+        '$' => dollar(cur, literal),
+        c => cur.push(c),
+    };
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut have = false;
@@ -238,7 +260,7 @@ pub fn words(s: &str) -> Result<Vec<String>, String> {
                 loop {
                     match chars.next() {
                         Some('\'') => break,
-                        Some(c) => cur.push(c),
+                        Some(c) => add(&mut cur, c, true),
                         None => return Err("unterminated single quote".into()),
                     }
                 }
@@ -250,12 +272,12 @@ pub fn words(s: &str) -> Result<Vec<String>, String> {
                         Some('"') => break,
                         Some('\\') => match chars.peek() {
                             Some(&n) if matches!(n, '"' | '\\' | '$' | '`') => {
-                                cur.push(n);
+                                add(&mut cur, n, true);
                                 chars.next();
                             }
                             _ => cur.push('\\'),
                         },
-                        Some(c) => cur.push(c),
+                        Some(c) => add(&mut cur, c, false),
                         None => return Err("unterminated double quote".into()),
                     }
                 }
@@ -263,13 +285,13 @@ pub fn words(s: &str) -> Result<Vec<String>, String> {
             '\\' => {
                 have = true;
                 match chars.next() {
-                    Some(n) => cur.push(n),
+                    Some(n) => add(&mut cur, n, true),
                     None => cur.push('\\'),
                 }
             }
             c => {
                 have = true;
-                cur.push(c);
+                add(&mut cur, c, false);
             }
         }
     }
@@ -288,6 +310,35 @@ pub fn shell_quote(s: &str) -> String {
         return s.to_string();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `v` as (part of) a word of an instruction that Docker reads back as `v`:
+/// it expands `$name` and takes quotes and backslashes out of what it reads.
+pub(crate) fn escape_word(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        if matches!(c, '\\' | '$' | '"' | '\'') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `v` in the double quotes that keep its spaces, as [`escape_word`].
+pub(crate) fn quote_word(v: &str) -> String {
+    let mut out = String::from('"');
+    for c in v.chars() {
+        match c {
+            '\\' | '$' | '"' => out.extend(['\\', c]),
+            // An instruction is one line.
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// A JSON array of strings (the exec form), if `s` is one.
@@ -322,7 +373,7 @@ fn flags(rest: &str) -> (Vec<(String, String)>, &str) {
 
 /// `KEY=value KEY2="v 2"` or the legacy `KEY value with spaces`.
 fn key_values(line: usize, rest: &str, what: &str) -> Result<Vec<(String, String)>, ParseError> {
-    let ws = words(rest).or_else(|m| err(line, m))?;
+    let ws = unexpanded_words(rest).or_else(|m| err(line, m))?;
     if ws.is_empty() {
         return err(line, format!("{what} needs a name and a value"));
     }
@@ -335,19 +386,20 @@ fn key_values(line: usize, rest: &str, what: &str) -> Result<Vec<(String, String
                 line,
                 message: format!("{what} {} needs a value", ws[0]),
             })?;
-        let v = words(v).or_else(|m| err(line, m))?.join(" ");
+        let v = unexpanded_words(v).or_else(|m| err(line, m))?.join(" ");
         return Ok(vec![(k.to_string(), v)]);
     }
     ws.into_iter()
         .map(|w| match w.split_once('=') {
-            Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
+            // Only values are expanded: a name is as it reads.
+            Some((k, v)) if !k.is_empty() => Ok((k.replace("\\$", "$"), v.to_string())),
             _ => err(line, format!("{what}: expected KEY=value, got {w:?}")),
         })
         .collect()
 }
 
 fn arg_decls(line: usize, rest: &str) -> Result<Vec<ArgDecl>, ParseError> {
-    let ws = words(rest).or_else(|m| err(line, m))?;
+    let ws = unexpanded_words(rest).or_else(|m| err(line, m))?;
     if ws.is_empty() {
         return err(line, "ARG needs a name");
     }
@@ -509,7 +561,7 @@ pub fn parse(text: &str) -> Result<Dockerfile, ParseError> {
                 }
                 let mut ws = match json_argv(body) {
                     Some(v) => v,
-                    None => words(body).or_else(|m| err(n, m))?,
+                    None => unexpanded_words(body).or_else(|m| err(n, m))?,
                 };
                 if ws.len() < 2 {
                     return err(n, format!("{kw_up} needs a source and a destination"));
@@ -537,10 +589,10 @@ pub fn parse(text: &str) -> Result<Dockerfile, ParseError> {
                 Some(v) if !v.is_empty() => Instr::Shell(v),
                 _ => return err(n, "SHELL needs a JSON array: SHELL [\"/bin/bash\", \"-c\"]"),
             },
-            "EXPOSE" => Instr::Expose(words(rest).or_else(|m| err(n, m))?),
+            "EXPOSE" => Instr::Expose(unexpanded_words(rest).or_else(|m| err(n, m))?),
             "VOLUME" => Instr::Volume(match json_argv(rest) {
                 Some(v) => v,
-                None => words(rest).or_else(|m| err(n, m))?,
+                None => unexpanded_words(rest).or_else(|m| err(n, m))?,
             }),
             "STOPSIGNAL" => Instr::StopSignal(rest.to_string()),
             "HEALTHCHECK" => Instr::Healthcheck(rest.to_string()),
@@ -588,9 +640,17 @@ impl Dockerfile {
 /// nests without end would end the process.
 const MAX_NESTING: usize = 32;
 
+/// The most a value may grow to by what is substituted into it: the longest
+/// argument or environment variable a Linux program can be started with.
+/// Values are built from earlier ones, so without a limit each line of a file
+/// can double them.
+const MAX_EXPANDED: usize = 128 << 10;
+
 /// Expands `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:+a}`,
-/// `${VAR+a}` against `env`; `\$` is a literal dollar. Unset variables
-/// expand to nothing, and what nests deeper than [`MAX_NESTING`] stays as it is.
+/// `${VAR+a}` against `env`; `\$` is a literal dollar, and `\\` before a
+/// dollar a literal backslash. Unset variables
+/// expand to nothing. What nests deeper than [`MAX_NESTING`], or would make the
+/// result longer than [`MAX_EXPANDED`], stays as it is.
 pub fn expand(s: &str, env: &BTreeMap<String, String>) -> String {
     expand_nested(s, env, 0)
 }
@@ -600,13 +660,24 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
         return s.to_string();
     }
     let cs: Vec<char> = s.chars().collect();
+    // What the file itself spells out is as long as it is.
+    let longest = MAX_EXPANDED.max(s.len());
     let mut out = String::new();
     let mut i = 0;
     while i < cs.len() {
+        let start = i;
+        let mut value = Cow::Borrowed("");
         match cs[i] {
-            '\\' if i + 1 < cs.len() && cs[i + 1] == '$' => {
-                out.push('$');
-                i += 2;
+            '\\' => {
+                let run = cs[i..].iter().take_while(|c| **c == '\\').count();
+                i += run;
+                let dollar = cs.get(i) == Some(&'$');
+                let kept = if dollar { run / 2 } else { run };
+                out.extend(std::iter::repeat_n('\\', kept));
+                if dollar && run % 2 == 1 {
+                    out.push('$');
+                    i += 1;
+                }
             }
             '$' if i + 1 < cs.len() && cs[i + 1] == '{' => {
                 // The matching brace (a default may hold `${...}` itself).
@@ -639,19 +710,22 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
                     Some(v) => !colon || !v.is_empty(),
                     None => false,
                 };
-                if let Some(d) = rest.strip_prefix('-') {
-                    out.push_str(&if set(val) {
-                        val.cloned().unwrap_or_default()
+                let as_set = Cow::Borrowed(val.map_or("", String::as_str));
+                value = if let Some(d) = rest.strip_prefix('-') {
+                    if set(val) {
+                        as_set
                     } else {
-                        expand_nested(d, env, depth + 1)
-                    });
+                        Cow::Owned(expand_nested(d, env, depth + 1))
+                    }
                 } else if let Some(a) = rest.strip_prefix('+') {
                     if set(val) {
-                        out.push_str(&expand_nested(a, env, depth + 1));
+                        Cow::Owned(expand_nested(a, env, depth + 1))
+                    } else {
+                        value
                     }
-                } else if let Some(v) = val {
-                    out.push_str(v);
-                }
+                } else {
+                    as_set
+                };
             }
             '$' if i + 1 < cs.len() && (cs[i + 1].is_ascii_alphabetic() || cs[i + 1] == '_') => {
                 let mut j = i + 1;
@@ -660,7 +734,7 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
                 }
                 let name: String = cs[i + 1..j].iter().collect();
                 if let Some(v) = env.get(&name) {
-                    out.push_str(v);
+                    value = Cow::Borrowed(v);
                 }
                 i = j;
             }
@@ -668,6 +742,11 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
                 out.push(c);
                 i += 1;
             }
+        }
+        if out.len() + value.len() > longest && !value.is_empty() {
+            out.extend(&cs[start..i]);
+        } else {
+            out.push_str(&value);
         }
     }
     out
@@ -692,6 +771,29 @@ mod tests {
             .into_iter()
             .map(|l| l.instr)
             .collect()
+    }
+
+    /// Nor may a few lines, each twice the one before, take all its memory.
+    #[test]
+    fn values_that_double_stay_small() {
+        let mut e = env(&[("V", "0123456789abcdef")]);
+        for _ in 0..24 {
+            for twice in ["$V${V}", "${V:-x}${V:+$V}"] {
+                let v = expand(twice, &e);
+                // What is left as written still takes its own few bytes.
+                let most = MAX_EXPANDED + twice.len();
+                assert!(v.len() <= most, "{} bytes", v.len());
+                e.insert("V".into(), v);
+            }
+        }
+        // What the file itself says is kept, however long.
+        let long = "x".repeat(MAX_EXPANDED + 1);
+        assert_eq!(expand(&long, &e), long);
+        assert_eq!(expand(&format!("${{A:-{long}}}"), &e), long);
+        // The doubled value was left as it was written once it was too long.
+        let full = env(&[("V", &long[1..])]);
+        assert_eq!(expand("$V", &full), long[1..]);
+        assert_eq!(expand("$V-${V}", &full), format!("{}-${{V}}", &long[1..]));
     }
 
     /// A file from an API caller must not overflow the stack of the daemon.
@@ -911,6 +1013,38 @@ mod tests {
         assert_eq!(expand("${A", &e), "${A");
         assert_eq!(expand("price $5", &e), "price $5");
         assert_eq!(expand("${B:-${A}}", &e), "1");
+    }
+
+    /// Docker expands `$VAR` in double quotes and bare words only: one in
+    /// single quotes or after a backslash is text (a password, a regex).
+    #[test]
+    fn a_quoted_or_escaped_dollar_is_not_a_variable() {
+        let sc = env(&[("b", "B"), ("HOME", "/root")]);
+        for (word, want) in [
+            ("'a$b'", "a$b"),
+            ("'${HOME}'", "${HOME}"),
+            ("\\$HOME", "$HOME"),
+            ("\"\\$HOME\"", "$HOME"),
+            ("\"$HOME\"", "/root"),
+            ("a$b'$b'", "aB$b"),
+            ("'\\$b'", "\\$b"),
+            ("\"\\\\$b\"", "\\B"),
+            ("'C:\\dir'", "C:\\dir"),
+        ] {
+            let p = instrs(&format!(
+                "FROM a\nENV X={word}\nENV X {word}\nARG X={word}\nLABEL X={word}\nCOPY {word} /x\nVOLUME {word}"
+            ));
+            for i in &p {
+                let raw = match i {
+                    Instr::Env(kv) | Instr::Label(kv) => kv[0].1.clone(),
+                    Instr::Arg(a) => a[0].default.clone().unwrap(),
+                    Instr::Copy(c) => c.sources[0].clone(),
+                    Instr::Volume(v) => v[0].clone(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(expand(&raw, &sc), want, "{} of {word}", i.keyword());
+            }
+        }
     }
 
     #[test]

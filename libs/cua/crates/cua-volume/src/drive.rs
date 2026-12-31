@@ -536,7 +536,8 @@ impl Drive {
         Ok(())
     }
 
-    fn live_grants(&self) -> Vec<Grant> {
+    /// The grants that count now.
+    pub(crate) fn live_grants(&self) -> Vec<Grant> {
         let now = now_ms();
         self.grants()
             .unwrap_or_default()
@@ -615,6 +616,7 @@ impl std::io::Read for RangeReader {
 
 /// The bytes a scan passed, in a file of the drive's own: what goes into an
 /// agent home is what was scanned, whatever happens to the source meanwhile.
+/// Elsewhere, bytes on their way through this machine.
 struct Scanned(PathBuf);
 
 impl Drop for Scanned {
@@ -625,10 +627,34 @@ impl Drop for Scanned {
 
 impl Scanned {
     /// Copies `source` to a new private file in `dir`, scanning each byte on
-    /// its way.
+    /// its way. The copy ends at what the scanner finds.
     async fn take(
         dir: PathBuf,
         source: impl std::io::Read + Send + 'static,
+    ) -> Result<(Scanned, Option<scan::Finding>)> {
+        Self::spool(dir, source, |tee| scan::scan_reader(tee)).await
+    }
+
+    /// Copies all of `source` to a new private file in `dir`, unscanned.
+    async fn take_unscanned(
+        dir: PathBuf,
+        source: impl std::io::Read + Send + 'static,
+    ) -> Result<Scanned> {
+        let all = |tee: &mut dyn std::io::Read| {
+            let mut chunk = vec![0u8; 4 << 20];
+            while tee.read(&mut chunk)? != 0 {}
+            Ok(None)
+        };
+        Ok(Self::spool(dir, source, all).await?.0)
+    }
+
+    /// Copies what `read` reads of `source` to a new private file in `dir`.
+    async fn spool(
+        dir: PathBuf,
+        source: impl std::io::Read + Send + 'static,
+        read: impl FnOnce(&mut dyn std::io::Read) -> std::io::Result<Option<scan::Finding>>
+        + Send
+        + 'static,
     ) -> Result<(Scanned, Option<scan::Finding>)> {
         blocking_scan(move || {
             fs::create_dir_all(&dir)?;
@@ -644,15 +670,17 @@ impl Scanned {
             }
             let out = opts.open(&path)?;
             let taken = Scanned(path);
-            let found = scan::scan_reader(Tee { source, out })?;
+            let found = read(&mut Tee { source, out })?;
             Ok((taken, found))
         })
         .await
     }
 }
 
-/// Removes what a process that died during a [`Scanned::take`] left behind.
-fn forget_abandoned(dir: &Path) {
+/// Removes the files in `dir` nobody has written to for a day: what a process
+/// that died during a [`Scanned::take`], or a fetch nobody finished, left
+/// behind.
+pub(crate) fn forget_abandoned(dir: &Path) {
     const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let age = entry
@@ -747,6 +775,12 @@ impl Session {
         ))
     }
 
+    /// Whether this session can see into `folder` (a folder key), as
+    /// [`Session::ls`] judges it.
+    pub(crate) fn sees_folder(&self, folder: &str) -> bool {
+        acl::can_traverse(&self.ctx, folder, &self.drive.live_grants(), now_ms())
+    }
+
     fn require(&self, key: &str, want: Mode, what: &str) -> Result<()> {
         let have = acl::effective_mode(&self.ctx, key, &self.drive.live_grants(), now_ms());
         if have.is_some_and(|m| m.allows(want)) {
@@ -805,7 +839,7 @@ impl Session {
             if is_internal(&m.key) {
                 continue;
             }
-            let rest = &m.key[folder.len()..];
+            let rest = path::below(&m.key, &folder);
             if rest.is_empty() {
                 continue; // The folder's own placeholder.
             }
@@ -1091,13 +1125,45 @@ impl Session {
             )));
         }
         self.require(&key, Mode::ReadWrite, "restore")?;
-        let (bytes, _) = self.drive.backend().get(&key, Some(version)).await?;
-        self.scan_or_block(&key, &bytes)?;
-        let m = self
-            .drive
-            .backend()
-            .put(&key, bytes, Condition::None)
-            .await?;
+        let backend = self.drive.backend();
+        let versions = backend.versions(&key).await?;
+        let found = versions.iter().find(|v| v.version == version && !v.deleted);
+        let Some(info) = found else {
+            // The store says what is wrong with it.
+            let asked = backend.get_range(&key, version, 0, 1).await;
+            return Err(asked
+                .err()
+                .unwrap_or_else(|| Error::NotFound(format!("{key} version {version}"))));
+        };
+        // The file may be larger than this machine's memory: it passes
+        // through the disk.
+        let source: Box<dyn std::io::Read + Send> = if has_version_id(version) {
+            Box::new(RangeReader {
+                backend: backend.clone(),
+                key: key.clone(),
+                version: version.to_string(),
+                size: info.size,
+                pos: 0,
+                handle: tokio::runtime::Handle::current(),
+            })
+        } else if info.latest {
+            // All a store without versions has: it is the content already.
+            let head = backend.head(&key).await?;
+            return head.ok_or(Error::NotFound(key));
+        } else {
+            // From before the bucket kept versions: it cannot be read in
+            // ranges, which name no version then.
+            let (bytes, _) = backend.get(&key, Some(version)).await?;
+            Box::new(std::io::Cursor::new(bytes))
+        };
+        let scanned = if matches!(path::area(&key), Area::Agent(_)) {
+            let (scanned, secret) = Scanned::take(self.scan_dir(), source).await?;
+            self.block(&key, secret)?;
+            scanned
+        } else {
+            Scanned::take_unscanned(self.scan_dir(), source).await?
+        };
+        let m = backend.put_file(&key, &scanned.0, Condition::None).await?;
         self.drive
             .log(&self.who(), "restore", &key, &format!("from={version}"));
         self.drive.notify(Change::Put(m.clone()));
@@ -1182,6 +1248,19 @@ impl Session {
         Ok(folder)
     }
 
+    /// [`Session::mkdir`] for a folder that is not there: of several callers
+    /// one makes it, where the store can tell (one that is cut off from the
+    /// others takes no conditions).
+    pub(crate) async fn mkdir_new(&self, path: &str) -> Result<()> {
+        let cond = if self.drive.backend().keeps_both() {
+            Condition::None
+        } else {
+            Condition::IfNoneMatch
+        };
+        self.put_marker(&path::folder(path)?, vec![], cond).await?;
+        Ok(())
+    }
+
     /// [`Session::mkdir`] only if the folder has no marker yet: of several
     /// callers one gets it. The marker's content is this claim's own, so its
     /// etag tells it from one another [`Session::mkdir`] put there since
@@ -1261,7 +1340,10 @@ impl Session {
                 "names starting with {INTERNAL_PREFIX} are reserved"
             )));
         }
-        if matches!(path::area(&folder), Area::Root) {
+        // In any spelling: on a disk that ignores case `Public/` is `public/`.
+        let areas = [path::PUBLIC, path::VOLUMES, path::AGENTS, path::SPACES];
+        let fold = format!("{}/", path::fold_component(folder.trim_end_matches('/')));
+        if folder.is_empty() || areas.contains(&fold.as_str()) {
             return Err(Error::Invalid(format!(
                 "{folder:?} is not a folder to remove"
             )));
@@ -1732,6 +1814,84 @@ mod tests {
         assert_eq!(left.count(), 0);
     }
 
+    /// A store of large files: one is read in ranges and written from a
+    /// file, never held whole.
+    struct Large(FsBackend);
+
+    #[async_trait::async_trait]
+    impl Backend for Large {
+        fn kind(&self) -> &'static str {
+            "large"
+        }
+        async fn put(&self, k: &str, b: Vec<u8>, _: Condition) -> Result<ObjectMeta> {
+            panic!("{k}: {} bytes written from memory", b.len())
+        }
+        async fn get(&self, k: &str, _: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+            panic!("{k} read into memory")
+        }
+        async fn get_range(&self, k: &str, v: &str, o: u64, l: u64) -> Result<Vec<u8>> {
+            self.0.get_range(k, v, o, l).await
+        }
+        async fn put_file(&self, k: &str, f: &Path, c: Condition) -> Result<ObjectMeta> {
+            self.0.put_file(k, f, c).await
+        }
+        async fn head(&self, k: &str) -> Result<Option<ObjectMeta>> {
+            self.0.head(k).await
+        }
+        async fn list(&self, p: &str) -> Result<Vec<ObjectMeta>> {
+            self.0.list(p).await
+        }
+        async fn delete(&self, k: &str, c: Condition) -> Result<()> {
+            self.0.delete(k, c).await
+        }
+        async fn versions(&self, k: &str) -> Result<Vec<VersionInfo>> {
+            self.0.versions(k).await
+        }
+    }
+
+    /// Whoever may write a file may restore it, and a file may be larger than
+    /// this machine's memory.
+    #[tokio::test]
+    async fn a_restore_never_holds_the_file_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBackend::new(dir.path().join("data"));
+        let d = Drive::new(Arc::new(Large(store.clone())), dir.path().join("state"));
+        let old = vec![b'a'; (9 << 20) + 7];
+        for (key, who) in [
+            ("public/a", Context::user()),
+            ("agents/ada/a", Context::agent("ada", None)),
+        ] {
+            let s = d.session(who);
+            let put = |b: Vec<u8>| store.put(key, b, Condition::None);
+            // The rest of a file with a secret in it comes back too.
+            let long = [leak(), b"\n".to_vec(), old.clone()].concat();
+            let secret = put(long.clone()).await.unwrap();
+            let first = put(old.clone()).await.unwrap();
+            let second = put(b"new".to_vec()).await.unwrap();
+            let m = s.restore(key, &first.version).await.unwrap();
+            assert_eq!((m.size, &m.etag), (first.size, &first.etag), "{key}");
+            assert!(m.version > second.version, "{key}: a new version");
+            assert!(store.get(key, None).await.unwrap().0 == old, "{key}");
+            // An agent home still takes no secret back.
+            let r = s.restore(key, &secret.version).await;
+            if key.starts_with("agents/") {
+                assert_eq!(r.unwrap_err().tag(), "secret_detected");
+                assert_eq!(store.head(key).await.unwrap(), Some(m));
+            } else {
+                r.unwrap();
+                assert!(store.get(key, None).await.unwrap().0 == long, "{key}");
+            }
+            // A delete is no content to go back to.
+            store.delete(key, Condition::None).await.unwrap();
+            let gone = store.versions(key).await.unwrap().remove(0);
+            assert!(gone.deleted);
+            let e = s.restore(key, &gone.version).await.unwrap_err();
+            assert_eq!(e.tag(), "not_found", "{key}");
+        }
+        let left = fs::read_dir(dir.path().join("state/scanning")).unwrap();
+        assert_eq!(left.count(), 0, "nothing is left behind");
+    }
+
     #[tokio::test]
     async fn a_new_name_every_machine_can_hold() {
         let dir = tempfile::tempdir().unwrap();
@@ -2006,8 +2166,9 @@ mod tests {
         // The deleted file is restorable.
         assert!(!user.history("volumes/gone/a.txt").await.unwrap().is_empty());
         // The root and the areas are not a volume.
-        assert!(user.remove_tree("").await.is_err());
-        assert!(user.remove_tree("spaces/").await.is_err());
+        for area in ["", "spaces/", "agents/", "volumes/", "public", "Public/"] {
+            assert!(user.remove_tree(area).await.is_err(), "{area:?}");
+        }
         // A Space cannot remove a tree it only reads.
         let s = d.session(
             Context::space("local:w").with_mounts(vec![mount("volumes/kept/", Mode::Read)]),
@@ -2453,5 +2614,33 @@ mod tests {
         );
         // Moving again is a no-op.
         assert_eq!(d.migrate_space_folder("local:work", vid).await.unwrap(), 0);
+    }
+
+    /// The disk finds a folder by either way to write its accents, of
+    /// different lengths, and lists its files under the one they were stored
+    /// with.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_folder_lists_the_same_however_its_accents_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = drive(dir.path());
+        let user = d.session(Context::user());
+        let (stored, asked) = ("public/\u{e9}/", "public/e\u{301}/");
+        for name in ["\u{65e5}\u{672c}", "sub/x.md"] {
+            let key = format!("{stored}{name}");
+            user.write(&key, b"x".to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        let names = async |folder| {
+            let all = user.ls(folder).await.unwrap();
+            all.into_iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(stored).await, ["sub", "\u{65e5}\u{672c}"]);
+        assert_eq!(names(asked).await, ["sub", "\u{65e5}\u{672c}"]);
+        let none = std::collections::BTreeMap::new();
+        let p = crate::sync::pull(&user, asked, &none).await.unwrap();
+        let held: Vec<_> = p.held.into_iter().collect();
+        assert_eq!(held, ["sub/x.md", "\u{65e5}\u{672c}"]);
     }
 }

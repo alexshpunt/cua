@@ -17,6 +17,9 @@
 //!   within its time that no record accounts for is reported as
 //!   [`UNTRACKED`] and left to a person (`cua cloud sweep --delete`) or to
 //!   its expiry, because a missing record does not mean an unused machine.
+//!   The share edge is no sandbox's either, but its own record
+//!   ([`crate::share_net::EdgeManager`]) and sweep account for it: until it
+//!   expires only `all` deletes it here.
 //!   Shared resources (a security group, a
 //!   firewall rule) go only with `all` and only once no Cua instance is
 //!   left.
@@ -126,11 +129,7 @@ pub fn verdict(
     if !model::is_ours(tags, owner) {
         return keep("not Cua's (tags): never touched");
     }
-    let recorded = records.iter().find(|x| {
-        x.provider == r.provider
-            && x.resource_type == r.resource_type
-            && ((!x.id.is_empty() && x.id == r.id) || (!x.name.is_empty() && x.name == r.name))
-    });
+    let recorded = records.iter().find(|x| x.same(r));
     let expires = recorded
         .map(|x| x.expires)
         .filter(|e| *e > 0)
@@ -165,6 +164,9 @@ pub fn verdict(
     }
     if expires > 0 && now >= expires {
         return del("expired");
+    }
+    if tags.get(model::tag::ROLE).map(String::as_str) == Some(crate::share_edge::ROLE_EDGE) {
+        return keep("the share edge (its lease and its own sweep end it)");
     }
     match recorded {
         Some(x) if x.state == "failed" => del("a failed create left it"),
@@ -260,7 +262,7 @@ pub async fn sweep_provider(
                     if r.region.is_empty() {
                         r.region = c.region.clone();
                     }
-                    if !listed.iter().any(|(x, _)| same(x, &r)) {
+                    if !listed.iter().any(|(x, _)| x.same(&r)) {
                         listed.push((r, c));
                     }
                 }
@@ -304,7 +306,7 @@ pub async fn sweep_provider(
         // made, so the machine can be listed and removed by name again.
         if v.untracked
             && !dry_run
-            && let Some(rec) = records.iter().find(|x| x.pending() && same(x, r))
+            && let Some(rec) = records.iter().find(|x| x.pending() && x.same(r))
             && let Err(e) = store.modify(rec, |x| {
                 x.id = r.id.clone();
                 if x.region.is_empty() {
@@ -346,7 +348,7 @@ pub async fn sweep_provider(
                     // with the other relay machines left behind).
                     let machine = fresh
                         .iter()
-                        .find(|x| same(x, r))
+                        .find(|x| x.same(r))
                         .map(|x| x.machine.clone())
                         .filter(|m| !m.is_empty())
                         .or_else(|| r.tags.get(model::tag::MACHINE).cloned())
@@ -390,7 +392,7 @@ pub async fn sweep_provider(
         if rec.id.is_empty() && t.saturating_sub(rec.created) < GRACE_SECS {
             continue;
         }
-        if listed.iter().any(|(r, _)| same(rec, r)) {
+        if listed.iter().any(|(r, _)| rec.same(r)) {
             continue;
         }
         // Not in the listing. Gone only if the cloud, asked where the
@@ -465,15 +467,6 @@ pub async fn sweep_provider(
         }
     }
     Ok(out)
-}
-
-/// The same resource: by id, or by the name Cua chose, in the same project
-/// (each has its own shared network, all of one name).
-pub(crate) fn same(a: &Resource, b: &Resource) -> bool {
-    a.provider == b.provider
-        && a.resource_type == b.resource_type
-        && (a.project.is_empty() || b.project.is_empty() || a.project == b.project)
-        && ((!a.id.is_empty() && a.id == b.id) || (!a.name.is_empty() && a.name == b.name))
 }
 
 /// A report from the rows of every provider.
@@ -603,6 +596,28 @@ mod tests {
             )
             .delete
         );
+    }
+
+    /// The share edge is recorded in `share/edge.json`, never here: it is
+    /// not an orphan while its lease runs.
+    #[test]
+    fn a_share_edge_is_kept_until_its_lease_ends() {
+        let plan = crate::share_edge::plan(&crate::share_edge::EdgeInputs {
+            provider: "aws",
+            region: "us-west-2",
+            owner: "me",
+            token: "edge-test-token-not-a-secret",
+            version: "1.2.3",
+            now: NOW,
+        });
+        let edge = inst("i-edge", plan.tags.clone(), NOW - GRACE_SECS - 1);
+        for scope in [Scope::Auto, Scope::Orphans] {
+            let v = verdict(&edge, &plan.tags, "me", &[], scope, true, NOW);
+            assert!(!v.delete && !v.untracked, "{scope:?}: {v:?}");
+            let v = verdict(&edge, &plan.tags, "me", &[], scope, true, plan.expires);
+            assert_eq!((v.delete, v.reason.as_str()), (true, "expired"));
+        }
+        assert!(verdict(&edge, &plan.tags, "me", &[], Scope::All, true, NOW).delete);
     }
 
     #[test]

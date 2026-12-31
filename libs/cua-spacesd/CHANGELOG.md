@@ -1,5 +1,79 @@
 # Changelog
 
+## [0.28.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.10...cua-spacesd-v0.28.11) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-relay:** do not refuse a new share from a cached refusal ([#11551](https://github.com/trycua/cua/issues/11551)) ([836cd8f](https://github.com/trycua/cua/commit/836cd8f20c05a50e6d7445f3458d37a57e6405cb))
+
+## [0.28.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.9...cua-spacesd-v0.28.10) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd-session:** keep the running capture live until its replacement starts ([#11532](https://github.com/trycua/cua/issues/11532)) ([cc1ffca](https://github.com/trycua/cua/commit/cc1ffca18555673beadd363b0fbb454544c68a6a))
+
+## [0.28.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.8...cua-spacesd-v0.28.9) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** keep the daemon's secrets out of the programs it starts ([#11520](https://github.com/trycua/cua/issues/11520)) ([9cd018c](https://github.com/trycua/cua/commit/9cd018cdfa5ded4d08bbed37b67cf568b77a46fc))
+
+## [0.28.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.7...cua-spacesd-v0.28.8) (2026-12-30)
+
+
+### Bug Fixes
+
+* **relay:** bound idle connections, pool reads and team machine metadata ([#11508](https://github.com/trycua/cua/issues/11508)) ([7a78d58](https://github.com/trycua/cua/commit/7a78d58ccbb74d025cca17c41434cdb598eb5104))
+
+## [0.28.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.6...cua-spacesd-v0.28.7) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd-session:** end revoked control at once and keep video decodable ([#11498](https://github.com/trycua/cua/issues/11498)) ([478fe6b](https://github.com/trycua/cua/commit/478fe6bd117db61cb93f7c108315c2920345e67f))
+
+## [0.28.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.5...cua-spacesd-v0.28.6) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** bound process scrollback and the phone log, keep state out of shared temp ([#11494](https://github.com/trycua/cua/issues/11494)) ([9f80b56](https://github.com/trycua/cua/commit/9f80b56b04994518299b38dd099fcb8e011dcd07))
+
+## [0.28.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.4...cua-spacesd-v0.28.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-relay:** close gaps in team removal, device approval and account erasure ([#11481](https://github.com/trycua/cua/issues/11481)) ([8dc122e](https://github.com/trycua/cua/commit/8dc122e73a71c7b52159ffa723b763f74443aa78))
+* **spacesd-server:** keep process starts off the workers and close three access gaps ([#11491](https://github.com/trycua/cua/issues/11491)) ([df7e742](https://github.com/trycua/cua/commit/df7e742ad1e9110cfe0e176da13aa8c9af76c724))
+* **spacesd:** harden keychain, browser and file teleport imports ([#11489](https://github.com/trycua/cua/issues/11489)) ([a8ef0ba](https://github.com/trycua/cua/commit/a8ef0baa04fd7514306323fb70ef22111d426c7d))
+
+## [0.28.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.3...cua-spacesd-v0.28.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-relay:** hold tickets to their account's access next to a sign-in ([#11474](https://github.com/trycua/cua/issues/11474)) ([860fce9](https://github.com/trycua/cua/commit/860fce94c40a18c0ed62771fa627201426be6718))
+
+## [0.28.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.2...cua-spacesd-v0.28.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** web pages no longer act as a tailnet host's visitor ([#11431](https://github.com/trycua/cua/issues/11431)) ([728becb](https://github.com/trycua/cua/commit/728becbae8d947f174b67b9055ab0b7ecee9581c))
+* **cua-spacesd:** close SOCKS address, relay host and pool snapshot gaps ([#11425](https://github.com/trycua/cua/issues/11425)) ([b75ec97](https://github.com/trycua/cua/commit/b75ec97ad3b9eb52a1a79de30d1c9762ab1d8745))
+* **teleport:** only let a bundle write its own app's session files ([#11418](https://github.com/trycua/cua/issues/11418)) ([a91c8e4](https://github.com/trycua/cua/commit/a91c8e41929af303ab6006a82df51f70a5f3ea31))
+
+## [0.28.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.1...cua-spacesd-v0.28.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** release ended terminals and fix file, log and token edge cases ([#11384](https://github.com/trycua/cua/issues/11384)) ([00f0900](https://github.com/trycua/cua/commit/00f0900b1f31d4b13b740e489f3cda348630d8d7))
+
 ## [0.28.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.0...cua-spacesd-v0.28.1) (2026-12-30)
 
 

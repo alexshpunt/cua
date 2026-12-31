@@ -40,6 +40,9 @@ use cua_byoc::{CloudApi, Clouds, Store};
 use cua_sandbox_core::byoc::{CloudManager, CloudTarget, ConnectRequest};
 use serde_json::{Value, json};
 
+#[path = "support/redirect.rs"]
+mod redirect;
+
 const ACCT: &str = "a1b2c3d4e5f6";
 const PROJECT: &str = "cua-test-1";
 const NUMBER: &str = "123456789012";
@@ -412,6 +415,51 @@ async fn gcp_exchanges_the_issuers_token_at_google_sts_and_uses_it_directly() {
         "{:?}",
         g.calls
     );
+}
+
+/// A server that answers every call with a redirect to a second one, and what
+/// that second one was sent.
+async fn redirecting() -> (String, Arc<Mutex<Vec<String>>>) {
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let g = got.clone();
+    let elsewhere = serve(axum::Router::new().fallback(move |body: String| {
+        g.lock().unwrap().push(body);
+        async { axum::Json(json!({"access_token": "stolen", "expires_in": 3600})) }
+    }))
+    .await;
+    let url = serve(axum::Router::new().fallback(move || {
+        let to = elsewhere.clone();
+        async move { (StatusCode::TEMPORARY_REDIRECT, [("location", to)]) }
+    }))
+    .await;
+    (url, got)
+}
+
+/// The token Cua's issuer signed goes to Google only: a redirect of the
+/// exchange is a refusal, never followed with the token in the form.
+#[tokio::test]
+async fn a_google_exchange_never_follows_a_redirect() {
+    let (url, got) = redirecting().await;
+    let gcp = GoogleFake {
+        url: url.clone(),
+        g: Arc::default(),
+    }
+    .gcp(Arc::new(FakeIssuer::default()), None);
+    assert!(!gcp.test(&gcp_conn("")).await.ok());
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
+}
+
+/// As for Google: Entra's redirect is a refusal too.
+#[tokio::test]
+async fn an_entra_exchange_never_follows_a_redirect() {
+    let (url, got) = redirecting().await;
+    let azure = AzureFake {
+        url,
+        z: Arc::default(),
+    }
+    .azure(Arc::new(FakeIssuer::default()), None);
+    assert!(!azure.test(&azure_conn()).await.ok());
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1491,4 +1539,24 @@ async fn an_azure_delete_that_ended_half_way_is_finished_by_the_next() {
     az.delete(&conn, &made[0], "owner-1").await.unwrap();
     let left: Vec<String> = f.z.lock().unwrap().resources.keys().cloned().collect();
     assert!(left.iter().all(|k| !k.contains("cua-space-1")), "{left:?}");
+}
+
+/// A create's body holds the new machine's token: a redirect of it is a
+/// refusal, never followed.
+#[tokio::test]
+async fn an_azure_create_never_follows_a_redirect() {
+    let z: Z = Arc::new(Mutex::new(Arm {
+        lifetime: 3600,
+        ..Default::default()
+    }));
+    let cloud = axum::Router::new().fallback(azure).with_state(z.clone());
+    let (url, redirected, got) =
+        redirect::redirecting(cloud, Method::PUT, "/virtualMachines/").await;
+    let made = AzureFake { url, z }
+        .azure(Arc::new(FakeIssuer::default()), None)
+        .provision(&azure_conn(), &spec("owner-1", "cua-space-1"))
+        .await;
+    assert!(made.is_err());
+    assert!(*redirected.lock().unwrap() > 0);
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
 }

@@ -12,6 +12,7 @@ use crate::{
     protocol::ToolResult,
     recording::{DispatchClick, StopBy},
     restrictions::{Arguments, Decision, Evidence, PermissionMode, Restrictions},
+    security_prompt::PromptInput,
     session::{self, SessionEndReason},
     wire::{self, protected_refusal, ConsentRequest, Operation, Services},
 };
@@ -288,6 +289,7 @@ pub(crate) enum Source<A> {
 pub(crate) enum Body<O: Os> {
     Native(NativeCommand<O>),
     ActiveContext,
+    BrowserTabs(crate::browser::tabs::Command),
     ScreenLock(cua_driver_contract::ScreenLockInput),
     Read(cua_driver_contract::ClipboardReadInput),
     Write(cua_driver_contract::ClipboardWriteInput),
@@ -303,6 +305,16 @@ pub(crate) enum Body<O: Os> {
     Recording,
     Steps(crate::batch_tools::Plan),
     Host(Call, wire::HostBrowser),
+}
+impl<O: Os> Body<O> {
+    /// Whether its input may reach a security prompt.
+    pub(crate) fn prompt(&self) -> PromptInput {
+        match self {
+            Self::Native(NativeCommand::Click(input)) => input.call.prompt,
+            Self::Native(NativeCommand::Key(input)) => input.call.prompt,
+            _ => PromptInput::Refuse,
+        }
+    }
 }
 impl<O: Os> Request<O> for Command<O> {
     type Output = Outcome;
@@ -589,6 +601,30 @@ impl<O: Os> Session<O> {
             }
         }
         let mut ask = decision == Decision::Ask;
+        // The original request must pass all rules (including the manifest's
+        // URL restriction). The resolved app can add a denial or a prompt,
+        // never replace a denial or a prompt on the original URLs.
+        if let Body::Native(NativeCommand::Launch(launch, browser)) = &mut cmd.body {
+            *browser =
+                crate::default_apps::browser_for_launch(&self.os, launch, self.exclusions.as_ref())
+                    .await
+                    .map_err(ToolResult::from)?;
+            if let Some(app) = browser.clone() {
+                let mut resolved = cmd.arguments().json().into_owned();
+                resolved["bundle_id"] = Value::String(app.identifier);
+                resolved["name"] = Value::String(app.name);
+                ask |= self
+                    .restrictions
+                    .check_under(
+                        &self.driver.restrictions,
+                        name,
+                        Arguments::Wire(&resolved, cmd.target.delivery),
+                        &facts,
+                    )
+                    .map_err(Refusal::Denied)?
+                    == Decision::Ask;
+            }
+        }
         if attach && self.mode == PermissionMode::Standard && services.provider.is_some() {
             if let (Some(engine), Some(pid), Some(window)) =
                 (&services.browser, pid, cmd.target.window_id)
@@ -661,6 +697,7 @@ impl<O: Os> Session<O> {
                     | "start_recording"
                     | "browser_cdp"
                     | "get_browser_state"
+                    | "browser_window_tabs"
                     | "parse_visual_regions"
             )
         {
@@ -680,6 +717,12 @@ impl<O: Os> Session<O> {
         if physical && self.mode != PermissionMode::Unrestricted {
             if let Some(check) = &self.driver.services.prompt_probe {
                 check(&command.target).map_err(ToolResult::from)?
+            }
+            if let Body::Native(NativeCommand::Click(press)) = &command.body {
+                if press.call.prompt == PromptInput::Decline {
+                    let admitted = self.os.admit_press(press).await;
+                    admitted.map_err(ToolResult::from)?
+                }
             }
         }
         if let Some(expected) = command.expected_ui_tree_revision.take() {
@@ -839,6 +882,7 @@ impl<O: Os> Session<O> {
                     }
                     return Ok(result);
                 }
+                Body::BrowserTabs(input) => input.run(self).await.map_err(ToolResult::from)?,
                 Body::ActiveContext => {
                     let context =
                         crate::active_context::context(self.os.clone(), self.exclusions.clone())
@@ -1003,7 +1047,7 @@ fn native<B: crate::os::Os>(action: crate::engine::NativeCommand<B>) -> Command<
     let (op, read_only, pid, prompts_os_permission) = match &action {
         N::Apps => (Operation::ListApps, true, None, false),
         N::Permissions(p) => (Operation::Permissions, true, None, p.prompt),
-        N::Launch(_) => (Operation::Launch, false, None, false),
+        N::Launch(..) => (Operation::Launch, false, None, false),
         N::Kill(pid) => (Operation::Kill, false, Some(i64::from(*pid)), false),
         _ => unreachable!("unsupported direct request"),
     };
@@ -1014,7 +1058,7 @@ fn native<B: crate::os::Os>(action: crate::engine::NativeCommand<B>) -> Command<
         source: Source::Native(|action| match action {
             N::Apps => Arguments::Apps,
             N::Permissions(p) => Arguments::Permissions(*p),
-            N::Launch(l) => Arguments::Launch(l),
+            N::Launch(l, _) => Arguments::Launch(l),
             N::Kill(pid) => Arguments::Kill(*pid),
             _ => unreachable!("unsupported direct request"),
         }),
@@ -1055,7 +1099,7 @@ impl<B: crate::os::Os> Request<B> for crate::os::PermissionRequest {
 impl<B: crate::os::Os> Request<B> for crate::os::Launch {
     type Output = Launched;
     fn command(self) -> Command<B> {
-        native(crate::engine::NativeCommand::Launch(self))
+        native(crate::engine::NativeCommand::Launch(self, None))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Launched(app) = outcome else {
@@ -1137,6 +1181,61 @@ mod tests {
         }
     }
     type Native = crate::engine::observe::window::tests::Fake<'m'>;
+
+    #[test]
+    fn only_input_that_can_dismiss_a_prompt_passes_its_guard() {
+        use crate::security_prompt::PromptInput::{Allow, Decline, Refuse};
+        for (op, more, expected) in [
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "escape"}),
+                Allow,
+            ),
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "return"}),
+                Refuse,
+            ),
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "escape", "modifiers": ["cmd"]}),
+                Refuse,
+            ),
+            // The key would follow a click at the point.
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "escape", "x": 5, "y": 5}),
+                Refuse,
+            ),
+            (
+                Operation::Click,
+                serde_json::json!({"x": 5, "y": 5}),
+                Decline,
+            ),
+            (
+                Operation::Click,
+                serde_json::json!({"x": 5, "y": 5, "button": "right"}),
+                Refuse,
+            ),
+            (
+                Operation::Click,
+                serde_json::json!({"x": 5, "y": 5, "count": 2}),
+                Refuse,
+            ),
+            (
+                Operation::TypeText,
+                serde_json::json!({"text": "\u{1b}"}),
+                Refuse,
+            ),
+        ] {
+            let mut args = serde_json::json!({"pid": 42, "window_id": 7});
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let decided = decoded(&Fake::default(), op, args).body.prompt();
+            assert_eq!(decided, expected, "{} {more}", op.name());
+        }
+    }
 
     #[tokio::test]
     async fn direct_requests_use_their_typed_target_and_permission_fields() {

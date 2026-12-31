@@ -80,9 +80,9 @@ pub(crate) fn decode<B: Os>(
             a.call = call;
             N::Activate(a)
         }
-        ListApps => N::Apps,
+        ListApps => N::DiscoverApps(parse_typed_projection("list_apps", &args)?),
         ListWindows => N::Windows(WindowFilter::parse(&args)?),
-        Launch => N::Launch(launch::Launch::parse(&args)?),
+        Launch => N::Launch(launch::Launch::parse(&args)?, None),
         Kill => N::Kill(
             args["pid"]
                 .as_u64()
@@ -320,6 +320,7 @@ impl Target {
                 .and_then(Value::as_str)
                 .and_then(crate::element_token::parse_token)
                 .map(|(id, _)| id),
+            prompt: PromptInput::default(),
             scope: crate::screen_lock::scope_for_args(args),
             delivery: Self::delivery_from_args(args),
         }

@@ -805,6 +805,359 @@ const FfiConverterTypeAppInfo = (() => {
     return new FFIConverter();
 })();
 
+export type BrowserPage = {
+    title?: string,
+    host?: string,
+    /**
+     * Sanitized HTTP(S) origin. Never contains credentials, path, query or fragment.
+     */
+    url?: string
+}
+
+/**
+ * Generated factory for {@link BrowserPage} record objects.
+ */
+export const BrowserPage = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<BrowserPage, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<BrowserPage>,
+    });
+})();
+
+const FfiConverterTypeBrowserPage = (() => {
+    type TypeName = BrowserPage;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                title: FfiConverterOptionalString.read(from),
+                host: FfiConverterOptionalString.read(from),
+                url: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterOptionalString.write(value.title, into);
+            FfiConverterOptionalString.write(value.host, into);
+            FfiConverterOptionalString.write(value.url, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalString.allocationSize(value.title) +
+             FfiConverterOptionalString.allocationSize(value.host) +
+             FfiConverterOptionalString.allocationSize(value.url);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type BrowserTab = {
+    tabRef: string,
+    title?: string,
+    /**
+     * Null when the native provider does not expose selection.
+     */
+    active?: boolean
+}
+
+/**
+ * Generated factory for {@link BrowserTab} record objects.
+ */
+export const BrowserTab = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<BrowserTab, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<BrowserTab>,
+    });
+})();
+
+const FfiConverterTypeBrowserTab = (() => {
+    type TypeName = BrowserTab;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                tabRef: FfiConverterString.read(from),
+                title: FfiConverterOptionalString.read(from),
+                active: FfiConverterOptionalBoolean.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.tabRef, into);
+            FfiConverterOptionalString.write(value.title, into);
+            FfiConverterOptionalBoolean.write(value.active, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.tabRef) +
+             FfiConverterOptionalString.allocationSize(value.title) +
+             FfiConverterOptionalBoolean.allocationSize(value.active);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * Returned only after native selection state confirms the requested tab.
+ */
+export type BrowserTabSelection = {
+    pid: number,
+    windowId: bigint,
+    tabRef: string
+}
+
+/**
+ * Generated factory for {@link BrowserTabSelection} record objects.
+ */
+export const BrowserTabSelection = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<BrowserTabSelection, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<BrowserTabSelection>,
+    });
+})();
+
+const FfiConverterTypeBrowserTabSelection = (() => {
+    type TypeName = BrowserTabSelection;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                pid: FfiConverterUInt32.read(from),
+                windowId: FfiConverterUInt64.read(from),
+                tabRef: FfiConverterString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterUInt32.write(value.pid, into);
+            FfiConverterUInt64.write(value.windowId, into);
+            FfiConverterString.write(value.tabRef, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterUInt32.allocationSize(value.pid) +
+             FfiConverterUInt64.allocationSize(value.windowId) +
+             FfiConverterString.allocationSize(value.tabRef);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export enum BrowserEngineFamily {
+    Chromium,
+    Gecko,
+    Webkit,
+    Unknown
+}
+
+const FfiConverterTypeBrowserEngineFamily = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = BrowserEngineFamily;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return BrowserEngineFamily.Chromium;
+                case 2: return BrowserEngineFamily.Gecko;
+                case 3: return BrowserEngineFamily.Webkit;
+                case 4: return BrowserEngineFamily.Unknown;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case BrowserEngineFamily.Chromium: return ordinalConverter.write(1, into);
+                case BrowserEngineFamily.Gecko: return ordinalConverter.write(2, into);
+                case BrowserEngineFamily.Webkit: return ordinalConverter.write(3, into);
+                case BrowserEngineFamily.Unknown: return ordinalConverter.write(4, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+export enum BrowserTabsStatus {
+    Available,
+    NotBrowser,
+    Private,
+    /**
+     * Accessibility could not establish the tab strip and window privacy.
+     */
+    Unknown
+}
+
+const FfiConverterTypeBrowserTabsStatus = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = BrowserTabsStatus;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return BrowserTabsStatus.Available;
+                case 2: return BrowserTabsStatus.NotBrowser;
+                case 3: return BrowserTabsStatus.Private;
+                case 4: return BrowserTabsStatus.Unknown;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case BrowserTabsStatus.Available: return ordinalConverter.write(1, into);
+                case BrowserTabsStatus.NotBrowser: return ordinalConverter.write(2, into);
+                case BrowserTabsStatus.Private: return ordinalConverter.write(3, into);
+                case BrowserTabsStatus.Unknown: return ordinalConverter.write(4, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+export type BrowserWindowTabs = {
+    pid: number,
+    windowId: bigint,
+    isBrowser: boolean,
+    /**
+     * Stable product name, independent of release channel or operating system.
+     */
+    product?: string,
+    family: BrowserEngineFamily,
+    status: BrowserTabsStatus,
+    /**
+     * Null for non-browsers and when privacy could not be established.
+     */
+    isPrivate?: boolean,
+    tabs: Array<BrowserTab>,
+    activeTabRef?: string,
+    page?: BrowserPage
+}
+
+/**
+ * Generated factory for {@link BrowserWindowTabs} record objects.
+ */
+export const BrowserWindowTabs = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<BrowserWindowTabs, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<BrowserWindowTabs>,
+    });
+})();
+
+const FfiConverterTypeBrowserWindowTabs = (() => {
+    type TypeName = BrowserWindowTabs;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                pid: FfiConverterUInt32.read(from),
+                windowId: FfiConverterUInt64.read(from),
+                isBrowser: FfiConverterBool.read(from),
+                product: FfiConverterOptionalString.read(from),
+                family: FfiConverterTypeBrowserEngineFamily.read(from),
+                status: FfiConverterTypeBrowserTabsStatus.read(from),
+                isPrivate: FfiConverterOptionalBoolean.read(from),
+                tabs: FfiConverterSequenceTypeBrowserTab.read(from),
+                activeTabRef: FfiConverterOptionalString.read(from),
+                page: FfiConverterOptionalTypeBrowserPage.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterUInt32.write(value.pid, into);
+            FfiConverterUInt64.write(value.windowId, into);
+            FfiConverterBool.write(value.isBrowser, into);
+            FfiConverterOptionalString.write(value.product, into);
+            FfiConverterTypeBrowserEngineFamily.write(value.family, into);
+            FfiConverterTypeBrowserTabsStatus.write(value.status, into);
+            FfiConverterOptionalBoolean.write(value.isPrivate, into);
+            FfiConverterSequenceTypeBrowserTab.write(value.tabs, into);
+            FfiConverterOptionalString.write(value.activeTabRef, into);
+            FfiConverterOptionalTypeBrowserPage.write(value.page, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterUInt32.allocationSize(value.pid) +
+             FfiConverterUInt64.allocationSize(value.windowId) +
+             FfiConverterBool.allocationSize(value.isBrowser) +
+             FfiConverterOptionalString.allocationSize(value.product) +
+             FfiConverterTypeBrowserEngineFamily.allocationSize(value.family) +
+             FfiConverterTypeBrowserTabsStatus.allocationSize(value.status) +
+             FfiConverterOptionalBoolean.allocationSize(value.isPrivate) +
+             FfiConverterSequenceTypeBrowserTab.allocationSize(value.tabs) +
+             FfiConverterOptionalString.allocationSize(value.activeTabRef) +
+             FfiConverterOptionalTypeBrowserPage.allocationSize(value.page);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type BrowserWindowTabsInput = {
+    /**
+     * Process ID of the application that owns this window.
+     */
+    pid: number,
+    /**
+     * Native window ID from list_windows for this process.
+     */
+    windowId: bigint
+}
+
+/**
+ * Generated factory for {@link BrowserWindowTabsInput} record objects.
+ */
+export const BrowserWindowTabsInput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<BrowserWindowTabsInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<BrowserWindowTabsInput>,
+    });
+})();
+
+const FfiConverterTypeBrowserWindowTabsInput = (() => {
+    type TypeName = BrowserWindowTabsInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                pid: FfiConverterUInt32.read(from),
+                windowId: FfiConverterUInt64.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterUInt32.write(value.pid, into);
+            FfiConverterUInt64.write(value.windowId, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterUInt32.allocationSize(value.pid) +
+             FfiConverterUInt64.allocationSize(value.windowId);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 
 // Enum: ActionTarget
 export enum ActionTarget_Tags {
@@ -1615,6 +1968,158 @@ const FfiConverterTypeCursorPointOutput = (() => {
         allocationSize(value: TypeName): number {
             return FfiConverterFloat64.allocationSize(value.x) +
              FfiConverterFloat64.allocationSize(value.y);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export enum PreferredAppSource {
+    OsDefault,
+    Running,
+    Installed
+}
+
+const FfiConverterTypePreferredAppSource = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = PreferredAppSource;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return PreferredAppSource.OsDefault;
+                case 2: return PreferredAppSource.Running;
+                case 3: return PreferredAppSource.Installed;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case PreferredAppSource.OsDefault: return ordinalConverter.write(1, into);
+                case PreferredAppSource.Running: return ordinalConverter.write(2, into);
+                case PreferredAppSource.Installed: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * An application identity, without command lines, file paths or window titles.
+ */
+export type PreferredApp = {
+    name: string,
+    identifier: string,
+    source: PreferredAppSource
+}
+
+/**
+ * Generated factory for {@link PreferredApp} record objects.
+ */
+export const PreferredApp = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<PreferredApp, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<PreferredApp>,
+    });
+})();
+
+const FfiConverterTypePreferredApp = (() => {
+    type TypeName = PreferredApp;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                name: FfiConverterString.read(from),
+                identifier: FfiConverterString.read(from),
+                source: FfiConverterTypePreferredAppSource.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.name, into);
+            FfiConverterString.write(value.identifier, into);
+            FfiConverterTypePreferredAppSource.write(value.source, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.name) +
+             FfiConverterString.allocationSize(value.identifier) +
+             FfiConverterTypePreferredAppSource.allocationSize(value.source);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * Each category is omitted when no permitted candidate is known.
+ */
+export type DefaultApps = {
+    browser?: PreferredApp,
+    mail?: PreferredApp,
+    editor?: PreferredApp,
+    pdf?: PreferredApp,
+    terminal?: PreferredApp,
+    music?: PreferredApp,
+    chat?: PreferredApp,
+    notes?: PreferredApp
+}
+
+/**
+ * Generated factory for {@link DefaultApps} record objects.
+ */
+export const DefaultApps = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<DefaultApps, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<DefaultApps>,
+    });
+})();
+
+const FfiConverterTypeDefaultApps = (() => {
+    type TypeName = DefaultApps;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                browser: FfiConverterOptionalTypePreferredApp.read(from),
+                mail: FfiConverterOptionalTypePreferredApp.read(from),
+                editor: FfiConverterOptionalTypePreferredApp.read(from),
+                pdf: FfiConverterOptionalTypePreferredApp.read(from),
+                terminal: FfiConverterOptionalTypePreferredApp.read(from),
+                music: FfiConverterOptionalTypePreferredApp.read(from),
+                chat: FfiConverterOptionalTypePreferredApp.read(from),
+                notes: FfiConverterOptionalTypePreferredApp.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterOptionalTypePreferredApp.write(value.browser, into);
+            FfiConverterOptionalTypePreferredApp.write(value.mail, into);
+            FfiConverterOptionalTypePreferredApp.write(value.editor, into);
+            FfiConverterOptionalTypePreferredApp.write(value.pdf, into);
+            FfiConverterOptionalTypePreferredApp.write(value.terminal, into);
+            FfiConverterOptionalTypePreferredApp.write(value.music, into);
+            FfiConverterOptionalTypePreferredApp.write(value.chat, into);
+            FfiConverterOptionalTypePreferredApp.write(value.notes, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalTypePreferredApp.allocationSize(value.browser) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.mail) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.editor) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.pdf) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.terminal) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.music) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.chat) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.notes);
 
         }
     };
@@ -4349,6 +4854,62 @@ const FfiConverterTypeScrollInput = (() => {
     return new FFIConverter();
 })();
 
+export type SelectBrowserTabInput = {
+    /**
+     * Process ID of the application that owns this window.
+     */
+    pid: number,
+    /**
+     * Native window ID from list_windows for this process.
+     */
+    windowId: bigint,
+    /**
+     * Opaque native tab reference from browser_window_tabs in this session and window.
+     */
+    tabRef: string
+}
+
+/**
+ * Generated factory for {@link SelectBrowserTabInput} record objects.
+ */
+export const SelectBrowserTabInput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<SelectBrowserTabInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<SelectBrowserTabInput>,
+    });
+})();
+
+const FfiConverterTypeSelectBrowserTabInput = (() => {
+    type TypeName = SelectBrowserTabInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                pid: FfiConverterUInt32.read(from),
+                windowId: FfiConverterUInt64.read(from),
+                tabRef: FfiConverterString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterUInt32.write(value.pid, into);
+            FfiConverterUInt64.write(value.windowId, into);
+            FfiConverterString.write(value.tabRef, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterUInt32.allocationSize(value.pid) +
+             FfiConverterUInt64.allocationSize(value.windowId) +
+             FfiConverterString.allocationSize(value.tabRef);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 /**
  * Public session identity returned by `start_session`.
  */
@@ -5484,14 +6045,23 @@ const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConve
 // FfiConverter for bigint | undefined
 const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
 
+// FfiConverter for boolean | undefined
+const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
+
+// FfiConverter for Array<BrowserTab>
+const FfiConverterSequenceTypeBrowserTab = new FfiConverterArray(FfiConverterTypeBrowserTab);
+
+// FfiConverter for BrowserPage | undefined
+const FfiConverterOptionalTypeBrowserPage = new FfiConverterOptional(FfiConverterTypeBrowserPage);
+
 // FfiConverter for ClickButton | undefined
 const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverterTypeClickButton);
 
 // FfiConverter for Array<string>
 const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
 
-// FfiConverter for boolean | undefined
-const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
+// FfiConverter for PreferredApp | undefined
+const FfiConverterOptionalTypePreferredApp = new FfiConverterOptional(FfiConverterTypePreferredApp);
 
 // FfiConverter for ActionTarget | undefined
 const FfiConverterOptionalTypeActionTarget = new FfiConverterOptional(FfiConverterTypeActionTarget);
@@ -5628,6 +6198,13 @@ export default Object.freeze({
     FfiConverterTypeActiveContext,
     FfiConverterTypeActiveContextInput,
     FfiConverterTypeAppInfo,
+    FfiConverterTypeBrowserEngineFamily,
+    FfiConverterTypeBrowserPage,
+    FfiConverterTypeBrowserTab,
+    FfiConverterTypeBrowserTabSelection,
+    FfiConverterTypeBrowserTabsStatus,
+    FfiConverterTypeBrowserWindowTabs,
+    FfiConverterTypeBrowserWindowTabsInput,
     FfiConverterTypeCheckedState,
     FfiConverterTypeClickButton,
     FfiConverterTypeClickInput,
@@ -5640,6 +6217,7 @@ export default Object.freeze({
     FfiConverterTypeCursorBadgeOutput,
     FfiConverterTypeCursorBadgeSelection,
     FfiConverterTypeCursorPointOutput,
+    FfiConverterTypeDefaultApps,
     FfiConverterTypeDesktopMetadata,
     FfiConverterTypeDragInput,
     FfiConverterTypeElementCustomAction,
@@ -5664,6 +6242,8 @@ export default Object.freeze({
     FfiConverterTypeParseVisualRegionsOptions,
     FfiConverterTypeParseVisualRegionsOutput,
     FfiConverterTypePlatform,
+    FfiConverterTypePreferredApp,
+    FfiConverterTypePreferredAppSource,
     FfiConverterTypePressKeyInput,
     FfiConverterTypeScreenLockInput,
     FfiConverterTypeScreenLockState,
@@ -5671,6 +6251,7 @@ export default Object.freeze({
     FfiConverterTypeScrollBy,
     FfiConverterTypeScrollDirection,
     FfiConverterTypeScrollInput,
+    FfiConverterTypeSelectBrowserTabInput,
     FfiConverterTypeSessionClientKindOutput,
     FfiConverterTypeSessionLifecycleState,
     FfiConverterTypeSessionOutput,

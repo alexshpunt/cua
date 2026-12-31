@@ -665,14 +665,12 @@ impl ServiceManager {
             0 => DEFAULT_TAIL,
             n => n.min(MAX_TAIL),
         };
-        let (current, truncated) =
+        let (current, mut truncated) =
             read_private_tail(&self.log_path(name), tail).unwrap_or_default();
         let need = tail - current.len() as u64;
-        let mut data = Vec::new();
-        if need > 0 {
-            let older = self.dir.join(format!("{name}.log.1"));
-            data = read_private_tail(&older, need).unwrap_or_default().0;
-        }
+        let older = self.dir.join(format!("{name}.log.1"));
+        let (mut data, older_truncated) = read_private_tail(&older, need).unwrap_or_default();
+        truncated |= older_truncated;
         data.extend_from_slice(&current);
         Ok((data, truncated))
     }
@@ -745,7 +743,8 @@ impl ServiceManager {
                 tag: format!("{TAG_PREFIX}{}", spec.name),
                 ..Default::default()
             };
-            let entry = match self.processes.start(&request) {
+            let started = self.processes.start_off_worker(request, |s| s).await;
+            let entry = match started {
                 Ok(Started::New(e)) => e,
                 Ok(Started::Failed(end)) => {
                     {
@@ -1049,15 +1048,22 @@ async fn exec_probe(processes: &ProcessManager, cmd: &ProcessConfig) -> Result<(
         .resolve_spec(&request)
         .map_err(|e| e.message().to_owned())?;
     let failed = |e: io::Error| format!("{}: {e}", cmd.command);
-    let spawned = spawn::spawn_pipes(&spec).map_err(failed)?;
-    let mut child = ProbeChild(spawned.child);
+    // Off the workers, like the start of a service. In its guard at once: the
+    // check may be over by the time it has started.
+    let started = tokio::task::spawn_blocking(move || {
+        spawn::spawn_pipes(&spec).map(|s| (ProbeChild(s.child), s.stdout, s.stderr))
+    });
+    let (mut child, child_stdout, child_stderr) = started
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)))
+        .map_err(failed)?;
     // Read while it runs, or a full pipe would stop it.
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let status = {
         let output = async {
             tokio::join!(
-                read_last(spawned.stdout, 0, &mut stdout),
-                read_last(spawned.stderr, PROBE_STDERR_TAIL, &mut stderr),
+                read_last(child_stdout, 0, &mut stdout),
+                read_last(child_stderr, PROBE_STDERR_TAIL, &mut stderr),
             )
         };
         tokio::pin!(output);
@@ -1607,6 +1613,22 @@ mod tests {
             })
             .await;
             m.delete("web").await.unwrap();
+        }
+
+        #[test]
+        fn output_left_out_of_the_older_log_is_reported() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _guard = runtime.enter();
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.insert(sleeper("web"));
+            private_dir(&m.dir).unwrap();
+            std::fs::write(m.dir.join("web.log.1"), b"older").unwrap();
+            std::fs::write(m.log_path("web"), b"new").unwrap();
+            assert_eq!(m.logs("web", 8).unwrap(), (b"oldernew".to_vec(), false));
+            assert_eq!(m.logs("web", 5).unwrap(), (b"ernew".to_vec(), true));
+            // The current log alone fills the request.
+            assert_eq!(m.logs("web", 3).unwrap(), (b"new".to_vec(), true));
         }
 
         #[test]
