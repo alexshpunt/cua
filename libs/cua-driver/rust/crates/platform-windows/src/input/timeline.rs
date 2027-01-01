@@ -36,6 +36,7 @@ use crate::typing_turn::TypingTurn;
 type MapPoint = fn(u64, i32, i32) -> (i32, i32);
 
 const PEN_FLAG_BARREL: u32 = 0x1;
+const PEN_FLAG_INVERTED: u32 = 0x2;
 const PEN_FLAG_ERASER: u32 = 0x4;
 const PEN_MASK_PRESSURE: u32 = 0x1;
 const PEN_MASK_TILT_X: u32 = 0x4;
@@ -187,8 +188,7 @@ impl Native {
                         ptPixelLocation: POINT { x: x_px, y: y_px },
                         ..Default::default()
                     },
-                    penFlags: (if pen.barrel { PEN_FLAG_BARREL } else { 0 })
-                        | (if pen.eraser { PEN_FLAG_ERASER } else { 0 }),
+                    penFlags: frame_pen_flags(flags, pen.barrel, pen.eraser),
                     penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
                     pressure: frame_pressure(flags, pen.pressure),
                     rotation: 0,
@@ -393,6 +393,19 @@ fn frame_pressure(flags: POINTER_FLAGS, pressure: u32) -> u32 {
     }
 }
 
+/// The eraser is the other end of the pen: the pen is inverted all the time, and it erases only
+/// in contact. Windows drops the eraser flag from a pen that is not inverted or that hovers.
+fn frame_pen_flags(flags: POINTER_FLAGS, barrel: bool, eraser: bool) -> u32 {
+    let in_contact = flags.0 & POINTER_FLAG_INCONTACT.0 != 0;
+    (if barrel { PEN_FLAG_BARREL } else { 0 })
+        | (if eraser { PEN_FLAG_INVERTED } else { 0 })
+        | (if eraser && in_contact {
+            PEN_FLAG_ERASER
+        } else {
+            0
+        })
+}
+
 /// The screen point of the program's first press when only absolute moves come
 /// before it, so it can be checked before anything is sent. Keys, wheels or
 /// relative moves first may change what the press reaches; then the press is
@@ -534,7 +547,9 @@ mod injection_point_tests {
 
 #[cfg(test)]
 mod pen_frame_tests {
-    use super::frame_pressure;
+    use super::{
+        frame_pen_flags, frame_pressure, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
+    };
     use windows::Win32::UI::Input::Pointer::{
         POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
         POINTER_FLAG_UPDATE,
@@ -565,5 +580,20 @@ mod pen_frame_tests {
             0
         );
         assert_eq!(frame_pressure(POINTER_FLAG_UPDATE, 512), 0);
+    }
+
+    #[test]
+    fn the_eraser_is_an_inverted_pen_that_erases_only_in_contact() {
+        let hover = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE;
+        let down = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        let up = POINTER_FLAG_UP | POINTER_FLAG_INRANGE;
+        assert_eq!(frame_pen_flags(hover, false, true), PEN_FLAG_INVERTED);
+        assert_eq!(
+            frame_pen_flags(down, false, true),
+            PEN_FLAG_INVERTED | PEN_FLAG_ERASER
+        );
+        assert_eq!(frame_pen_flags(up, false, true), PEN_FLAG_INVERTED);
+        assert_eq!(frame_pen_flags(down, true, false), PEN_FLAG_BARREL);
+        assert_eq!(frame_pen_flags(down, false, false), 0);
     }
 }
