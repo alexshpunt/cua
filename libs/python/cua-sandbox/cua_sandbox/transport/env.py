@@ -181,16 +181,39 @@ def _point(x: float, y: float) -> dict:
     return {"x": float(x), "y": float(y)}
 
 
+def _abnormal_end(exit_info: Any) -> Optional[str]:
+    """Why a command did not run to its own end, or ``None`` when it did."""
+    if exit_info.timed_out:
+        return "the command was stopped because it ran longer than its timeout"
+    if exit_info.error:
+        return f"the command could not be run: {exit_info.error}"
+    if exit_info.code is None and not exit_info.success:
+        # The name also covers signals that `signal` cannot hold, such as SEGV.
+        name = getattr(exit_info, "signal_name", None) or exit_info.signal
+        return f"the command was ended by signal {name}" if name else None
+    return None
+
+
 def _output_dict(output: Any) -> Dict[str, Any]:
-    """A ``ProcessOutput`` in the shape the interfaces already accept."""
+    """A ``ProcessOutput`` in the shape the interfaces already accept.
+
+    The reason of an abnormal end goes at the end of stderr: a guest writes
+    nothing there itself, and callers see only the output and the exit code.
+    """
     exit_info = output.exit
-    code = exit_info.code
+    # A command can answer the signal of its timeout with exit code 0.
+    success = bool(exit_info.success) and not exit_info.timed_out
+    code = None if exit_info.timed_out else exit_info.code
     if code is None:
-        code = 0 if exit_info.success else -1
+        code = 0 if success else -1
     stdout = bytes(output.stdout or output.pty or b"").decode("utf-8", "replace")
     stderr = bytes(output.stderr or b"").decode("utf-8", "replace")
+    reason = _abnormal_end(exit_info)
+    if reason:
+        separator = "\n" if stderr and not stderr.endswith("\n") else ""
+        stderr = f"{stderr}{separator}cua: {reason}\n"
     result: Dict[str, Any] = {
-        "success": bool(exit_info.success),
+        "success": success,
         "stdout": stdout,
         "stderr": stderr,
         "return_code": code,
@@ -372,6 +395,26 @@ class EnvTransport(Transport):
             return json.loads(await client.call_json(action, json.dumps(params)))
         raise NotImplementedError(f"cua-spacesd has no mapping for action {action!r}")
 
+    async def _read_bytes(
+        self, path: str, offset: int = 0, length: Optional[int] = None
+    ) -> Optional[bytes]:
+        """``send("read_bytes")`` without its base64, which the SDK does not need and
+        which holds up the event loop for a large file. ``None`` when the fallback
+        drives the sandbox: it only has ``send``."""
+        client = await self._env_or_fallback()
+        if client is None:
+            return None
+        return await self._download(client, path, offset, length)
+
+    async def _write_bytes(self, path: str, content: bytes) -> bool:
+        """``send("write_bytes")`` without its base64; ``False``, with nothing written,
+        when the fallback drives the sandbox."""
+        client = await self._env_or_fallback()
+        if client is None:
+            return False
+        await client.upload(path, content, None)
+        return True
+
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
         client = await self._env_or_fallback()
         if client is None:
@@ -387,7 +430,7 @@ class EnvTransport(Transport):
         data = bytes(shot.image)
         if fmt in ("jpeg", "jpg") and not data.startswith(b"\xff\xd8\xff"):
             # A driver that only encodes PNG still honours the requested format.
-            data = convert_screenshot(data, "jpeg", quality)
+            data = await asyncio.to_thread(convert_screenshot, data, "jpeg", quality)
         return data
 
     async def get_screen_size(self) -> Dict[str, int]:
@@ -516,7 +559,9 @@ class EnvTransport(Transport):
         return self._native_sandbox
 
     async def native_service(self, name: str) -> Any:
-        if self._delegate is not None:
+        # Ports and services are the SDK's, with or without cua-spacesd; the
+        # fallback has them only when there is no SDK handle.
+        if self._delegate is not None and self._native_sandbox is None:
             return await self._delegate.native_service(name)
         if self._native_sandbox is None and self._factory is None and self._url:
             self._native_sandbox = await _connect_url(self._url, self._token)
@@ -525,9 +570,10 @@ class EnvTransport(Transport):
         return self._native_sandbox.service(name)
 
     async def forward_tunnel(self, sandbox_port: int | str) -> "TunnelInfo":
-        if self._delegate is not None:
+        is_port = isinstance(sandbox_port, int)
+        if self._delegate is not None and (self._native_sandbox is None or not is_port):
             return await self._delegate.forward_tunnel(sandbox_port)
-        if not isinstance(sandbox_port, int):
+        if not is_port:
             raise ValueError("only numeric TCP ports can be forwarded")
         if self._native_sandbox is None and self._factory is None and self._url:
             # A url= sandbox: the SDK forwards over the spacesd's /tunnel
@@ -565,12 +611,12 @@ class EnvTransport(Transport):
         return info
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
-        if self._delegate is not None:
-            await self._delegate.close_tunnel(info)
-            return
+        # By who opened it: the fallback may have taken over since.
         _info, forward = self._forwards.pop(id(info), (None, None))
         if forward is not None:
             await forward.close()
+        elif self._delegate is not None:
+            await self._delegate.close_tunnel(info)
 
     # ── PTY sessions (ProcessService) ────────────────────────────────────
 
@@ -829,9 +875,13 @@ class EnvTransport(Transport):
     async def _do_read_bytes(
         self, client: Any, path: str, offset: int = 0, length: Optional[int] = None, **_: Any
     ) -> Dict[str, str]:
+        data = await self._download(client, path, offset, length)
+        return {"content_b64": base64.b64encode(data).decode("ascii")}
+
+    @staticmethod
+    async def _download(client: Any, path: str, offset: int, length: Optional[int]) -> bytes:
         data = bytes(await client.download(path))
-        end = None if length is None else offset + length
-        return {"content_b64": base64.b64encode(data[offset:end]).decode("ascii")}
+        return data[offset : None if length is None else offset + length]
 
     async def _do_write_bytes(self, client: Any, path: str, content_b64: str, **_: Any) -> dict:
         await client.upload(path, base64.b64decode(content_b64), None)

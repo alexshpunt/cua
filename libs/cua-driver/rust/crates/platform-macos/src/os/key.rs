@@ -19,7 +19,7 @@ use super::{
         raise,
     },
     pixel_focus::focus_by_pixel,
-    popup::{is_page_drawn_dropdown_within, popup_menu_is_open_within},
+    popup::is_page_drawn_dropdown_within,
     refuse::needs_window,
     text::{
         classify_target_web_area, is_browser_pid, is_chromium_embedder, web_readback_is_untrusted,
@@ -31,7 +31,7 @@ use super::{
 use crate::{
     apps,
     ax::{
-        bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef, Ax},
+        bindings::{AXUIElementRef, Ax},
         exact_target::{
             addressed_or_focused, nearest_window_ancestor_bounded, owning_window_id_within,
             probe_focused_element_of_pid_within, read_role_within, window_has_sheet_child_within,
@@ -41,7 +41,9 @@ use crate::{
         responsiveness::AxIpcStop,
         snapshot::RetainedElement,
     },
-    events::{active_focused_element_observer_state, AxSignal, AxWait},
+    element_effect::{Action, State},
+    event_cache::Bounded,
+    events::{active_focused_element_observer_state, AxWait},
     input::{
         ax_actions,
         keyboard::{
@@ -50,7 +52,7 @@ use crate::{
         },
         skylight::{self, ForegroundTarget, WindowKeyScope},
     },
-    key_focus_guard::menu_would_raise,
+    key_focus_guard::menu_would_raise_within,
     window_change_detector::WindowChangeDetector,
     windows::{
         ActionWindowSnapshot, FocusedElementStamp, InvalidateWindowCacheGuard, OnScreenWindows,
@@ -62,19 +64,17 @@ use cua_driver_core::{
     action_record::{ActionTransport, EscalationKind, EvidenceKind},
     background_input::{refusal_codes, BackgroundAction, BackgroundRefusal},
     command::DeliveryMode,
-    desktop_state::{desktop, spawn_blocking},
+    desktop_state::{desktop, spawn_blocking, Dispatch},
     os::{notes, Aimed, Attempt, DeliveryOutcome, Input, Key, Refusal},
 };
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    cell::Cell,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct AxKeyState {
-    value: Option<String>,
-    selected: Option<bool>,
-}
 
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     // Posting is a void call that proves nothing, but a process that is gone can be refused before.
@@ -83,56 +83,42 @@ fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     })
 }
 
-fn read_native_ax_key_state(element_ptr: usize) -> Option<AxKeyState> {
-    let element = element_ptr as AXUIElementRef;
-    let state = AxKeyState {
-        value: unsafe { copy_string_attr(element, "AXValue") },
-        selected: unsafe { copy_bool_attr(element, "AXSelected") },
-    };
-    (state.value.is_some() || state.selected.is_some()).then_some(state)
-}
-
-fn dispatch_with_ax_oracle_with<E>(
+fn dispatch_with_ax_oracle_with<E, W: PartialEq>(
     resolve_element: impl FnOnce() -> Option<E>,
     mut classify_web_area: impl FnMut(&E) -> WebAreaClassification,
-    mut read_state: impl FnMut(&E) -> Option<AxKeyState>,
+    mut read_state: impl FnMut(&E, Instant) -> Option<State<W>>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
-    poll: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    wait: &AxWait<'_>,
 ) -> anyhow::Result<bool> {
-    let element = resolve_element();
-    // The element does not change, so a definitive answer holds; an incomplete read is repeated.
-    let mut cached_classification: Option<WebAreaClassification> = None;
-    let mut is_untrusted = |el: &E| match cached_classification {
-        Some(class) => web_readback_is_untrusted(class),
-        None => {
-            let class = classify_web_area(el);
-            if matches!(
-                class,
-                WebAreaClassification::WebContent | WebAreaClassification::NonWebContent
-            ) {
-                cached_classification = Some(class);
+    let baseline = resolve_element().and_then(|el| {
+        let area = classify_web_area(&el);
+        if web_readback_is_untrusted(area) {
+            return None;
+        }
+        let until = Dispatch::current().limit(Instant::now() + AX_ORACLE_WAIT);
+        let before = read_state(&el, until)?;
+        before.accepts_key().then_some((el, area, before))
+    });
+    dispatch()?;
+    let Some((el, mut area, before)) = baseline else {
+        return Ok(false);
+    };
+    // An incomplete ancestor walk is provisional. Never credit a web echo
+    // (or a still-unclassified control) for a PID-routed key.
+    let changed = wait.element_readback(AX_ORACLE_WAIT, true, |until, _| {
+        if area == WebAreaClassification::Incomplete {
+            area = classify_web_area(&el);
+        }
+        match area {
+            WebAreaClassification::Incomplete => None,
+            WebAreaClassification::NonWebContent => {
+                let now = read_state(&el, until)?;
+                before.changed(&now, Action::Key).then_some(true)
             }
-            web_readback_is_untrusted(class)
+            _ => Some(false),
         }
-    };
-    let before = element
-        .as_ref()
-        .and_then(|el| (!is_untrusted(el)).then(|| read_state(el)).flatten());
-    let result = dispatch();
-    // Native controls publish their new value on the next turn. The exact element is read, so that
-    // a focus move confirms nothing.
-    let changed = match (&before, element.as_ref()) {
-        (Some(before), Some(el)) => {
-            let mut check = || {
-                !is_untrusted(el)
-                    && read_state(el).is_some_and(|after| ax_state_changed(before, &after))
-            };
-            poll(&mut check)
-        }
-        _ => false,
-    };
-    result?;
-    Ok(changed)
+    });
+    Ok(changed.unwrap_or(false))
 }
 
 fn dispatch_with_ax_oracle(
@@ -142,29 +128,21 @@ fn dispatch_with_ax_oracle(
     cached_focused: Option<Option<Ax>>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let wait = AxWait::arm(pid, &[AxSignal::ValueChanged, AxSignal::Selection]);
+    let wait = AxWait::for_element(pid);
     dispatch_with_ax_oracle_with(
         || match (explicit_element_ptr, cached_focused) {
             (None, Some(element)) => element,
             _ => addressed_or_focused(pid, window_id, explicit_element_ptr),
         },
         |el| classify_target_web_area(pid, Some(**el as usize), window_id),
-        |el| read_native_ax_key_state(**el as usize),
+        State::read,
         dispatch,
-        |check| {
-            wait.until(AX_ORACLE_WAIT, |_| check().then_some(()))
-                .is_some()
-        },
+        &wait,
     )
 }
 
 /// Longest the oracle waits for the element to publish the key's effect.
 const AX_ORACLE_WAIT: Duration = Duration::from_millis(60);
-
-fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
-    matches!((&before.value, &after.value), (Some(before), Some(after)) if before != after)
-        || matches!((before.selected, after.selected), (Some(before), Some(after)) if before != after)
-}
 
 /// The outcome of a posted key. `chromium` marks an unverifiable background key
 /// for a Chromium or Electron app, which may drop it.
@@ -370,7 +348,7 @@ impl PopupCheckOps for LivePopupCheckOps<'_> {
     }
 
     fn popup_menu_is_open(&mut self, element: &Self::Element) -> Result<bool, AxIpcStop> {
-        popup_menu_is_open_within(**element, Some(self.deadline), Some(self.cancel))
+        ax_actions::popup_menu_is_open_within(**element, Some(self.deadline), Some(self.cancel))
     }
 
     fn menu_would_raise(&mut self) -> bool {
@@ -945,7 +923,7 @@ impl KeyAim {
         input: &Input<Native, Key>,
         wid: u32,
         gate_outcome: SnapshotGateOutcome,
-        gate_deadline: Instant,
+        gate_started: Instant,
     ) -> Result<(), Refusal> {
         let modifiers: Vec<&str> = self.modifiers.iter().map(String::as_str).collect();
         let foreground = input.call.delivery.is_foreground();
@@ -959,11 +937,17 @@ impl KeyAim {
             return Ok(());
         }
         let started = Instant::now();
+        let coop_deadline = gate_started + gate::COOPERATIVE_BUDGET;
+        let gate_deadline = gate_started + gate::HARD_DEADLINE;
         let pid = input.pid as i32;
         let index = self.element_index;
         let target = self.element.clone();
         let snapshot = &mut self.snapshot;
         let doing = format!("pressing \"{}\"", input.action.key);
+        let ws_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let ax_ms = Arc::new(AtomicU64::new(0));
+        let ws_ms_worker = Arc::clone(&ws_ms);
+        let ax_ms_worker = Arc::clone(&ax_ms);
         let checked = run_after_gate_popup_check_with(
             pid,
             wid,
@@ -971,6 +955,10 @@ impl KeyAim {
             gate_deadline,
             started,
             |remaining_hard, window_has_sheets| async move {
+                if started >= coop_deadline {
+                    ws_ms_worker.store(0, Ordering::Release);
+                    return Err(gate::stalled_refusal(pid, wid, Stalled::WindowServer));
+                }
                 let mut windows = std::mem::take(snapshot.on_screen_mut());
                 let outcome = gate::within(remaining_hard, move |probe| {
                     // Keep `target` owned inside the worker until exit so a
@@ -982,9 +970,14 @@ impl KeyAim {
                         .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
                     windows.clear_if_stale_for_snapshot(desktop().snapshot());
                     let cancel = &probe.cancel;
+                    let ws_timed_out = Cell::new(false);
+                    let ax_started: Cell<Option<Instant>> = Cell::new(None);
+                    // Preserve `gate::COOPERATIVE_MARGIN` between the AX probe
+                    // deadline and the outer hard timer so a WindowServer-slowed
+                    // popup check stops cleanly as `windowserver_busy`.
                     let mut ops = LivePopupCheckOps {
                         pid,
-                        deadline: gate_deadline,
+                        deadline: coop_deadline,
                         cancel,
                         would_raise: true,
                     };
@@ -994,9 +987,33 @@ impl KeyAim {
                         index,
                         window_has_sheets,
                         &doing,
-                        || menu_would_raise(pid, wid, Some(&mut windows)),
-                        || cancel.load(Ordering::Acquire) || Instant::now() >= gate_deadline,
                         || {
+                            let ws_t0 = Instant::now();
+                            let raises = match menu_would_raise_within(
+                                pid,
+                                wid,
+                                None,
+                                &mut windows,
+                                coop_deadline,
+                            ) {
+                                Bounded::Ready(raises) => raises,
+                                Bounded::TimedOut => {
+                                    ws_timed_out.set(true);
+                                    true
+                                }
+                            };
+                            ws_ms_worker
+                                .store(ws_t0.elapsed().as_millis() as u64, Ordering::Release);
+                            raises
+                        },
+                        || {
+                            ws_timed_out.get()
+                                || cancel.load(Ordering::Acquire)
+                                || Instant::now() >= coop_deadline
+                        },
+                        || {
+                            ax_ms_worker.store(u64::MAX, Ordering::Release);
+                            ax_started.set(Some(Instant::now()));
                             probe.phase.store(GATE_PHASE_AX, Ordering::Release);
                             let before = desktop().snapshot();
                             let observer = u32::try_from(pid)
@@ -1009,6 +1026,9 @@ impl KeyAim {
                         },
                         &mut ops,
                     );
+                    if let Some(ax_t0) = ax_started.get() {
+                        ax_ms_worker.store(ax_t0.elapsed().as_millis() as u64, Ordering::Release);
+                    }
                     match result {
                         Ok((checked, stamp_state)) => {
                             let cached = stamp_state.and_then(|(connected, epoch, focus_obs)| {
@@ -1035,7 +1055,22 @@ impl KeyAim {
             },
         )
         .await;
-        self.steps.add("popup_check_ms", started);
+        let total_ms = started.elapsed().as_millis() as u64;
+        let recorded_ws = ws_ms.load(Ordering::Acquire);
+        let final_ws = if recorded_ws == u64::MAX {
+            total_ms
+        } else {
+            recorded_ws
+        };
+        let recorded_ax = ax_ms.load(Ordering::Acquire);
+        let final_ax = if recorded_ax == u64::MAX {
+            total_ms.saturating_sub(final_ws)
+        } else {
+            recorded_ax
+        };
+        self.steps.put("popup_ws_ms", final_ws);
+        self.steps.put("popup_ax_ms", final_ax);
+        self.steps.put("popup_check_ms", total_ms);
         checked
     }
 
@@ -1077,7 +1112,6 @@ impl KeyAim {
             }
         }
         let gate_started = Instant::now();
-        let gate_deadline = gate_started + gate::HARD_DEADLINE;
         let asked = Asked {
             pid,
             window_id: wid,
@@ -1091,7 +1125,7 @@ impl KeyAim {
             .admit_from_with_budget(&mut self.snapshot, element, gate_started, &mut self.steps)
             .await?;
         self.under_lock = gate_outcome.under_lock;
-        self.refuse_covered_popup(input, wid, gate_outcome, gate_deadline)
+        self.refuse_covered_popup(input, wid, gate_outcome, gate_started)
             .await?;
         if self.scope.is_none() && !self.under_lock {
             self.snapshot.invalidate_on_screen_if_epoch_changed();
@@ -1114,6 +1148,13 @@ impl KeyAim {
         {
             crate::windows::invalidate_window_description_cache();
             self.snapshot.clear_focus_after_scope_mutation();
+            if let Some((focused, epoch)) = self
+                .scope
+                .as_ref()
+                .and_then(WindowKeyScope::confirmed_focused_window)
+            {
+                self.snapshot.seed_focused_window(Some(focused), epoch);
+            }
         }
         if self.under_lock && input.point.is_some() {
             return Err(locked_pixel_refusal(pid, wid));
@@ -1342,12 +1383,13 @@ mod tests {
         ));
     }
 
-    /// The web check runs once when it is definite, and again on each tick
-    /// while it is not: a page's echo is no evidence.
+    /// The web check runs once when definite. An incomplete walk cannot
+    /// establish native evidence until it reaches the window.
     #[test]
     fn the_oracle_trusts_only_a_native_value_that_changed() {
         use WebAreaClassification::{Incomplete, NonWebContent, WebContent};
         // Classifications by check, and the read at which the value changes.
+        let wait = AxWait::arm(0, &[]);
         let run = |areas: &[WebAreaClassification], changes_at: usize| {
             let (checks, reads) = (Cell::new(0), Cell::new(0));
             let changed = dispatch_with_ax_oracle_with(
@@ -1357,37 +1399,79 @@ mod tests {
                     checks.set(checks.get() + 1);
                     area
                 },
-                |_| {
+                |element, _| {
+                    assert_eq!(*element, 7);
                     reads.set(reads.get() + 1);
                     let value = if reads.get() > changes_at {
                         "after"
                     } else {
                         "before"
                     };
-                    Some(AxKeyState {
+                    Some(State {
+                        window: 1,
+                        role: "AXTextField".into(),
                         value: Some(value.into()),
-                        selected: None,
+                        ..Default::default()
                     })
                 },
                 || Ok(()),
-                |check| (0..10).any(|_| check()),
+                &wait,
             );
             (changed.unwrap(), checks.get(), reads.get())
         };
-        assert_eq!(run(&[NonWebContent], 5), (true, 1, 6));
-        assert_eq!(run(&[NonWebContent], 99), (false, 1, 11));
+        assert_eq!(run(&[NonWebContent], 1), (true, 1, 2));
+        assert_eq!(run(&[NonWebContent], 2), (true, 1, 3));
+        assert_eq!(run(&[NonWebContent], 99), (false, 1, 3));
         assert_eq!(run(&[WebContent], 1), (false, 1, 0));
-        assert_eq!(run(&[Incomplete, Incomplete, WebContent], 2), (false, 3, 2));
-        assert_eq!(run(&[Incomplete, NonWebContent], 4), (true, 2, 5));
+        assert_eq!(run(&[Incomplete], 1), (false, 3, 1));
+        assert_eq!(run(&[Incomplete, Incomplete, WebContent], 1), (false, 3, 1));
+        assert_eq!(run(&[Incomplete, NonWebContent], 1), (true, 2, 2));
         // Nothing focused: the key goes out, and nothing is read.
-        let unfocused = dispatch_with_ax_oracle_with::<usize>(
+        let unfocused = dispatch_with_ax_oracle_with::<usize, u32>(
             || None,
             |_| panic!("not read"),
-            |_| panic!("not read"),
+            |_, _| panic!("not read"),
             || Ok(()),
-            |_| panic!("not read"),
+            &wait,
         );
         assert!(!unfocused.unwrap());
+    }
+
+    #[test]
+    fn a_ticking_scrubber_cannot_confirm_background_space_in_chromium() {
+        use WebAreaClassification::{Incomplete, NonWebContent, WebContent};
+        for area in [WebContent, Incomplete, NonWebContent] {
+            let posted = Cell::new(false);
+            let confirmed = dispatch_with_ax_oracle_with(
+                || Some(7),
+                |_| area,
+                |_, _| {
+                    Some(State {
+                        window: 1,
+                        role: "AXSlider".into(),
+                        value: Some(if posted.get() { "12.2" } else { "12.1" }.into()),
+                        ..Default::default()
+                    })
+                },
+                || {
+                    posted.set(true);
+                    Ok(())
+                },
+                &AxWait::arm(0, &[]),
+            )
+            .unwrap();
+            assert!(posted.get());
+            let result = pressed(confirmed, DeliveryMode::BackgroundPreferred, true).record;
+            assert_eq!(
+                result.effect,
+                cua_driver_core::action_record::ActionEffect::Unverifiable
+            );
+            assert!(result.public_result().unwrap().evidence.is_none());
+            assert_eq!(
+                result.escalation.unwrap().kind,
+                EscalationKind::RetryWithForegroundDelivery
+            );
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2336,5 +2420,36 @@ mod tests {
                 .map(|w| w.window_id),
             Some(77)
         );
+    }
+
+    #[test]
+    fn popup_check_preserves_cooperative_margin_before_hard_deadline() {
+        assert_eq!(gate::COOPERATIVE_MARGIN, Duration::from_millis(500));
+        assert_eq!(
+            gate::HARD_DEADLINE,
+            gate::COOPERATIVE_BUDGET + gate::COOPERATIVE_MARGIN
+        );
+        let gate_started = Instant::now();
+        let coop_deadline = gate_started + gate::COOPERATIVE_BUDGET;
+        let now_in_margin = coop_deadline + Duration::from_millis(50);
+        assert!(now_in_margin < gate_started + gate::HARD_DEADLINE);
+
+        let mut ops = FakePopupOps::new(Ok(FocusedProbe::Absent));
+        let stop = run_popup_worker_with(
+            42,
+            7,
+            None,
+            false,
+            "pressing \"space\"",
+            || true,
+            || now_in_margin >= coop_deadline,
+            || -> (Option<FakeAxNode>, ()) {
+                panic!("must not enter AX phase once cooperative deadline expired")
+            },
+            &mut ops,
+        )
+        .err()
+        .expect("must stop before entering AX phase");
+        assert_eq!(stop, PopupWorkerStop::WindowServerTimeout);
     }
 }

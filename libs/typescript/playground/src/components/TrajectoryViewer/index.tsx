@@ -13,7 +13,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDarkMode } from '../../hooks/useDarkMode';
 import { getErrorMessage } from '../../utils/errors';
 import { fetchBounded } from '../../utils/boundedFetch';
+import { describeAction } from '../../utils/describeAction';
 import { toAction, toText } from '../../utils/messageProcessing';
+import { locateTurn } from '../../utils/trajectory';
 import { loadTrajectoryZip } from '../../utils/trajectoryZip';
 
 const MIB = 1024 * 1024;
@@ -86,8 +88,6 @@ interface FileEntry {
 
 interface Action {
   type: string;
-  text: string;
-  keys: string[];
   start_x: number;
   start_y: number;
   end_x: number;
@@ -122,6 +122,22 @@ function withDragEnds(action: Action & { path?: unknown[] }): Action {
   const [start_x, start_y] = points[0];
   const [end_x, end_y] = points[points.length - 1];
   return { ...action, start_x, start_y, end_x, end_y };
+}
+
+const ACTION_ICONS: Record<string, typeof Terminal> = {
+  click: MousePointerClick,
+  double_click: MousePointerClick,
+  move: MousePointer,
+  drag: MousePointer,
+  type: Keyboard,
+  keypress: Keyboard,
+  hotkey: Keyboard,
+};
+
+function ActionIcon({ type }: { type: string }) {
+  // The type comes from the trajectory, so `constructor` must not find an inherited value
+  const Icon = Object.hasOwn(ACTION_ICONS, type) ? ACTION_ICONS[type] : Terminal;
+  return <Icon size={14} className="flex-shrink-0" />;
 }
 
 type Point = [number, number];
@@ -175,6 +191,12 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   const isDarkMode = useDarkMode();
   const [folders, setFolders] = useState<TurnFolder[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
+  // The latest selection, for work that ends after the render it started in
+  const selectedFolderRef = useRef<string | null>(null);
+  const selectFolder = useCallback((name: string | null) => {
+    selectedFolderRef.current = name;
+    setSelectedFolder(name);
+  }, []);
 
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [hasStartedPlaying, setHasStartedPlaying] = useState<boolean>(false);
@@ -394,10 +416,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
             }
           } else if (outputType === 'computer_call') {
             if (Object.keys(output.action || {}).length > 0) {
-              const action = withDragEnds({
-                keys: [],
-                ...toAction(output.action),
-              } as unknown as Action);
+              const action = withDragEnds(toAction(output.action) as unknown as Action);
               result.actions.push(action);
               // Extract cursor position if available
               const points: unknown[][] =
@@ -423,6 +442,13 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
               //   result.actionType = 'dragging';
               // }
             }
+          } else if (outputType === 'function_call') {
+            const { name, arguments: args } = output;
+            result.actions.push({
+              type: outputType,
+              name: toText(name),
+              arguments: toText(args),
+            } as unknown as Action);
           }
         }
 
@@ -444,12 +470,15 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     []
   );
 
-  const showTurn = useCallback((turns: TurnFolder[], name: string) => {
-    setSelectedFolder(name);
-    const position = cursorPositionAt(turns, name);
-    setCursorPosition(position);
-    if (position) setCursorTarget(position);
-  }, []);
+  const showTurn = useCallback(
+    (turns: TurnFolder[], name: string) => {
+      selectFolder(name);
+      const position = cursorPositionAt(turns, name);
+      setCursorPosition(position);
+      if (position) setCursorTarget(position);
+    },
+    [selectFolder]
+  );
 
   const processFiles = useCallback(
     (files: File[], load: TrajectoryLoad) => {
@@ -459,22 +488,14 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       setLoadError(null);
       const turnFolders = createTurnFolders();
 
-      // First identify the trajectory folder structure
-      let trajectoryFolderName = '';
-
-      // Find the first turn_001 folder to identify the trajectory folder
-      for (const file of files) {
+      // The first file in a turn folder tells which trajectory to show
+      const located = files.map((file) => {
         const path = file.webkitRelativePath || file.name;
-        const pathParts = path.split('/');
+        return { file, path, location: locateTurn(path) };
+      });
+      const first = located.find(({ location }) => location)?.location;
 
-        // Looking for paths like: trajectory_folder/turn_001/...
-        if (pathParts.length >= 2 && pathParts[1].startsWith('turn_')) {
-          trajectoryFolderName = pathParts[0];
-          break;
-        }
-      }
-
-      if (!trajectoryFolderName) {
+      if (!first) {
         const message = 'Could not find a valid trajectory folder with turn_XXX subfolders';
         console.error(message);
         setLoadError(message);
@@ -482,37 +503,14 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         return;
       }
 
-      const updateFolders = () => {
-        // Sort folders by name (assuming they follow turn_001, turn_002 pattern)
-        // using regex to extract the number
-        const sortedFolders = Object.values(turnFolders).sort(
-          (a, b) => turnNumber(a.name) - turnNumber(b.name)
-        );
-        setFolders(sortedFolders);
-        if (sortedFolders.length > 0) {
-          showTurn(sortedFolders, sortedFolders[0].name);
-        }
-
-        // Set loading to false once processing is complete
-        setIsLoading(false);
-      };
+      const responses: Promise<[string, TurnFolder['agentResponse']]>[] = [];
 
       // Now process all files within the turn folders
-      for (const file of files) {
-        const path = file.webkitRelativePath || file.name;
-        const pathParts = path.split('/');
+      for (const { file, path, location } of located) {
+        if (location?.trajectory !== first.trajectory) continue;
 
-        // We're looking for files inside turn folders (depth 2 or more)
-        if (
-          pathParts.length < 3 ||
-          pathParts[0] !== trajectoryFolderName ||
-          !pathParts[1].startsWith('turn_')
-        ) {
-          continue; // Skip files not in a proper turn folder
-        }
-
-        const turnFolder = pathParts[1]; // This is the turn_XXX folder name
-        const fileName = pathParts[pathParts.length - 1];
+        const turnFolder = location.turn;
+        const fileName = path.split('/').pop() ?? '';
 
         // Initialize folder if it doesn't exist
         if (!turnFolders[turnFolder]) {
@@ -541,11 +539,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           fileType = 'json';
 
           // Parse the JSON file
-          parseAgentResponse(file).then((parsedData) => {
-            if (load.signal.aborted) return;
-            turnFolders[turnFolder].agentResponse = parsedData;
-            updateFolders();
-          });
+          responses.push(parseAgentResponse(file).then((parsedData) => [turnFolder, parsedData]));
         }
 
         // Add file to the folder
@@ -557,8 +551,31 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         });
       }
 
-      updateFolders();
+      // Sort folders by name (assuming they follow turn_001, turn_002 pattern)
+      // using regex to extract the number
+      const sortedFolders = Object.values(turnFolders).sort(
+        (a, b) => turnNumber(a.name) - turnNumber(b.name)
+      );
+      setFolders(sortedFolders);
+      if (sortedFolders.length > 0) {
+        showTurn(sortedFolders, sortedFolders[0].name);
+      }
       setIsLoading(false);
+
+      // By the time the responses are read, the user or the playback may have moved on from the first
+      // turn. Added together, they cannot interrupt a move that some of them already animate.
+      if (responses.length > 0) {
+        void Promise.all(responses).then((entries) => {
+          if (load.signal.aborted) return;
+          const byTurn = new Map(entries);
+          const readFolders = sortedFolders.map((folder) => ({
+            ...folder,
+            agentResponse: byTurn.get(folder.name),
+          }));
+          setFolders(readFolders);
+          showTurn(readFolders, selectedFolderRef.current ?? readFolders[0].name);
+        });
+      }
     },
     [parseAgentResponse, showTurn]
   );
@@ -746,7 +763,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
             // After drag animation completes
             setIsDragging(false);
             setIsAnimating(false);
-            setSelectedFolder(nextFolder);
+            selectFolder(nextFolder);
 
             // Scroll the next folder into view within the sidebar only
             if (scroll) {
@@ -762,7 +779,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         advanceTimerRef.current = setTimeout(() => {
           animateClick(() => {
             // After click animation completes, reveal next frame
-            setSelectedFolder(nextFolder);
+            selectFolder(nextFolder);
             setIsAnimating(false);
 
             // Scroll the next folder into view within the sidebar only
@@ -774,7 +791,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       } else {
         // After animation completes (transition is 500ms), update selected folder
         advanceTimerRef.current = setTimeout(() => {
-          setSelectedFolder(nextFolder);
+          selectFolder(nextFolder);
           setIsAnimating(false);
 
           // Scroll the next folder into view within the sidebar only
@@ -785,7 +802,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       }
     } else {
       // If we don't have positions, just change folders immediately
-      setSelectedFolder(nextFolder);
+      selectFolder(nextFolder);
 
       // Scroll the next folder into view within the sidebar only
       if (scroll) {
@@ -800,6 +817,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     animateDrag,
     scrollFolderIntoView,
     autoLoop,
+    selectFolder,
     showTurn,
   ]);
 
@@ -1194,7 +1212,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
 
         setFolders(sortedFolders);
         if (sortedFolders.length > 0) showTurn(sortedFolders, sortedFolders[0].name);
-        else setSelectedFolder(null);
+        else selectFolder(null);
         setIsLoading(false);
       } catch (error) {
         if (signal.aborted) return;
@@ -1203,7 +1221,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         setIsLoading(false);
       }
     },
-    [parseAgentResponse, showTurn]
+    [parseAgentResponse, selectFolder, showTurn]
   );
 
   // The processing functions change as folders load, which must not start the same load again
@@ -1429,45 +1447,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                                       key={index}
                                       className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-neutral-600 text-xs dark:text-neutral-400"
                                     >
-                                      {action.type === 'click' || action.type === 'double_click' ? (
-                                        <>
-                                          <MousePointerClick size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            {action.type === 'double_click'
-                                              ? 'Double Click'
-                                              : 'Click'}{' '}
-                                            ({action.x}, {action.y})
-                                          </span>
-                                        </>
-                                      ) : action.type === 'drag' ? (
-                                        <>
-                                          <MousePointer size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            Drag to ({action.end_x}, {action.end_y})
-                                          </span>
-                                        </>
-                                      ) : action.type === 'type' ? (
-                                        <>
-                                          <Keyboard size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            Type "{action.text}"
-                                          </span>
-                                        </>
-                                      ) : action.type === 'hotkey' ? (
-                                        <>
-                                          <Keyboard size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            Press {action.keys.join(' + ')}
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Terminal size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            {action.type}
-                                          </span>
-                                        </>
-                                      )}
+                                      <ActionIcon type={action.type} />
+                                      <span className="min-w-0 break-words">
+                                        {describeAction(action)}
+                                      </span>
                                     </div>
                                   ))}
                                 </div>

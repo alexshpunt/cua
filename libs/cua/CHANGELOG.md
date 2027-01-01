@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.36.34](https://github.com/trycua/cua/compare/cua-sdk-v0.36.33...cua-sdk-v0.36.34) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-cli:** keep a share daily cap under half a MiB from turning the cap off ([#11754](https://github.com/trycua/cua/issues/11754)) ([60be65c](https://github.com/trycua/cua/commit/60be65cd79e977f4b8dbfdcc928201fcc80db3fe))
+* **cua-cli:** keep plus and minus keys in hotkeys ([#11744](https://github.com/trycua/cua/issues/11744)) ([a60666d](https://github.com/trycua/cua/commit/a60666d5e0e1715d28c3441bf07e3950170e8d35))
+* **cua-compat:** apply every Dockerfile substitution form in Daytona builds ([#11757](https://github.com/trycua/cua/issues/11757)) ([c4fa19d](https://github.com/trycua/cua/commit/c4fa19d500ac1c88a6d27a1ce3ef205b50f62de0))
+* **cua-compat:** keep dollar signs in quoted values of Modal images ([#11787](https://github.com/trycua/cua/issues/11787)) ([ce7de53](https://github.com/trycua/cua/commit/ce7de5306d8293f499299077023f085825c23736))
+* **cua-compat:** press the plus key in Daytona hotkeys ([#11747](https://github.com/trycua/cua/issues/11747)) ([707a6b7](https://github.com/trycua/cua/commit/707a6b723c8d18d7e4592baba639f12d520c5d50))
+* **cua-compat:** set COPY owner and mode on the copied files only in Daytona builds ([#11800](https://github.com/trycua/cua/issues/11800)) ([24a3e76](https://github.com/trycua/cua/commit/24a3e768e3a58f487369fa8fe5cabe6899690b5e))
+* **cua-compat:** set COPY owner and mode on the copied files only in E2B template builds ([#11808](https://github.com/trycua/cua/issues/11808)) ([cf56916](https://github.com/trycua/cua/commit/cf569161ac8beaa94222ae5ed4dd080c3691ed35))
+* **cua-contrib:** prevent poll count overflow on large durations ([#11732](https://github.com/trycua/cua/issues/11732)) ([7962e76](https://github.com/trycua/cua/commit/7962e768693f780f4e38ef21655ea9ed2743c65a))
+* **cua-image:** read quoted WORKDIR, USER and COPY flags as Docker does ([#11792](https://github.com/trycua/cua/issues/11792)) ([68ef38e](https://github.com/trycua/cua/commit/68ef38e980902fb4e789a63e78099029c38559cf))
+* **cua-media-codec:** guard zero rate and channels in audio timing ([#11739](https://github.com/trycua/cua/issues/11739)) ([a3ff846](https://github.com/trycua/cua/commit/a3ff8460d0c5716abbeaf1d05945efcb90e6b294))
+* **cua-snapshot-sync:** reject colons in snapshot file names regardless of directory ([#11725](https://github.com/trycua/cua/issues/11725)) ([65cdf03](https://github.com/trycua/cua/commit/65cdf03cfbc09ddbbd594dec1e34f04c28118ad2))
+* **cua-spaces:** apply the first .dockerignore pattern after a byte order mark ([#11763](https://github.com/trycua/cua/issues/11763)) ([ec47342](https://github.com/trycua/cua/commit/ec4734262b427ed124a32f25b14b68f71963c993))
+* **cua-spaces:** use the scheme's port for stream URLs without one ([#11749](https://github.com/trycua/cua/issues/11749)) ([e034d08](https://github.com/trycua/cua/commit/e034d08e5f1d9e90358692d3f1fce33d14d7297e))
+* **cua-volume:** keep replication running on Windows right after a boot ([#11777](https://github.com/trycua/cua/issues/11777)) ([19acb04](https://github.com/trycua/cua/commit/19acb0411121acfcb4c61fcc4d881c205b0c49c0))
+
+## [0.36.33](https://github.com/trycua/cua/compare/cua-sdk-v0.36.32...cua-sdk-v0.36.33) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-agents:** do not skip event data when read_page is called with max=0 ([#11682](https://github.com/trycua/cua/issues/11682)) ([ece4dae](https://github.com/trycua/cua/commit/ece4dae222c69ba6ad6a2139a98b8ebbedf604b2))
+* **cua-cli:** check ZIP format limits in ZipWriter before writing ([#11691](https://github.com/trycua/cua/issues/11691)) ([3c0ec8b](https://github.com/trycua/cua/commit/3c0ec8bc0219e6470bd6f3fe97b4dd9c4f8533f3))
+* **cua-compat:** keep accents, CJK and emoji whole in Modal and E2B logs ([#11672](https://github.com/trycua/cua/issues/11672)) ([e160613](https://github.com/trycua/cua/commit/e16061327b0f23735608755f4f25d9e0f209893e))
+* **cua-sdk:** add a group chat reply once when polls overlap ([#11665](https://github.com/trycua/cua/issues/11665)) ([c06f79b](https://github.com/trycua/cua/commit/c06f79b64e44023bacc29a8f1b030a4ceee8472c))
+* **cua-spaces:** parse bare-number sleep durations as seconds ([#11686](https://github.com/trycua/cua/issues/11686)) ([5a0a7b3](https://github.com/trycua/cua/commit/5a0a7b30054ce01f9dd06a2b0322c5d113d81777))
+* **cua-vmm:** keep multi-byte characters whole in container console logs ([#11679](https://github.com/trycua/cua/issues/11679)) ([880a53a](https://github.com/trycua/cua/commit/880a53afb9741b2f63acb4ed9f91efdf64e224d4))
+* **cua:** bound the queues of viewer input, media control and replica links ([#11655](https://github.com/trycua/cua/issues/11655)) ([2f7ef8e](https://github.com/trycua/cua/commit/2f7ef8e493abb6dac966bde9787057f8db03cc6e))
+
+
+### Performance Improvements
+
+* **cua-sdk:** read scrolled agent transcripts 7 times faster or more ([#11642](https://github.com/trycua/cua/issues/11642)) ([aa9f123](https://github.com/trycua/cua/commit/aa9f123f93ce8827112421b7931d2203da48655f))
+* **cua-spacesd,cua-compat:** find form upload boundaries 20 times faster ([#11624](https://github.com/trycua/cua/issues/11624)) ([ac45880](https://github.com/trycua/cua/commit/ac4588081a39e3f166f68bd22f3b6980181c40a7))
+* **cua-spaces:** read new thread messages 9 to 20 times faster ([#11649](https://github.com/trycua/cua/issues/11649)) ([5a243cb](https://github.com/trycua/cua/commit/5a243cba2e969e4e1e90a00d375e6ed2666051c2))
+* **cua-volume:** halve dirty-file lock contention on the mount's read path ([#11685](https://github.com/trycua/cua/issues/11685)) ([28bf833](https://github.com/trycua/cua/commit/28bf8330ba2fe61c356fad572c676ec6611bba5c))
+* **cua-volume:** scan agent files for secrets 4 to 8 times faster ([#11631](https://github.com/trycua/cua/issues/11631)) ([c1a0421](https://github.com/trycua/cua/commit/c1a04218e9497113c6ef37f885ee7d964d806d75))
+* **cua-volume:** scan agent files for secrets 4 to 8 times faster ([#11631](https://github.com/trycua/cua/issues/11631)) ([e3e7dfb](https://github.com/trycua/cua/commit/e3e7dfb6536085df237ab6044711e4a5f5defda4))
+
+## [0.36.32](https://github.com/trycua/cua/compare/cua-sdk-v0.36.31...cua-sdk-v0.36.32) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** keep quotes and words with spaces in commands for Windows guests ([#11604](https://github.com/trycua/cua/issues/11604)) ([9d0cf69](https://github.com/trycua/cua/commit/9d0cf6987d98ddb5c54bfba37e906d2df6ecb5e9)), closes [#11557](https://github.com/trycua/cua/issues/11557) [#11560](https://github.com/trycua/cua/issues/11560)
+
+## [0.36.31](https://github.com/trycua/cua/compare/cua-sdk-v0.36.30...cua-sdk-v0.36.31) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua:** convert video frames between BGRA and I420 by row ([#11586](https://github.com/trycua/cua/issues/11586)) ([23d3095](https://github.com/trycua/cua/commit/23d309531e5d9c25e812854497e5ce876f173fd2))
+
+## [0.36.30](https://github.com/trycua/cua/compare/cua-sdk-v0.36.29...cua-sdk-v0.36.30) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua:** copy Python SDK payloads to Rust in bulk ([#11573](https://github.com/trycua/cua/issues/11573)) ([76a950f](https://github.com/trycua/cua/commit/76a950fc5e1e630af8f3624bd53353cd9b8cdef3))
+
 ## [0.36.29](https://github.com/trycua/cua/compare/cua-sdk-v0.36.28...cua-sdk-v0.36.29) (2026-12-30)
 
 

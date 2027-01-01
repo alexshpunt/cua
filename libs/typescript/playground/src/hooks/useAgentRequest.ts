@@ -15,6 +15,7 @@ import {
 import { findChatComputer } from '../utils/computers';
 import { requireSecureAgentUrl } from '../utils/endpointUrl';
 import { getErrorMessage } from '../utils/errors';
+import { randomUuid } from '../utils/uuid';
 
 type Messages = (UserMessage | AgentMessage)[];
 
@@ -225,11 +226,12 @@ export function useAgentRequest() {
         unresolved.computerId === computer.id
           ? unresolved
           : {
-              idempotencyKey: crypto.randomUUID(),
+              idempotencyKey: randomUuid(),
               messages,
               modelId: model.id,
               computerId: computer.id,
             };
+      const isRepeat = step === unresolved;
       agentRuns.unresolvedSteps.set(chatId, step);
 
       try {
@@ -264,8 +266,11 @@ export function useAgentRequest() {
         }
         return response;
       } catch (error) {
+        // Refusing a repeat says nothing about the earlier request, which may have been carried out.
+        // A new key would let the server carry out the step a second time.
         if (
           error instanceof AgentRequestRejectedError &&
+          !isRepeat &&
           agentRuns.get(chatId) === run &&
           agentRuns.unresolvedSteps.get(chatId) === step
         ) {

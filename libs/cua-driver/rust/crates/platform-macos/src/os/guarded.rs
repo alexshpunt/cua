@@ -79,6 +79,8 @@ pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
 ) -> (anyhow::Result<T>, Changes, GuardedTimings) {
     let deliver_started = Instant::now();
     let turn = spawn_blocking(move || {
+        let initial_snap = cua_driver_core::desktop_state::desktop().snapshot();
+        on_screen.clear_if_stale_for_snapshot(initial_snap);
         let guard = suppressed_pid
             .map(|pid| {
                 KEY_FOCUS.guard_lazy(pid, prior_front, origin, || {
@@ -89,9 +91,15 @@ pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
                 })
             })
             .unwrap_or_default();
+        // Seed `front`'s topmost ordinary window ID from the validated snapshot
+        // so `guard.finish_with_anchor` runs a targeted above-window query
+        // instead of a full-desktop scan while still catching silent raises.
+        let front_anchor = prior_front
+            .zip(on_screen.as_deref())
+            .and_then(|(front, slice)| stacked(slice).top_ordinary_window(front));
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let result = Dispatch::current().check().and_then(|()| action());
-        guard.finish();
+        guard.finish_with_anchor(front_anchor);
         result
     });
     let result = turn
@@ -247,6 +255,9 @@ impl BackgroundPixelFocus {
         // better: the prologue causes one, and the target must handle the input while it is active.
         strict_timer::wait(std::time::Duration::from_millis(50));
         apps::invalidate_frontmost_pid_cache();
+        if !crate::focus_steal::can_restore(user, self.prior_key_wid) {
+            return apps::frontmost_pid_fresh();
+        }
         let observed_front = apps::frontmost_pid_fresh();
         let reactivated = observed_front == Some(self.pid)
             && self

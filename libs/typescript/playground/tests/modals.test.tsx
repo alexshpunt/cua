@@ -399,6 +399,65 @@ describe('TrajectoryViewer', () => {
     expect(container.textContent).toContain('two');
   });
 
+  describe('while its agent responses are still being read', () => {
+    const names = ['turn_001', 'turn_002', 'turn_003'];
+    /** Shows a trajectory with a click per turn, and gives back what finishes reading each turn. */
+    const open = async (isActive = false) => {
+      const finish: (() => void)[] = [];
+      const files = names.flatMap((name, i) => {
+        const response = file(`run/${name}/${name}_agent_response.json`, '');
+        const action = { type: 'click', x: 480 * (i + 1), y: 270 * (i + 1) };
+        const output = [
+          { type: 'message', content: `Thought ${i + 1}` },
+          { type: 'computer_call', action },
+        ];
+        response.text = () =>
+          new Promise((resolve) =>
+            finish.push(() => resolve(JSON.stringify({ response: { output } })))
+          );
+        return [file(`run/${name}/screenshot.png`, name), response];
+      });
+      await render(<TrajectoryViewer files={files} isActive={isActive} />);
+      return finish;
+    };
+    const shown = () =>
+      container.querySelector('img[alt^="Screenshot from"]')!.getAttribute('alt')!.split(' ')[2];
+    const cursor = () => {
+      const { left, top } = container.querySelector('img[alt="Cursor"]')!.parentElement!.style;
+      return [left, top].map((part) => Number.parseFloat(part));
+    };
+
+    it('stays at the turn the user picks', async () => {
+      const finish = await open();
+      await click('Turn 003');
+      for (const done of finish) {
+        await act(async () => done());
+        expect(shown()).toBe('turn_003');
+      }
+      expect(cursor()).toEqual([75, 75]);
+      for (const i of [1, 2, 3]) expect(container.textContent).toContain(`Thought ${i}`);
+    });
+
+    it('stays at the turn the playback has reached', async () => {
+      vi.useFakeTimers();
+      const finish = await open(true);
+      await act(async () => vi.advanceTimersByTimeAsync(100)); // Starts the playback
+      await act(async () => vi.advanceTimersByTimeAsync(1100));
+      expect(shown()).toBe('turn_002');
+      await act(async () => finish.forEach((done) => done()));
+      expect(shown()).toBe('turn_002');
+      expect(cursor()).toEqual([50, 50]);
+    });
+
+    it('ends at the first turn when the user picks none, whatever is read first', async () => {
+      const finish = await open();
+      for (const done of finish.reverse()) await act(async () => done());
+      expect(shown()).toBe('turn_001');
+      expect(cursor()).toEqual([25, 25]);
+      for (const i of [1, 2, 3]) expect(container.textContent).toContain(`Thought ${i}`);
+    });
+  });
+
   it('does not crash on a turn folder without a number', async () => {
     await render(
       <TrajectoryViewer
@@ -422,6 +481,44 @@ describe('TrajectoryViewer', () => {
     await settle();
     expect(container.textContent).toContain('Press ctrl');
     expect(container.textContent).toContain('Type "{"a":1}"');
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['Press ctrl + c', { type: 'keypress', keys: ['ctrl', 'c'] }],
+    ['Press ctrl + c', { type: 'hotkey', keys: ['ctrl', 'c'] }],
+    ['Click (1, 2)', { type: 'click', x: 1, y: 2, button: 'left' }],
+    ['Right click (1, 2)', { type: 'click', x: 1, y: 2, button: 'right' }],
+    ['Double Click (1, 2)', { type: 'double_click', x: 1, y: 2 }],
+    ['Move to (0, 0)', { type: 'move', x: 0, y: 0 }],
+    ['Scroll down 3', { type: 'scroll', scroll_direction: 'down', scroll_amount: 3 }],
+    ['Scroll (0, 300) at (1, 2)', { type: 'scroll', scroll_x: 0, scroll_y: 300, x: 1, y: 2 }],
+    ['Drag to (3, 4)', { type: 'drag', start_x: 1, start_y: 2, end_x: 3, end_y: 4 }],
+    ['Run ls -la /tmp', { type: 'shell', command: 'ls -la /tmp' }],
+    ['Open /tmp/a.txt', { type: 'open', path: '/tmp/a.txt' }],
+    ['Launch firefox', { type: 'launch', app: 'firefox' }],
+    ['screenshot', { type: 'screenshot' }],
+    ['constructor {"ms":5}', { type: 'constructor', ms: 5 }],
+  ])('says what an action did: %s', async (description, action) => {
+    const response = JSON.stringify({ response: { output: [{ type: 'computer_call', action }] } });
+    await render(
+      <TrajectoryViewer files={[file('run/turn_001/turn_001_agent_response.json', response)]} />
+    );
+    await settle();
+    const labels = [...button('Turn 001').querySelectorAll('svg + span')];
+    expect(labels.map((label) => label.textContent)).toEqual([description]);
+  });
+
+  it('shows the tools a turn called', async () => {
+    const output = [
+      { type: 'function_call', call_id: '1', name: 'bash', arguments: '{"command":"ls"}' },
+    ];
+    const response = JSON.stringify({ response: { output } });
+    await render(
+      <TrajectoryViewer files={[file('run/turn_001/turn_001_agent_response.json', response)]} />
+    );
+    await settle();
+    expect(container.textContent).toContain('Call bash {"command":"ls"}');
+    expect(container.textContent).not.toContain('No response');
   });
 
   it.each<[string, unknown]>([

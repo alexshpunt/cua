@@ -173,6 +173,49 @@ function codeSpans(text: string): (from: number) => { length: number; close: num
   };
 }
 
+/** Where each `(` of a URL closes, by its position. Spaces and angle brackets end a URL, so no pair reaches over one. */
+function parenPairs(text: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  let open: number[] = [];
+  for (const { 0: c, index } of text.matchAll(/[()\s<>]/g)) {
+    if (c === "(") open.push(index);
+    else if (c !== ")") open = [];
+    else if (open.length) pairs.set(open.pop()!, index);
+  }
+  return pairs;
+}
+
+/** Where a bare URL ends: parentheses stay in it only as a pair (`/Rust_(language)`), and trailing punctuation never does. */
+function bareUrlEnd(text: string, from: number, pairs: Map<number, number>): number {
+  let end = from;
+  while (end < text.length && !/[\s<>)]/.test(text[end]!)) {
+    const close = text[end] === "(" ? pairs.get(end) : end;
+    if (close === undefined) break;
+    end = close + 1;
+  }
+  while (end > from && /[.,;:!?'"]/.test(text[end - 1]!)) end--;
+  return end;
+}
+
+/** Whether a letter or digit is at a position. */
+const alphanumericAt = (text: string, at: number) => /[a-z\d]/i.test(text[at] ?? "");
+
+/**
+ * Finds the underscores that close a mark: the first run of at least `length` of them at or after a position, unless
+ * it opens a word. Runs inside a word are part of a name (`mcp__cua__exec`) and passed over. Positions only grow.
+ */
+function underscoreCloser(text: string, length: number): (from: number) => number {
+  const runs = [...text.matchAll(/_+/g)]
+    .map((m) => ({ start: m.index, end: m.index + m[0].length }))
+    .filter((r) => !(alphanumericAt(text, r.start - 1) && alphanumericAt(text, r.end)));
+  let r = 0;
+  return (from) => {
+    while (r < runs.length && runs[r]!.end - Math.max(runs[r]!.start, from) < length) r++;
+    const run = runs[r];
+    return run && !alphanumericAt(text, run.end) ? Math.max(run.start, from) : -1;
+  };
+}
+
 /** Inline marks. Unclosed marks stay as text, so a half-streamed `**` reads as typed. */
 export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
@@ -183,7 +226,10 @@ export function parseInline(text: string): Inline[] {
   };
   const nextBracket = forwardSearch(text, /\]/g);
   const nextUrlEnd = forwardSearch(text, /[)\s]/g);
+  let pairs: Map<number, number> | undefined;
   let codeSpan: ReturnType<typeof codeSpans> | undefined;
+  let emCloser: ReturnType<typeof underscoreCloser> | undefined;
+  let strongCloser: ReturnType<typeof underscoreCloser> | undefined;
   let i = 0;
   while (i < text.length) {
     const c = text[i]!;
@@ -203,13 +249,21 @@ export function parseInline(text: string): Inline[] {
       const { length, close } = codeSpan(i);
       if (close > i) {
         flush();
-        out.push({ type: "code", text: text.slice(i + length, close).replace(/^ (.*) $/, "$1") });
+        const raw = text.slice(i + length, close).replace(/\r\n?|\n/g, " ");
+        const code = raw.startsWith(" ") && raw.endsWith(" ") && /[^ ]/.test(raw) ? raw.slice(1, -1) : raw;
+        out.push({ type: "code", text: code });
         i = close + length;
         continue;
       }
     }
+    if (c === "_" && alphanumericAt(text, i - 1)) {
+      // Underscores right after a letter or digit open nothing: they are part of a name.
+      do buf += text[i++];
+      while (text[i] === "_");
+      continue;
+    }
     if ((c === "*" || c === "_") && text[i + 1] === c) {
-      const end = text.indexOf(c + c, i + 2);
+      const end = c === "_" ? (strongCloser ??= underscoreCloser(text, 2))(i + 2) : text.indexOf("**", i + 2);
       if (end > i + 2) {
         flush();
         out.push({ type: "strong", children: parseInline(text.slice(i + 2, end)) });
@@ -220,7 +274,7 @@ export function parseInline(text: string): Inline[] {
     if ((c === "*" || c === "_") && text[i + 1] && text[i + 1] !== " " && text[i + 1] !== c) {
       const prev = text[i - 1];
       const wordInside = c === "_" && prev !== undefined && /\w/.test(prev);
-      const end = text.indexOf(c, i + 1);
+      const end = c === "_" ? (emCloser ??= underscoreCloser(text, 1))(i + 1) : text.indexOf("*", i + 1);
       if (!wordInside && end > i + 1 && text[end - 1] !== " ") {
         flush();
         out.push({ type: "em", children: parseInline(text.slice(i + 1, end)) });
@@ -229,11 +283,12 @@ export function parseInline(text: string): Inline[] {
       }
     }
     if (c === "[") {
-      // `[words](target)`: the first `]` ends the words, and the target runs to a `)` with no space before it.
+      // `[words](target)`: the first `]` ends the words, and the target runs to the `)` that closes its `(`, with no space
+      // before it. When nothing closes that one, the first `)` ends it.
       const close = nextBracket(i + 1);
       const target = close + 2;
       if (close > i + 1 && text[close + 1] === "(" && SAFE_URL.test(text.slice(target, target + SCHEME_LENGTH))) {
-        const end = nextUrlEnd(target);
+        const end = (pairs ??= parenPairs(text)).get(target - 1) ?? nextUrlEnd(target);
         if (text[end] === ")") {
           flush();
           out.push({ type: "link", href: text.slice(target, end), children: parseInline(text.slice(i + 1, close)) });
@@ -243,11 +298,14 @@ export function parseInline(text: string): Inline[] {
       }
     }
     if (c === "h" && text.startsWith("http", i) && (i === 0 || /[\s(]/.test(text[i - 1]!))) {
-      const m = /^https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/.exec(text.slice(i));
-      if (m) {
+      const scheme = /^https?:\/\/(?=[^\s<>()])/.exec(text.slice(i, i + 9));
+      const host = i + (scheme?.[0].length ?? 0);
+      const end = scheme ? bareUrlEnd(text, host, (pairs ??= parenPairs(text))) : host;
+      if (end > host + 1) {
         flush();
-        out.push({ type: "link", href: m[0], children: [{ type: "text", text: m[0] }] });
-        i += m[0].length;
+        const href = text.slice(i, end);
+        out.push({ type: "link", href, children: [{ type: "text", text: href }] });
+        i = end;
         continue;
       }
     }

@@ -1,5 +1,80 @@
 # Changelog
 
+## [0.4.85](https://github.com/trycua/cua/compare/bench-v0.4.84...bench-v0.4.85) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop runs with a relative --output-dir from any directory ([#11847](https://github.com/trycua/cua/issues/11847)) ([3b15293](https://github.com/trycua/cua/commit/3b152932dea1d2866330b07586dcaf6a640a821f))
+
+## [0.4.84](https://github.com/trycua/cua/compare/bench-v0.4.83...bench-v0.4.84) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** press the middle button on computer-server sessions ([#11832](https://github.com/trycua/cua/issues/11832)) ([0b762df](https://github.com/trycua/cua/commit/0b762df3a8229924c685c2eeff1623431e54b7ee))
+
+## [0.4.83](https://github.com/trycua/cua/compare/bench-v0.4.82...bench-v0.4.83) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** size sandboxes from a task's cpu and memory ([#11814](https://github.com/trycua/cua/issues/11814)) ([9499359](https://github.com/trycua/cua/commit/9499359af22420ff51ddec0ac8f0f7dfca53e14f))
+
+## [0.4.82](https://github.com/trycua/cua/compare/bench-v0.4.81...bench-v0.4.82) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** score OSWorld refusals given in the agent's answer ([#11807](https://github.com/trycua/cua/issues/11807)) ([5b284d6](https://github.com/trycua/cua/commit/5b284d6a0f5e14d2af889b3c8374b00044660696))
+
+## [0.4.81](https://github.com/trycua/cua/compare/bench-v0.4.80...bench-v0.4.81) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** count only clicks in DatasetSession.points ([#11770](https://github.com/trycua/cua/issues/11770)) ([5f2901f](https://github.com/trycua/cua/commit/5f2901fefb94b93a0ea10a85473441fa5fc763d5))
+* **cua-bench:** export Gemini actions as agent tool calls in trajectory.json ([#11746](https://github.com/trycua/cua/issues/11746)) ([890b709](https://github.com/trycua/cua/commit/890b70977d6da4e197c3bfb6f43d6faad634362b))
+* **cua-bench:** expose a task's ports on built-in images ([#11779](https://github.com/trycua/cua/issues/11779)) ([aa11939](https://github.com/trycua/cua/commit/aa1193907c09f400bd334669b5fc2638e290d34b))
+* **cua-bench:** open dataset tasks without a sandbox in cb interact ([#11768](https://github.com/trycua/cua/issues/11768)) ([24a5b0b](https://github.com/trycua/cua/commit/24a5b0b430d555d7a756fd4a1e26f0423963dcc6))
+* **cua-bench:** open dataset tasks without a sandbox in Environment.reset ([#11753](https://github.com/trycua/cua/issues/11753)) ([6d8f5fc](https://github.com/trycua/cua/commit/6d8f5fcfdc28d29419545dd2566f958322e4122c))
+* **cua-bench:** run the agent --agent-import-path names ([#11799](https://github.com/trycua/cua/issues/11799)) ([23fd8b5](https://github.com/trycua/cua/commit/23fd8b5a99a8ebe3eb14de90b0e25dc2120e618e))
+
+## [0.4.80](https://github.com/trycua/cua/compare/bench-v0.4.79...bench-v0.4.80) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** use retention.format_size in cb prune to avoid rounding to 1024 ([#11710](https://github.com/trycua/cua/issues/11710)) ([d573c58](https://github.com/trycua/cua/commit/d573c583ddd00c167707ea8f7e1d677e9f6a0a92))
+
+## [0.4.79](https://github.com/trycua/cua/compare/bench-v0.4.78...bench-v0.4.79) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** use time.monotonic for elapsed durations and timeout loops ([#11690](https://github.com/trycua/cua/issues/11690)) ([666a871](https://github.com/trycua/cua/commit/666a87126fd403215de73343c36e34f9cb936794))
+
+## [0.4.78](https://github.com/trycua/cua/compare/bench-v0.4.77...bench-v0.4.78) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** prevent format_size from rounding to 1024 of a unit ([#11688](https://github.com/trycua/cua/issues/11688)) ([2e737ca](https://github.com/trycua/cua/commit/2e737ca5a3f267d89b02c177e1a32d36d345ef53))
+
+
+### Performance Improvements
+
+* **cua-bench:** build aguvis datasets 2 to 3 times faster ([#11645](https://github.com/trycua/cua/issues/11645)) ([fc45e37](https://github.com/trycua/cua/commit/fc45e37703dd15d201fed4f97ad29be077d1d11f))
+* **cua-bench:** open traces 14 times faster or more in the viewer ([#11659](https://github.com/trycua/cua/issues/11659)) ([8a75845](https://github.com/trycua/cua/commit/8a75845f2a4549457d4ac4bb2e3a03e7204da552))
+* **cua-bench:** save trace screenshots 9 times faster by keeping their PNGs ([#11652](https://github.com/trycua/cua/issues/11652)) ([5e5b711](https://github.com/trycua/cua/commit/5e5b711c87da43a77a2b312f5decd8134ac5e05c))
+
+## [0.4.77](https://github.com/trycua/cua/compare/bench-v0.4.76...bench-v0.4.77) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.92 ([#11592](https://github.com/trycua/cua/issues/11592)) ([d12ae01](https://github.com/trycua/cua/commit/d12ae01fa0af944227f26e00b574351105250662))
+
 ## [0.4.76](https://github.com/trycua/cua/compare/bench-v0.4.75...bench-v0.4.76) (2026-12-30)
 
 

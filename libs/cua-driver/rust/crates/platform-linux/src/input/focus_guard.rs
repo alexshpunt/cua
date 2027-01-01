@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus,
-    MapState, PropMode, Window, WindowClass,
+    KeyButMask, MapState, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -167,7 +167,7 @@ impl X {
     }
 
     pub(super) fn window_pid(&self, window: Window) -> Option<u32> {
-        self.first(window, self.atoms.net_wm_pid, AtomEnum::CARDINAL)
+        crate::x11::get_window_pid(&self.conn, window)
     }
 
     fn transient_for(&self, window: Window) -> Option<Window> {
@@ -303,7 +303,7 @@ impl X {
             .unwrap_or_default()
     }
 
-    /// `window` says it is a tooltip, notification or drag icon: mapped and
+    /// `window` is a tooltip, notification or drag icon: mapped and
     /// override-redirect, but it holds no grab.
     pub(super) fn passive_popup(&self, window: Window) -> bool {
         // Preserve the ATOM type check. A client with an ill-typed list
@@ -317,16 +317,43 @@ impl X {
         let queries = names.map(|n| self.conn.intern_atom(true, n));
         let [kind, tooltip, notice, drag] =
             queries.map(|c| c.ok()?.reply().ok().map(|r| r.atom).filter(|id| *id != 0));
-        let Some(kind) = kind else { return false };
+        let Some(kind) = kind else {
+            return self.is_drag_picture(window);
+        };
         let passive = [tooltip, notice, drag];
         self.conn
             .get_property(false, window, kind, AtomEnum::ATOM, 0, 8)
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| {
+                if r.type_ == x11rb::NONE {
+                    return self.is_drag_picture(window);
+                }
                 r.value32()
                     .is_some_and(|mut v| v.any(|id| passive.contains(&Some(id))))
             })
+    }
+
+    /// GTK 4 states no type for the picture of what a drag carries. An XDND
+    /// source owns `XdndSelection` from before it shows that picture until the
+    /// drop is done, so an untyped popup of the same X client while a button
+    /// is down is the picture. Menus of such toolkits do state their type.
+    fn is_drag_picture(&self, window: Window) -> bool {
+        let source = || {
+            let atom = self.conn.intern_atom(true, b"XdndSelection").ok()?;
+            let atom = atom.reply().ok()?.atom;
+            if atom == x11rb::NONE {
+                return None;
+            }
+            let owner = self.conn.get_selection_owner(atom).ok()?;
+            let pointer = self.conn.query_pointer(self.root).ok()?;
+            let buttons = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
+            let owner = owner.reply().ok()?.owner;
+            let held = pointer.reply().ok()?.mask.intersects(buttons);
+            (held && owner != x11rb::NONE).then_some(owner)
+        };
+        let ids = self.conn.setup().resource_id_mask;
+        source().is_some_and(|owner| super::foreground::same_x11_client(window, owner, ids))
     }
 
     /// Mapped override-redirect children of the root: menus, combo popups,
@@ -880,38 +907,60 @@ fn resolve_managed_clients(
 mod own_dialog_tests {
     use super::*;
     use crate::input::handback::Owed;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use crate::test_env::Xvfb;
     use x11rb::protocol::xproto::ChangeWindowAttributesAux;
     use x11rb::wrapper::ConnectionExt as _;
 
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     fn set32(conn: &RustConnection, win: u32, name: &str, ty: AtomEnum, values: &[u32]) {
         let atom = crate::x11::get_atom(conn, name).unwrap();
         conn.change_property32(PropMode::REPLACE, win, atom, ty, values)
             .unwrap();
     }
+    /// The guard refuses background input when the owner it reads is not the
+    /// PID `list_windows` gave out.
+    #[test]
+    fn a_sandboxed_app_owns_its_windows_by_its_host_pid() {
+        // What the app calls itself in its PID namespace. Out here it is init.
+        const INNER: u32 = 1;
+        let host = std::process::id();
+        let server = Xvfb::start(&[]);
+        let (conn, screen) = RustConnection::connect(Some(&server.display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let window = |parent, popup: bool| {
+            let win = conn.generate_id().unwrap();
+            let (class, aux) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+            let aux = aux.override_redirect(u32::from(popup));
+            conn.create_window(0, win, parent, 0, 0, 50, 50, 0, class, 0, &aux)
+                .unwrap();
+            if parent == root {
+                set32(&conn, win, "_NET_WM_PID", AtomEnum::CARDINAL, &[INNER]);
+            }
+            conn.map_window(win).unwrap().check().unwrap();
+            win
+        };
+        let main = window(root, false);
+        let focused_child = window(main, false);
+        let dialog = window(root, false);
+        let menu = window(root, true);
+        let parent = [main];
+        set32(&conn, dialog, "WM_TRANSIENT_FOR", AtomEnum::WINDOW, &parent);
+        conn.get_input_focus().unwrap().reply().unwrap();
+
+        let x = X::on(RustConnection::connect(Some(&server.display)).unwrap()).unwrap();
+        for win in [main, focused_child, dialog, menu] {
+            assert_eq!(x.owner(win.into()), Some(host));
+        }
+        assert!(x.own_dialog(host, dialog));
+        assert!(!x.own_dialog(INNER, dialog));
+        assert_eq!(x.popup_pid(menu.into()), Some(host));
+        assert_eq!(x.popup_info(menu.into()).unwrap().pid, Some(host));
+    }
+
     #[test]
     fn focus_restore_leaves_focus_on_a_dialog_the_app_opened() {
-        let mut server = Server(
-            Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("install xvfb to run focus tests"),
-        );
-        let mut number = String::new();
-        BufReader::new(server.0.stdout.take().unwrap())
-            .read_line(&mut number)
-            .unwrap();
-        let name = format!(":{}", number.trim());
-        let (conn, screen) = RustConnection::connect(Some(&name)).unwrap();
+        let server = Xvfb::start(Xvfb::TRUSTS_NET_WM_PID);
+        let name = &server.display;
+        let (conn, screen) = RustConnection::connect(Some(name)).unwrap();
         let root = conn.setup().roots[screen].root;
         let window = |pid, transient| {
             let win = conn.generate_id().unwrap();
@@ -962,7 +1011,7 @@ mod own_dialog_tests {
             .unwrap()
             .check()
             .unwrap();
-        let x = X::on(RustConnection::connect(Some(&name)).unwrap()).unwrap();
+        let x = X::on(RustConnection::connect(Some(name)).unwrap()).unwrap();
         assert!(x.own_dialog(4242, dialog));
         assert!(x.own_dialog(4242, typed));
         for win in [sibling, foreign, pidless] {
@@ -988,7 +1037,7 @@ mod own_dialog_tests {
         // SubstructureRedirect on the root, and the server releases a closed
         // client's selection when it gets to that disconnect, not when the
         // client drops it, so a second WM connection can get BadAccess.
-        let wm = std::sync::Arc::new(RustConnection::connect(Some(&name)).unwrap().0);
+        let wm = std::sync::Arc::new(RustConnection::connect(Some(name)).unwrap().0);
         wm.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),

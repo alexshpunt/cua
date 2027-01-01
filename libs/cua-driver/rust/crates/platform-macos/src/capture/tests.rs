@@ -395,6 +395,7 @@ fn shared_display_clean_refusal_falls_back_to_screencapturekit_with_remaining_de
         (SkipReason::Stale, AttemptOutcome::Skipped),
         (SkipReason::OffScreen, AttemptOutcome::Skipped),
         (SkipReason::OpenSavePanel, AttemptOutcome::Skipped),
+        (SkipReason::PanelCheckTimedOut, AttemptOutcome::Skipped),
         (SkipReason::HasParent, AttemptOutcome::Skipped),
         (SkipReason::InvalidFrame, AttemptOutcome::Skipped),
         (SkipReason::WorkerStalled, Stalled),
@@ -1958,4 +1959,14 @@ fn slow_sck_execution_preserves_skylight_reserve_and_succeeds_within_deadline() 
     .expect_err("direct slow SCK times out at reserve cutoff");
     assert_eq!(err.outcome, Timeout);
     assert_eq!(direct_clock.get(), deadline - SKYLIGHT_NEEDS);
+}
+
+#[test]
+fn a_panel_check_without_an_answer_does_not_ask_for_a_capture() {
+    assert_eq!(not_a_panel(Ok(false)), Ok(()));
+    assert!(matches!(
+        not_a_panel(Ok(true)),
+        Err(SizeUnknown::NeedsCapture(_))
+    ));
+    assert_eq!(not_a_panel(Err(GaveUp)), Err(SizeUnknown::NoAnswer));
 }

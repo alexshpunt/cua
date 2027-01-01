@@ -37,6 +37,7 @@ use super::{focus_state, FocusState};
 use cua_driver_core::desktop_state::{
     desktop, spawn_blocking, DesktopMode, DesktopState, Event, UndoWatch, Undone, Window,
 };
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How long a guarded target's listener hides the driver's own theft after an
@@ -51,6 +52,8 @@ const MENU_WAIT: Duration = Duration::from_millis(150);
 const MENU_POLL: Duration = Duration::from_millis(5);
 /// Late activations by the target still answer the action this long after it.
 const ACTIVATION_TAIL: Duration = Duration::from_millis(50);
+/// Number of recent activation notices retained for [`KeyFocus::saw_activation_since`].
+const RECENT_ACTIVATIONS_CAP: usize = 256;
 
 /// One window on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +72,14 @@ pub struct StackedWindow {
 pub struct WindowStack(pub Vec<StackedWindow>);
 
 impl WindowStack {
+    /// The topmost (frontmost) ordinary on-screen window ID of `pid`, if any.
+    pub fn top_ordinary_window(&self, pid: i32) -> Option<u32> {
+        self.0
+            .iter()
+            .find(|w| w.pid == pid && w.ordinary)
+            .map(|w| w.id)
+    }
+
     /// Whether an ordinary window of `target` sits above every one of `front`.
     pub fn raised(&self, target: i32, front: i32) -> bool {
         let top = |pid: i32| self.0.iter().position(|w| w.pid == pid && w.ordinary);
@@ -107,10 +118,23 @@ pub trait KeyFocusNative: Sync {
     fn key_window(&self, pid: i32) -> Option<u32>;
     /// Every window on screen, in every layer.
     fn stack(&self) -> WindowStack;
+    /// Whether an ordinary window of `target` sits above the topmost one of
+    /// `front`, optionally using `front_anchor` (the previously observed
+    /// topmost ordinary window ID of `front`) to issue a targeted above-window
+    /// query instead of enumerating the entire desktop. Updates `front_anchor`
+    /// when a live read resolves `front`'s topmost ordinary window.
+    fn raised_above(&self, target: i32, front: i32, front_anchor: &mut Option<u32>) -> bool {
+        let stack = self.stack();
+        *front_anchor = stack.top_ordinary_window(front);
+        stack.raised(target, front)
+    }
     fn menu_shown(&self, pid: i32) -> bool;
     /// The user clicked or changed a modifier on the real hardware just now,
     /// so an app switch may be theirs.
     fn user_switched(&self) -> bool;
+
+    /// Whether this prior app or window may be activated on handback.
+    fn can_restore(&self, pid: i32, window: Option<u32>) -> bool;
 
     /// Make `window` of `pid` frontmost and key.
     fn return_key(&self, pid: i32, window: u32) -> bool;
@@ -140,6 +164,10 @@ pub(super) struct Keys {
     /// End of the window in which listeners drop the driver's own theft.
     lookup_until: Option<Instant>,
     undone: Undone,
+    /// Monotonic sequence bumped on every [`KeyFocus::activated`] notice.
+    activation_seq: u64,
+    /// Bounded ring of recent `(activation_seq, pid)` notices (newest last).
+    recent_activations: VecDeque<(u64, i32)>,
 }
 
 /// Release the newest live theft older than `own`, trying [`ID_SLACK`] older
@@ -185,10 +213,45 @@ impl KeyFocus {
         self.with_keys(|keys| keys.undone)
     }
 
+    /// Ensure the native activation observer is installed and return the
+    /// current activation-notice cursor for [`Self::saw_activation_since`].
+    pub fn activation_cursor(self) -> u64 {
+        self.native.observe();
+        self.with_keys(|keys| keys.activation_seq)
+    }
+
+    /// Whether `pid` was observed activating strictly after `since_cursor`.
+    /// Returns `true` conservatively if more than [`RECENT_ACTIVATIONS_CAP`]
+    /// activation notices arrived since `since_cursor`.
+    pub fn saw_activation_since(self, pid: i32, since_cursor: u64) -> bool {
+        self.with_keys(|keys| {
+            if keys.activation_seq.wrapping_sub(since_cursor) > keys.recent_activations.len() as u64
+            {
+                return true;
+            }
+            keys.recent_activations
+                .iter()
+                .rev()
+                .take_while(|&&(seq, _)| seq != since_cursor)
+                .any(|&(_, activated_pid)| activated_pid == pid)
+        })
+    }
+
     /// Whether an ordinary window of `target` sits above the topmost one of
-    /// `front`.
+    /// `front`, returning `(raised, front_anchor)`.
+    #[cfg(test)]
     pub(super) fn raised(self, target: i32, front: i32) -> bool {
-        self.native.stack().raised(target, front)
+        self.raised_with_anchor(target, front, None).0
+    }
+
+    pub(super) fn raised_with_anchor(
+        self,
+        target: i32,
+        front: i32,
+        mut front_anchor: Option<u32>,
+    ) -> (bool, Option<u32>) {
+        let raised = self.native.raised_above(target, front, &mut front_anchor);
+        (raised, front_anchor)
     }
 
     /// Whether opening a menu in `window` of the background app `pid` would
@@ -229,8 +292,11 @@ impl KeyFocus {
         stack: Option<&WindowStack>,
     ) -> Option<OrderWatch> {
         self.protect_with_front_inner(target, known_front, |front| match stack {
-            Some(stack) => stack.raised(target, front),
-            None => self.raised(target, front),
+            Some(stack) => (
+                stack.raised(target, front),
+                stack.top_ordinary_window(front),
+            ),
+            None => self.raised_with_anchor(target, front, None),
         })
     }
 
@@ -243,14 +309,20 @@ impl KeyFocus {
         known_front: Option<Option<i32>>,
         stack: impl FnOnce() -> WindowStack,
     ) -> Option<OrderWatch> {
-        self.protect_with_front_inner(target, known_front, |front| stack().raised(target, front))
+        self.protect_with_front_inner(target, known_front, |front| {
+            let stack = stack();
+            (
+                stack.raised(target, front),
+                stack.top_ordinary_window(front),
+            )
+        })
     }
 
     fn protect_with_front_inner(
         self,
         target: i32,
         known_front: Option<Option<i32>>,
-        is_raised: impl FnOnce(i32) -> bool,
+        is_raised: impl FnOnce(i32) -> (bool, Option<u32>),
     ) -> Option<OrderWatch> {
         if DesktopMode::foreground() || !self.native.available() {
             return None;
@@ -391,8 +463,33 @@ impl KeyFocus {
         front: i32,
         known_front: Option<i32>,
     ) -> bool {
+        let mut anchor = None;
+        self.restore_raise_with_anchor(target, front, known_front, &mut anchor, None)
+    }
+
+    /// Like [`Self::restore_raise_with_front`], always checking live via
+    /// [`KeyFocusNative::raised_above`] anchored on `front_anchor` (so silent
+    /// stacking raises without native notifications are never missed) and
+    /// optionally recording only the `raised_above` scan duration in
+    /// `scan_duration`.
+    pub(super) fn restore_raise_with_anchor(
+        self,
+        target: i32,
+        front: i32,
+        known_front: Option<i32>,
+        front_anchor: &mut Option<u32>,
+        scan_duration: Option<&mut Duration>,
+    ) -> bool {
         let current = known_front.or_else(|| self.native.frontmost());
-        if current != Some(front) || !self.raised(target, front) {
+        if current != Some(front) {
+            return false;
+        }
+        let scan_started = Instant::now();
+        let is_raised = self.native.raised_above(target, front, front_anchor);
+        if let Some(slot) = scan_duration {
+            *slot = scan_started.elapsed();
+        }
+        if !is_raised || !self.native.can_restore(front, None) {
             return false;
         }
         let restored = self.native.raise(front) || self.native.activate(front, true);
@@ -443,6 +540,9 @@ impl KeyFocus {
         let started = Instant::now();
         // Front the exact window first: activating the app is only a request.
         let window = self.native.key_window(front);
+        if !self.native.can_restore(front, window) {
+            return (false, current);
+        }
         let restored = window.is_some_and(|window| self.native.return_key(front, window))
             && self.native.front_process() == Some(front);
         if !restored {
@@ -459,7 +559,17 @@ impl KeyFocus {
         (true, None)
     }
 
+    /// The shell reported that `pid` was activated. Returns the undo to run,
+    /// if a lease asks for one.
     pub fn activated(self, pid: i32) -> Option<impl Fn() + Send + Sync + 'static> {
+        self.with_keys(|keys| {
+            keys.activation_seq = keys.activation_seq.wrapping_add(1);
+            if keys.recent_activations.len() >= RECENT_ACTIVATIONS_CAP {
+                keys.recent_activations.pop_front();
+            }
+            keys.recent_activations
+                .push_back((keys.activation_seq, pid));
+        });
         self.desktop().publish(Event::Focus(Window {
             pid: pid as u32,
             id: 0,
@@ -467,7 +577,9 @@ impl KeyFocus {
         self.state().activation_changed(
             pid,
             move || self.native.user_switched(),
-            move || self.native.frontmost(),
+            move |prior| {
+                self.native.can_restore(prior, None) && self.native.frontmost() == Some(pid)
+            },
             move |prior| {
                 self.with_keys(|keys| keys.undone.activations += 1);
                 self.native.activate(prior, false);
@@ -611,8 +723,17 @@ pub struct FocusGuard {
 impl FocusGuard {
     /// The action is over; a late activation in answer to it is still undone.
     pub fn finish(self) {
-        if let Some(lease) = self.lease {
+        self.finish_with_anchor(None);
+    }
+
+    /// Like [`Self::finish`], seeding the finishing raise check's targeted
+    /// above-window anchor from the caller's validated snapshot when known.
+    pub fn finish_with_anchor(mut self, front_anchor: Option<u32>) {
+        if let Some(lease) = self.lease.take() {
             lease.expire_after(ACTIVATION_TAIL);
+        }
+        if let Some(watch) = self._key_focus.take() {
+            watch.finish_with_observed_front_and_anchor(None, front_anchor);
         }
     }
 
@@ -643,6 +764,7 @@ pub(super) mod tests {
         pub(in crate::focus) key: Option<i32>,
         pub(in crate::focus) stack: WindowStack,
         pub(in crate::focus) user_switched: bool,
+        unsafe_prior: Option<i32>,
         /// Whether fronting an exact window works.
         pub(in crate::focus) obeys: bool,
         menu: bool,
@@ -651,6 +773,7 @@ pub(super) mod tests {
         pub(in crate::focus) calls: Vec<String>,
         pub(in crate::focus) frontmost_calls: usize,
         pub(in crate::focus) front_process_calls: usize,
+        pub(in crate::focus) stack_calls: usize,
         key_holder_calls: usize,
     }
 
@@ -705,6 +828,7 @@ pub(super) mod tests {
                 key: Some(USER),
                 stack: stack(&[win(USER, true, 5), win(TARGET, true, 3)]),
                 user_switched: false,
+                unsafe_prior: None,
                 obeys: true,
                 menu: false,
                 thefts: Vec::new(),
@@ -712,6 +836,7 @@ pub(super) mod tests {
                 calls: Vec::new(),
                 frontmost_calls: 0,
                 front_process_calls: 0,
+                stack_calls: 0,
                 key_holder_calls: 0,
             }),
         }));
@@ -761,13 +886,18 @@ pub(super) mod tests {
             desk.stack.0.iter().find(|w| w.pid == pid).map(|w| w.id)
         }
         fn stack(&self) -> WindowStack {
-            self.desk().stack.clone()
+            let mut desk = self.desk();
+            desk.stack_calls += 1;
+            desk.stack.clone()
         }
         fn menu_shown(&self, _: i32) -> bool {
             self.desk().menu
         }
         fn user_switched(&self) -> bool {
             self.desk().user_switched
+        }
+        fn can_restore(&self, pid: i32, _: Option<u32>) -> bool {
+            self.desk().unsafe_prior != Some(pid)
         }
         fn return_key(&self, pid: i32, _: u32) -> bool {
             self.call(format!("return_key {pid}"));
@@ -885,6 +1015,28 @@ pub(super) mod tests {
         fake.desk().front = Some(TARGET);
         let unread = || panic!("the app in front needs no window order");
         assert!(!guard.menu_would_raise(TARGET, 3, unread));
+    }
+
+    #[test]
+    fn a_hud_is_never_reactivated_and_detached_callbacks_recheck_on_dispatch() {
+        let (fake, guard) = desk();
+        let undo = || UndoWatch::arm_on(|| guard.desktop());
+        let lease = guard.state().suppress(Some(TARGET), None, USER, undo());
+        guard.detach(Some(lease), Instant::now() + Duration::from_secs(30));
+        fake.desk().front = Some(TARGET);
+        let queued = guard.activated(TARGET).unwrap();
+        fake.desk().unsafe_prior = Some(USER);
+        queued();
+        assert!(!guard.revert(TARGET, USER, &undo()));
+        assert!(fake.desk().calls.is_empty());
+
+        fake.desk().unsafe_prior = None;
+        let queued = guard.activated(TARGET).unwrap();
+        guard.end_detached();
+        queued();
+        assert!(fake.desk().calls.is_empty());
+        assert!(guard.revert(TARGET, USER, &undo()));
+        assert_eq!(fake.desk().front, Some(USER));
     }
 
     #[test]
@@ -1187,5 +1339,29 @@ pub(super) mod tests {
         );
         focus_guard.finish_async().await;
         assert!(fake.called(&format!("raise {USER}")) >= 1);
+    }
+
+    #[test]
+    fn activation_cursor_tracks_target_pid_and_fails_closed_on_overflow() {
+        let (_fake, guard) = desk();
+        let c0 = guard.activation_cursor();
+        assert!(!guard.saw_activation_since(TARGET, c0));
+
+        // Unrelated PID does not trigger target activation.
+        guard.activated(USER);
+        assert!(!guard.saw_activation_since(TARGET, c0));
+        assert!(guard.saw_activation_since(USER, c0));
+
+        // Target PID activation is visible against earlier cursors, not newer ones.
+        guard.activated(TARGET);
+        assert!(guard.saw_activation_since(TARGET, c0));
+        let c1 = guard.activation_cursor();
+        assert!(!guard.saw_activation_since(TARGET, c1));
+
+        // Overflowing the bounded ring fails closed (`true`) for stale cursors.
+        for _ in 0..=RECENT_ACTIVATIONS_CAP {
+            guard.activated(USER);
+        }
+        assert!(guard.saw_activation_since(TARGET, c1));
     }
 }

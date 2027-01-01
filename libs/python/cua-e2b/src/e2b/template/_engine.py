@@ -21,6 +21,8 @@ forks:
   cua-spacesd), not OCI root filesystems;
 - a relative `WORKDIR` or `COPY` destination is below the current `WORKDIR`,
   as in Docker;
+- `$VAR` in a `WORKDIR`, a `USER`, or the destination or owner of a `COPY` is
+  the value of the `ENV` steps before it, as in Docker;
 - `COPY` archives are made by the same code as e2b's (`tar_file_stream`),
   "uploaded" to this module, and unpacked in the VM with Docker's rules
   (a directory source copies its contents; several sources, a destination
@@ -57,7 +59,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
-from e2b._backend import get_backend, vm_size
+from e2b._backend import GIVEN_ENV, get_backend, vm_size
 from e2b.exceptions import BuildException, FileUploadException, TemplateException
 from e2b.template.logger import LogEntry
 from e2b.template.types import (
@@ -560,10 +562,11 @@ async def _copy_step(
     user: Optional[str],
     log,
     cwd: Optional[str] = None,
+    envs: Optional[Dict[str, str]] = None,
 ) -> None:
     args = step["args"]
-    src, dest = args[0], args[1]
-    owner = (args[2] if len(args) > 2 and args[2] else None) or user
+    src, dest = args[0], await _evaluate_env(sb, args[1], envs or {})
+    owner = await _evaluate_env(sb, args[2] if len(args) > 2 else "", envs or {}) or user
     mode = int(args[3], 8) if len(args) > 3 and args[3] else None
     data = files.get(step.get("filesHash") or "")
     if data is None:
@@ -612,9 +615,9 @@ async def _copy_step(
 
 
 async def _evaluate_env(sb, value: str, envs: Dict[str, str]) -> str:
-    """An ENV value with its `$VAR` references replaced from the guest's root
-    environment and the ENV steps before it, as e2b's build service does.
-    Nothing in it is run as a command."""
+    """An ENV value, or the path or user of another step, with its `$VAR`
+    references replaced from the guest's root environment and the ENV steps
+    before it, as e2b's build service does. Nothing in it is run as a command."""
     if "$" not in value:
         return value
     quoted = value
@@ -622,6 +625,15 @@ async def _evaluate_env(sb, value: str, envs: Dict[str, str]) -> str:
         quoted = quoted.replace(special, "\\" + special)
     out = await sb.commands.run(f'printf %s "{quoted}"', user="root", envs=envs, timeout=60)
     return out.stdout
+
+
+def _env_rule(name: str, value: str, always: bool) -> str:
+    """The line of the profile that sets an ENV value, unless the command was
+    given another one (`always`: then too)."""
+    rule = f"export {name}={shlex.quote(value)}"
+    if not always:
+        rule = f'case " ${GIVEN_ENV} " in *" {name} "*) ;; *) {rule} ;; esac'
+    return rule + "\n"
 
 
 async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
@@ -654,8 +666,18 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
         envs: Dict[str, str] = {}
         cwd: Optional[str] = None
         user: Optional[str] = None
+        always = False
         if spec.get("fromTemplate") is None:  # else the ENV and WORKDIR of the parent stay
             await sb.commands.run(f"sudo rm -f {PROFILE}", timeout=60)
+        else:
+            # A parent built before GIVEN_ENV always exports its values, so those of
+            # this template have to follow them every time, until it is built again.
+            old = await sb.commands.run(
+                f"if grep -q '^export ' {PROFILE} 2>/dev/null && "
+                f"! grep -q {GIVEN_ENV} {PROFILE}; then echo old; fi",
+                timeout=60,
+            )
+            always = old.stdout.strip() == "old"
         for i, step in enumerate(steps, 1):
             kind = InstructionType(step["type"])
             args = step["args"]
@@ -667,16 +689,16 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         k: await _evaluate_env(sb, v, envs) for k, v in zip(args[0::2], args[1::2])
                     }
                     envs.update(pairs)
-                    lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in pairs.items())
+                    lines = "".join(_env_rule(k, v, always) for k, v in pairs.items())
                     await sb.commands.run(
                         f"printf %s {shlex.quote(lines)} | sudo tee -a {PROFILE} >/dev/null",
                         timeout=60,
                     )
                 elif kind == InstructionType.WORKDIR:
-                    cwd = await _guest_path(sb, args[0], cwd, user)
+                    cwd = await _guest_path(sb, await _evaluate_env(sb, args[0], envs), cwd, user)
                     await sb.commands.run(f"sudo mkdir -p {shlex.quote(cwd)}", timeout=60)
                 elif kind == InstructionType.USER:
-                    user = args[0]
+                    user = await _evaluate_env(sb, args[0], envs)
                 elif kind == InstructionType.RUN:
                     await sb.commands.run(
                         args[0],
@@ -688,7 +710,7 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         on_stderr=lambda o: log("info", o),
                     )
                 elif kind == InstructionType.COPY:
-                    await _copy_step(sb, step, build.files, user, log, cwd)
+                    await _copy_step(sb, step, build.files, user, log, cwd, envs)
             except _StepFailed:
                 raise
             except Exception as e:  # noqa: BLE001

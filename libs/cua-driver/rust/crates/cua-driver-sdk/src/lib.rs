@@ -708,6 +708,8 @@ struct CaptureFilter {
     exclude_pids: Vec<u32>,
     #[uniffi(default = [])]
     include_window_ids: Vec<u64>,
+    #[uniffi(default = false)]
+    include_menu_bar: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -728,7 +730,7 @@ fn filtered_arguments<T: ToolInput>(input: T, filter: CaptureFilter) -> Result<V
     input.validate().map_err(invalid)?;
     filter.validate().map_err(|e| invalid(e.to_string()))?;
     let mut arguments = serde_json::to_value(input).map_err(|e| invalid(e.to_string()))?;
-    if !filter.is_empty() {
+    if filter != CaptureFilter::default() {
         arguments["capture_filter"] =
             serde_json::to_value(filter).map_err(|e| invalid(e.to_string()))?;
     }
@@ -920,12 +922,11 @@ macro_rules! define_native_window_methods {
                 if input.tree_format.is_none() && input.full_output.is_none() {
                     input.full_output = Some(true);
                 }
-                self.invoke(
-                    GetWindowStateInput::TOOL_NAME,
-                    filtered_arguments(input, filter)?,
+                let arguments = filtered_arguments(input, filter)?;
+                window_state_output(
+                    self.invoke_raw(GetWindowStateInput::TOOL_NAME, arguments)
+                        .await?,
                 )
-                .await?
-                .window_state_success()
             }
 
             pub async fn list_apps(
@@ -957,9 +958,11 @@ macro_rules! define_native_window_methods {
                 if input.tree_format.is_none() && input.full_output.is_none() {
                     input.full_output = Some(true);
                 }
-                self.invoke_typed(GetWindowStateInput::TOOL_NAME, input)
-                    .await?
-                    .window_state_success()
+                let arguments = typed_arguments(GetWindowStateInput::TOOL_NAME, input)?;
+                window_state_output(
+                    self.invoke_raw(GetWindowStateInput::TOOL_NAME, arguments)
+                        .await?,
+                )
             }
 
             pub async fn click(&self, input: ClickInput) -> Result<ActionResult, DriverError> {
@@ -1824,29 +1827,31 @@ impl CuaDriverSession {
         name: &str,
         input: T,
     ) -> Result<ToolResult, DriverError> {
-        input
-            .validate()
-            .map_err(|reason| DriverError::InvalidArguments {
-                tool: name.into(),
-                reason,
-            })?;
-        let arguments =
-            serde_json::to_value(input).map_err(|error| DriverError::InvalidArguments {
-                tool: name.into(),
-                reason: error.to_string(),
-            })?;
-        self.invoke(name, arguments).await
+        self.invoke(name, typed_arguments(name, input)?).await
+    }
+
+    /// The reply [`Self::call_tool`] returns, as the JSON value a protocol
+    /// adapter forwards. See [`CuaDriver::call_tool_json_on_transport`].
+    #[doc(hidden)]
+    pub async fn call_tool_json(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
+        let raw = self.invoke_raw(name, arguments).await?;
+        validate_result(name, &raw)?;
+        Ok(raw)
     }
 
     async fn invoke(&self, name: &str, arguments: Value) -> Result<ToolResult, DriverError> {
+        normalize_result(name, self.invoke_raw(name, arguments).await?)
+    }
+
+    async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
                 tool: name.into(),
                 reason: "arguments must be a JSON object".into(),
             });
         }
-        let raw = match &self.backend {
-            SessionBackend::Embedded(runtime) => runtime.invoke(name, arguments).await?,
+        match &self.backend {
+            SessionBackend::Embedded(runtime) => runtime.invoke(name, arguments).await,
             SessionBackend::PrivateWorker {
                 client,
                 session_handle,
@@ -1857,17 +1862,16 @@ impl CuaDriverSession {
                 }
                 client
                     .invoke(name, arguments, Some(session_handle.clone()))
-                    .await?
+                    .await
             }
             SessionBackend::Service { client, closed } => {
                 if closed.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(DriverError::Shutdown);
                 }
-                client.invoke(name, arguments).await?
+                client.invoke(name, arguments).await
             }
-            SessionBackend::Remote(session) => session.invoke(name, arguments).await?,
-        };
-        normalize_result(name, raw)
+            SessionBackend::Remote(session) => session.invoke(name, arguments).await,
+        }
     }
 }
 
@@ -1876,20 +1880,38 @@ impl CuaDriver {
     /// caller-supplied reserved arguments before passing its own transport
     /// evidence. Public SDK callers must use [`Self::call_tool`].
     #[doc(hidden)]
-    pub async fn call_tool_from_trusted_adapter(
+    pub async fn call_tool_on_transport(
         &self,
         name: &str,
         arguments: Value,
+        owner: Option<&str>,
     ) -> Result<ToolResult, DriverError> {
-        self.call_tool_on_transport(name, arguments, None).await
+        let raw = self.invoke_raw_on_transport(name, arguments, owner).await?;
+        normalize_result(name, raw)
     }
+
+    /// [`Self::call_tool_on_transport`] for an adapter that forwards the reply
+    /// as JSON. It passes the same checks, but the images and the envelope
+    /// are not copied into a [`ToolResult`], whose `raw_json` the adapter
+    /// would only parse again.
     #[doc(hidden)]
-    pub async fn call_tool_on_transport(
+    pub async fn call_tool_json_on_transport(
+        &self,
+        name: &str,
+        arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<Value, DriverError> {
+        let raw = self.invoke_raw_on_transport(name, arguments, owner).await?;
+        validate_result(name, &raw)?;
+        Ok(raw)
+    }
+
+    async fn invoke_raw_on_transport(
         &self,
         name: &str,
         mut arguments: Value,
         owner: Option<&str>,
-    ) -> Result<ToolResult, DriverError> {
+    ) -> Result<Value, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
                 tool: name.into(),
@@ -1897,10 +1919,7 @@ impl CuaDriver {
             });
         }
         if let DriverBackend::Embedded(runtime) = &self.backend {
-            let raw = runtime
-                .invoke_trusted(name, arguments, owner, false)
-                .await?;
-            return normalize_result(name, raw);
+            return runtime.invoke_trusted(name, arguments, owner, false).await;
         }
 
         // Trust evidence is local to the adapter/runtime boundary. A private
@@ -1910,7 +1929,7 @@ impl CuaDriver {
         if !matches!(&self.backend, DriverBackend::PrivateWorker(_)) {
             cua_driver_core::tool_args::sanitize_reserved_args(&mut arguments);
         }
-        self.invoke(name, arguments).await
+        self.invoke_raw(name, arguments).await
     }
 
     /// Read a raw, display-only frame through the same admission and publication
@@ -2004,31 +2023,24 @@ impl CuaDriver {
         name: &str,
         input: T,
     ) -> Result<ToolResult, DriverError> {
-        input
-            .validate()
-            .map_err(|reason| DriverError::InvalidArguments {
-                tool: name.into(),
-                reason,
-            })?;
-        let arguments =
-            serde_json::to_value(input).map_err(|error| DriverError::InvalidArguments {
-                tool: name.into(),
-                reason: error.to_string(),
-            })?;
-        self.invoke(name, arguments).await
+        self.invoke(name, typed_arguments(name, input)?).await
     }
 
     async fn invoke(&self, name: &str, arguments: Value) -> Result<ToolResult, DriverError> {
+        normalize_result(name, self.invoke_raw(name, arguments).await?)
+    }
+
+    async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
                 tool: name.into(),
                 reason: "arguments must be a JSON object".into(),
             });
         }
-        let raw = match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.invoke(name, arguments).await?,
-            DriverBackend::PrivateWorker(worker) => worker.invoke(name, arguments, None).await?,
-            DriverBackend::Remote(remote) => remote.invoke(name, arguments).await?,
+        match &self.backend {
+            DriverBackend::Embedded(runtime) => runtime.invoke(name, arguments).await,
+            DriverBackend::PrivateWorker(worker) => worker.invoke(name, arguments, None).await,
+            DriverBackend::Remote(remote) => remote.invoke(name, arguments).await,
             DriverBackend::Daemon(daemon) => {
                 daemon.compatible_metadata().await?;
                 let socket_path = daemon.socket_path.clone();
@@ -2067,10 +2079,9 @@ impl CuaDriver {
                 }
                 response.result.ok_or_else(|| DriverError::Protocol {
                     reason: format!("{name} response omitted result"),
-                })?
+                })
             }
-        };
-        normalize_result(name, raw)
+        }
     }
 }
 
@@ -2093,17 +2104,7 @@ impl ToolResult {
 
     fn typed_success<T: ToolOutput>(self, tool: &str) -> Result<T, DriverError> {
         self.ensure_success(tool)?;
-        let structured = self.structured_json.ok_or_else(|| DriverError::Protocol {
-            reason: format!("{tool} response omitted structuredContent"),
-        })?;
-        let output: T =
-            serde_json::from_str(&structured).map_err(|error| DriverError::Protocol {
-                reason: format!("{tool} returned an invalid typed result: {error}"),
-            })?;
-        output.validate().map_err(|reason| DriverError::Protocol {
-            reason: format!("{tool} returned an invalid typed result: {reason}"),
-        })?;
-        Ok(output)
+        typed_output(tool, self.structured_json)
     }
 
     fn refusal_message(&self) -> String {
@@ -2119,70 +2120,92 @@ impl ToolResult {
             })
             .unwrap_or_else(|| self.text.clone())
     }
+}
 
-    fn window_state_success(mut self) -> Result<WindowStateOutput, DriverError> {
-        if !self.is_error {
-            // Normalization preserves open-ended results; this typed boundary must
-            // not silently discard a malformed image part from a snapshot.
-            let raw: Value =
-                serde_json::from_str(&self.raw_json).map_err(|error| DriverError::Protocol {
-                    reason: format!("get_window_state returned an invalid envelope: {error}"),
-                })?;
-            if let Some(content) = raw.get("content") {
-                let content = content.as_array().ok_or_else(|| DriverError::Protocol {
-                    reason: "get_window_state content must be an array".into(),
-                })?;
-                for part in content {
-                    if part.get("type").and_then(Value::as_str) == Some("image") {
-                        let valid = part
-                            .get("mimeType")
-                            .and_then(Value::as_str)
-                            .is_some_and(|mime| mime.starts_with("image/") && mime.len() > 6)
-                            && part
-                                .get("data")
-                                .and_then(Value::as_str)
-                                .is_some_and(|data| !data.is_empty());
-                        if !valid {
-                            return Err(DriverError::Protocol {
-                                reason: "get_window_state returned a malformed image part".into(),
-                            });
-                        }
-                    }
-                }
+fn typed_output<T: ToolOutput>(tool: &str, structured: Option<String>) -> Result<T, DriverError> {
+    let structured = structured.ok_or_else(|| DriverError::Protocol {
+        reason: format!("{tool} response omitted structuredContent"),
+    })?;
+    let output: T = serde_json::from_str(&structured).map_err(|error| DriverError::Protocol {
+        reason: format!("{tool} returned an invalid typed result: {error}"),
+    })?;
+    output.validate().map_err(|reason| DriverError::Protocol {
+        reason: format!("{tool} returned an invalid typed result: {reason}"),
+    })?;
+    Ok(output)
+}
+
+/// The typed snapshot of one raw reply.
+///
+/// A reply can carry megabytes of base64, so the images are moved out of it.
+/// A [`ToolResult`] would copy them, and write them again into its `raw_json`.
+fn window_state_output(mut raw: Value) -> Result<WindowStateOutput, DriverError> {
+    let tool = GetWindowStateInput::TOOL_NAME;
+    let protocol = |reason: String| DriverError::Protocol { reason };
+    validate_result(tool, &raw)?;
+    if is_error_result(&raw) {
+        return normalize_result(tool, raw)?.typed_success(tool);
+    }
+    // Normalization preserves open-ended results; this typed boundary must
+    // not silently discard a malformed image part from a snapshot.
+    let mut images = Vec::new();
+    if let Some(content) = raw.get_mut("content") {
+        let content = content
+            .as_array_mut()
+            .ok_or_else(|| protocol("get_window_state content must be an array".into()))?;
+        for part in content {
+            if part.get("type").and_then(Value::as_str) != Some("image") {
+                continue;
             }
-            if !self.images.is_empty() {
-                let metadata = &raw["structuredContent"];
-                for dimension in ["screenshot_width", "screenshot_height"] {
-                    if !metadata[dimension].as_u64().is_some_and(|value| value > 0) {
-                        return Err(DriverError::Protocol {
-                            reason: format!("get_window_state image omitted valid {dimension}"),
-                        });
-                    }
+            match (part["mimeType"].take(), part["data"].take()) {
+                (Value::String(mime_type), Value::String(data_base64))
+                    if mime_type.starts_with("image/")
+                        && mime_type.len() > 6
+                        && !data_base64.is_empty() =>
+                {
+                    images.push(SnapshotImage {
+                        mime_type,
+                        data_base64,
+                    });
                 }
-                if let Some(mime) = metadata["screenshot_mime_type"].as_str() {
-                    if self.images.iter().any(|image| image.mime_type != mime) {
-                        return Err(DriverError::Protocol {
-                            reason: "get_window_state image MIME type disagrees with metadata"
-                                .into(),
-                        });
-                    }
+                _ => {
+                    return Err(protocol(
+                        "get_window_state returned a malformed image part".into(),
+                    ))
                 }
             }
         }
-        let images = std::mem::take(&mut self.images);
-        let mut output: WindowStateOutput = self.typed_success(GetWindowStateInput::TOOL_NAME)?;
-        output.images = images
-            .into_iter()
-            .map(|image| SnapshotImage {
-                mime_type: image.mime_type,
-                data_base64: image.data_base64,
-            })
-            .collect();
-        output.validate().map_err(|reason| DriverError::Protocol {
-            reason: format!("get_window_state returned an invalid typed result: {reason}"),
-        })?;
-        Ok(output)
     }
+    let metadata = &raw["structuredContent"];
+    if !images.is_empty() {
+        for dimension in ["screenshot_width", "screenshot_height"] {
+            if !metadata[dimension].as_u64().is_some_and(|value| value > 0) {
+                return Err(protocol(format!(
+                    "get_window_state image omitted valid {dimension}"
+                )));
+            }
+        }
+        if let Some(mime) = metadata["screenshot_mime_type"].as_str() {
+            if images.iter().any(|image| image.mime_type != mime) {
+                return Err(protocol(
+                    "get_window_state image MIME type disagrees with metadata".into(),
+                ));
+            }
+        }
+    }
+    let structured = metadata.is_object().then(|| metadata.to_string());
+    let mut output: WindowStateOutput = typed_output(tool, structured)?;
+    output.images = images;
+    Ok(output)
+}
+
+fn typed_arguments<T: ToolInput>(tool: &str, input: T) -> Result<Value, DriverError> {
+    let invalid = |reason| DriverError::InvalidArguments {
+        tool: tool.into(),
+        reason,
+    };
+    input.validate().map_err(invalid)?;
+    serde_json::to_value(input).map_err(|error| invalid(error.to_string()))
 }
 
 fn parse_arguments(tool: &str, arguments_json: &str) -> Result<Value, DriverError> {
@@ -2200,13 +2223,45 @@ fn parse_arguments(tool: &str, arguments_json: &str) -> Result<Value, DriverErro
     Ok(value)
 }
 
-fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
+/// The checks every tool result passes before it leaves the SDK: it is an
+/// object, and a successful action carries a valid [`ActionResult`], which is
+/// returned.
+fn validate_result(tool: &str, raw: &Value) -> Result<Option<ActionResult>, DriverError> {
     let object = raw.as_object().ok_or_else(|| DriverError::Protocol {
         reason: "tool result must be a JSON object".into(),
     })?;
+    if is_error_result(raw) || !cua_driver_core::action_record::is_action_tool(tool) {
+        return Ok(None);
+    }
+    let structured = object
+        .get("structuredContent")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| DriverError::Protocol {
+            reason: format!("{tool} response omitted ActionResult"),
+        })?;
+    let action = serde_json::from_value::<ActionResult>(structured.clone()).map_err(|error| {
+        DriverError::Protocol {
+            reason: format!("{tool} returned an invalid ActionResult: {error}"),
+        }
+    })?;
+    action
+        .validate_invariants()
+        .map_err(|error| DriverError::Protocol {
+            reason: format!("{tool} returned an invalid ActionResult: {error}"),
+        })?;
+    Ok(Some(action))
+}
+
+fn is_error_result(raw: &Value) -> bool {
+    raw.get("isError").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
+    let action = validate_result(tool, &raw)?;
+    let is_error = is_error_result(&raw);
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
-    if let Some(content) = object.get("content").and_then(Value::as_array) {
+    if let Some(content) = raw.get("content").and_then(Value::as_array) {
         for item in content.iter().filter_map(Value::as_object) {
             match item.get("type").and_then(Value::as_str) {
                 Some("text") => {
@@ -2230,7 +2285,7 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
         }
     }
 
-    let structured = object
+    let structured = raw
         .get("structuredContent")
         .filter(|value| value.is_object());
     let error_code = structured.and_then(|value| {
@@ -2240,29 +2295,6 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
             .or_else(|| value.get("refusal")?.get("code")?.as_str())
             .map(str::to_owned)
     });
-    let is_error = object
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let action = if !is_error && cua_driver_core::action_record::is_action_tool(tool) {
-        let structured = structured.ok_or_else(|| DriverError::Protocol {
-            reason: format!("{tool} response omitted ActionResult"),
-        })?;
-        let action =
-            serde_json::from_value::<ActionResult>(structured.clone()).map_err(|error| {
-                DriverError::Protocol {
-                    reason: format!("{tool} returned an invalid ActionResult: {error}"),
-                }
-            })?;
-        action
-            .validate_invariants()
-            .map_err(|error| DriverError::Protocol {
-                reason: format!("{tool} returned an invalid ActionResult: {error}"),
-            })?;
-        Some(action)
-    } else {
-        None
-    };
     let degraded = structured
         .and_then(|value| value.get("degraded"))
         .and_then(Value::as_bool)
@@ -2470,19 +2502,21 @@ mod tests {
                 .await
                 .unwrap();
             let trusted_screen = driver
-                .call_tool_from_trusted_adapter(
+                .call_tool_on_transport(
                     "get_desktop_state",
                     serde_json::json!({"session": "dpi-embedded-abi","metadata_only":"display"}),
+                    None,
                 )
                 .await
                 .unwrap();
             let trusted_desktop = driver
-                .call_tool_from_trusted_adapter(
+                .call_tool_on_transport(
                     "get_desktop_state",
                     serde_json::json!({
                         "session": "dpi-embedded-abi",
                         "screenshot_out_file": trusted_output.to_string_lossy().into_owned()
                     }),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -2594,6 +2628,31 @@ mod tests {
         fn on_activity(&self, event: DriverActivityEvent) {
             self.events.lock().unwrap().push(event);
         }
+    }
+
+    #[test]
+    fn a_menu_bar_request_is_sent_only_when_it_is_made() {
+        let sent = |filter| filtered_arguments(GetDesktopStateInput::default(), filter).unwrap();
+        assert!(sent(CaptureFilter::default())
+            .get("capture_filter")
+            .is_none());
+        let exclude = CaptureFilter {
+            exclude_pids: vec![7],
+            ..Default::default()
+        };
+        assert_eq!(
+            sent(exclude)["capture_filter"],
+            serde_json::json!({"exclude_pids": [7]})
+        );
+        // A session policy in the runtime can turn this into a filtered capture.
+        let menu_bar = CaptureFilter {
+            include_menu_bar: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            sent(menu_bar)["capture_filter"],
+            serde_json::json!({"include_menu_bar": true})
+        );
     }
 
     #[tokio::test]
@@ -2754,7 +2813,7 @@ mod tests {
         let action_driver = driver.clone();
         let action = tokio::spawn(async move {
             action_driver
-                .call_tool_from_trusted_adapter("health_report", serde_json::json!({}))
+                .call_tool_on_transport("health_report", serde_json::json!({}), None)
                 .await
         });
         tokio::time::timeout(

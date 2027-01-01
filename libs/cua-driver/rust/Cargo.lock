@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.36.29"
+version = "0.36.34"
 dependencies = [
  "base64",
  "chrono",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-bindgen"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "cbindgen",
  "uniffi",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "schemars",
  "serde",
@@ -1004,12 +1004,13 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64",
  "cua-driver-contract",
+ "fdeflate",
  "futures-util",
  "icu_normalizer",
  "image",
@@ -1037,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-e2e"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "base64",
  "core-foundation",
@@ -1066,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-live"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1094,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "async-trait",
  "core-foundation",
@@ -1118,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-testkit"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -1139,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-uia"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "anyhow",
  "cua-driver-core",
@@ -1154,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.36.29"
+version = "0.36.34"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1162,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "cua-perception"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64",
  "image",
@@ -1177,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.36.29"
+version = "0.36.34"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1189,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
@@ -2899,7 +2900,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2948,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2981,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.90.0"
+version = "0.91.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3618,6 +3619,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

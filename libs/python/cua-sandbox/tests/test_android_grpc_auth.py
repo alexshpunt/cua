@@ -756,6 +756,66 @@ async def test_a_truncated_apk_is_not_cached(monkeypatch, tmp_path):
     assert list((tmp_path / "cua-sandbox" / "apk-cache").iterdir()) == []
 
 
+@pytest.fixture
+def apk_host(monkeypatch, tmp_path):
+    """Serves an APK at every https URL, to an ``adb`` that installs like the real
+    one: it refuses a file whose name does not end in .apk or .apex."""
+    installed = []
+
+    class Server(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            headers = email.message_from_string("Content-Length: 3\n\n")
+            response = urllib.response.addinfourl(io.BytesIO(b"apk"), headers, req.full_url, 200)
+            response.msg = "OK"
+            return response
+
+    def adb(cmd, **_):
+        file = Path(cmd[-1])
+        if not file.name.lower().endswith((".apk", ".apex")):
+            error = f"adb: filename doesn't end .apk or .apex: {file}"
+            return subprocess.CompletedProcess(cmd, 1, "", error)
+        installed.append((file, file.read_bytes()))
+        return subprocess.CompletedProcess(cmd, 0, "Success", "")
+
+    real_build_opener = urllib.request.build_opener
+    monkeypatch.setattr(
+        android.urllib.request, "build_opener", lambda *h: real_build_opener(Server, *h)
+    )
+    monkeypatch.setattr(android.subprocess, "run", adb)
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    return installed
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/app.apk",
+        "https://example.com/app.APK?v=1",
+        "https://example.com/app.apk?expires=1&sig=abc/s3cret",
+        "https://example.com/app.apk#notes/s3cret",
+        "https://example.com/app/latest/download",
+        "https://example.com/download?file=app.apk",
+        "https://example.com/download/",
+        "https://example.com",
+        f"https://example.com/{'a' * 300}.apk",
+    ],
+)
+async def test_an_apk_from_any_url_installs(apk_host, caplog, url):
+    caplog.set_level("DEBUG")
+    runtime = android.AndroidEmulatorRuntime(adb_port=5555)
+    await runtime._apply_layers(Image.android().apk_install(url), "adb", {})
+    [(file, content)] = apk_host
+    assert content == b"apk"
+    assert "s3cret" not in file.name and "s3cret" not in caplog.text
+
+
+async def test_apks_that_differ_only_in_the_query_are_not_mixed_up(apk_host):
+    urls = [f"https://example.com/download?file={name}.apk" for name in ("a", "b")]
+    runtime = android.AndroidEmulatorRuntime(adb_port=5555)
+    await runtime._apply_layers(Image.android().apk_install(*urls), "adb", {})
+    assert len({file for file, _ in apk_host}) == 2
+
+
 # -- a slow or noisy emulator --------------------------------------------------
 
 
@@ -898,3 +958,50 @@ async def test_a_tap_always_lifts_the_finger(outcome):
             await tap
     await asyncio.wait_for(lifted.wait(), 5)
     assert pressures == [1, 0]
+
+
+# -- console ports -----------------------------------------------------------
+
+
+@pytest.fixture
+def emulators(host, running_dir, monkeypatch) -> dict[str, str]:
+    """Emulators that run side by side. As in reality, the second one on a console
+    port never serves it, and does not exit at once. Maps each AVD to its port."""
+    serving: dict[str, str] = {}
+    monkeypatch.setattr(discovery, "_pid_alive", lambda pid: True)
+
+    def popen(argv, **kwargs):
+        name, port = (argv[argv.index(option) + 1] for option in ("-avd", "-port"))
+        if port not in serving.values():
+            serving[name] = port
+            number = len(serving)
+            advertise(running_dir, pid=number, serial=port, port=8600 + number)
+        return FakeProc()
+
+    monkeypatch.setattr(android.subprocess, "Popen", popen)
+    return serving
+
+
+async def test_sandboxes_started_together_get_a_device_each(emulators):
+    names = ["one", "two", "three"]
+    infos = await asyncio.gather(
+        *(android.AndroidEmulatorRuntime().start(Image.android(), name) for name in names)
+    )
+    assert len({info.grpc_port for info in infos}) == 3
+    assert {info.name: str(info.api_port - 1) for info in infos} == emulators
+
+
+async def test_a_console_port_is_refused_while_another_start_has_it(emulators):
+    results = await asyncio.gather(start_box("one"), start_box("two"), return_exceptions=True)
+    assert results[0].name == "one"
+    assert isinstance(results[1], RuntimeError) and "emulator-5554" in str(results[1])
+    assert emulators == {"one": "5554"}
+
+
+async def test_a_failed_start_gives_its_console_port_back(host):
+    host["advert"] = {"port": 9000}
+    with pytest.raises(RuntimeError, match="not 9001"):
+        await android.AndroidEmulatorRuntime(adb_port=5555, grpc_port=9001).start(
+            Image.android(), "box"
+        )
+    assert (await start_box("other")).api_port == 5555

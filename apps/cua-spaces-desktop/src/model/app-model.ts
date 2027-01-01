@@ -990,30 +990,31 @@ export class AppModel {
   /**
    * Delete (after the page's confirmation): the row shows Deleting at once,
    * and goes when the SDK's delete returns; a failure restores it with the
-   * banner. `removeOnly` forgets the Space and keeps it running.
+   * banner. `removeOnly` forgets the Space and keeps it running. Resolves
+   * once it is gone and rejects with why it is not.
    */
-  delete(space: AppSpace, removeOnly = false): void {
+  async delete(space: AppSpace, removeOnly = false): Promise<void> {
     // A failed create is only removed from the list.
     if (this.native.appCreatesIsPending(space.id)) {
       this.sendCreate(new this.native.AppCreateAction.Dismiss({ id: space.id }));
       return;
     }
-    if (this.isDeleting(space.id)) return;
+    if (this.isDeleting(space.id)) throw new Error(`${space.name} is already going.`);
     this.recordFeature("space_delete");
     const detail = this.native.appSpaceDetail(space);
     this.sendCreate(new this.native.AppCreateAction.DeleteStart({ id: space.id, now: AppModel.nowMs() }));
     this.usage.delete(space.id);
     this.thumbnails.remove(space.id);
-    void (async () => {
-      try {
-        await this.backend.remove(space.id, removeOnly || detail.removeOnly);
-        this.sendCreate(new this.native.AppCreateAction.DeleteDone({ id: space.id }));
-        await this.refresh(true);
-      } catch (error) {
-        this.sendCreate(new this.native.AppCreateAction.DeleteFail({ id: space.id }));
-        this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
-      }
-    })();
+    try {
+      await this.backend.remove(space.id, removeOnly || detail.removeOnly);
+    } catch (error) {
+      this.sendCreate(new this.native.AppCreateAction.DeleteFail({ id: space.id }));
+      this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
+      throw error;
+    }
+    this.sendCreate(new this.native.AppCreateAction.DeleteDone({ id: space.id }));
+    // It is gone, whether or not the list can be read now: the poll reads it again.
+    await this.refresh(true).catch((error) => console.warn(`[cua-spaces] the list after a delete: ${words(error)}`));
   }
 
   /**
@@ -1094,7 +1095,50 @@ export class AppModel {
 
   // MARK: Settings and banners
 
+  /**
+   * The experiments the daemon enforces (CI runners, Public TCP shares, Phone
+   * app) as the cua home keeps them: `cua experiments enable|disable` changes
+   * them there while the app runs.
+   */
+  refreshDaemonExperiments(): void {
+    const kept = this.native.appSettingsLoad(this.settingsPath).experiments;
+    const now = this.settings.experiments;
+    if (kept.ciRunners === now.ciRunners && kept.tcpShares === now.tcpShares && kept.mobile === now.mobile) return;
+    this.settings = { ...this.settings, experiments: { ...now, ciRunners: kept.ciRunners, tcpShares: kept.tcpShares, mobile: kept.mobile } };
+  }
+
+  /**
+   * A change the person just made in the app. It counts only once it is saved:
+   * a save that fails leaves every setting as it was and throws, so the page
+   * never shows a choice that the daemon ignores or the next launch forgets.
+   */
+  changeSettings(change: (now: AppSettings) => AppSettings): void {
+    this.refreshDaemonExperiments();
+    const before = this.settings;
+    const next = change(before);
+    try {
+      this.native.appSettingsSave(this.settingsPath, next);
+      this.settings = next;
+    } catch (error) {
+      try {
+        // The settings file is written before the experiments' switches: it may hold the change already.
+        this.native.appSettingsSave(this.settingsPath, before);
+      } catch {
+        // The first failure is the one to tell.
+      }
+      console.warn(`[cua-spaces] could not save ${this.settingsPath}: ${words(error)}`);
+      throw new Error(`Could not save your settings: ${words(error)}`);
+    } finally {
+      this.changed("settings");
+    }
+  }
+
+  /** Saves what the app itself keeps in the settings (a marker, a remembered
+   * choice); a failure is only logged. The save writes the daemon's experiments
+   * to the cua home too, so they are read again first: this app's copy may be
+   * from before `cua experiments` changed them. */
   saveSettings(): void {
+    this.refreshDaemonExperiments();
     try {
       this.native.appSettingsSave(this.settingsPath, this.settings);
     } catch (error) {

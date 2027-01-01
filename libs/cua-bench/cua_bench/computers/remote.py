@@ -880,14 +880,14 @@ class RemoteDesktopSession:
             return get_element_rect(pid, selector, space=space)
 
         retry_interval = max(0.1, timeout / 2.0)
-        start_time = time.time()
+        start_time = time.monotonic()
 
         while True:
             result = await _get_rect(pid, selector, space)
             if result is not None:
                 return result
 
-            elapsed = time.time() - start_time
+            elapsed = time.monotonic() - start_time
             if elapsed >= timeout:
                 return None
 
@@ -983,10 +983,9 @@ class RemoteDesktopSession:
         elif isinstance(action, DoubleClickAction):
             await iface.double_click(action.x, action.y)
         elif isinstance(action, MiddleClickAction):
-            await iface.move_cursor(action.x, action.y)
-            middle = getattr(iface, "middle_click", None)
-            if middle is not None:
-                await middle(action.x, action.y)
+            # computer-server has no middle_click command.
+            await iface.mouse_down(action.x, action.y, button="middle")
+            await iface.mouse_up(action.x, action.y, button="middle")
         elif isinstance(action, DragAction):
             await iface.move_cursor(action.from_x, action.from_y)
             await iface.drag_to(action.to_x, action.to_y)
@@ -1357,8 +1356,8 @@ class RemoteDesktopSession:
         """
         import time
 
-        start = time.time()
-        while time.time() - start < timeout:
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
             if await self.check_status():
                 return True
             await asyncio.sleep(poll_interval)

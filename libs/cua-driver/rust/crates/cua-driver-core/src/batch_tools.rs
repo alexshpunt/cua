@@ -173,14 +173,17 @@ fn batch_error(message: impl Into<String>) -> PlanError {
 struct Window {
     pid: i64,
     window_id: Option<u64>,
+    explicit_window_id: bool,
 }
 
 impl Window {
     /// The `pid`/`window_id` pair of a batch, a step or a typed target.
     fn named_by(args: &Value) -> Option<Self> {
+        let window_id = args["window_id"].as_u64();
         Some(Self {
             pid: args["pid"].as_i64()?,
-            window_id: args["window_id"].as_u64(),
+            window_id,
+            explicit_window_id: window_id.is_some_and(|id| id > 0),
         })
     }
 }
@@ -190,6 +193,22 @@ struct Step {
     /// The complete arguments of the direct call this step is.
     args: Value,
     window: Option<Window>,
+    explicit_window_id: bool,
+}
+
+impl Step {
+    /// Only share focus for an explicit foreground delivery to an exact window.
+    /// Each step still resolves and validates its live target before sending.
+    fn foreground_window(&self) -> Option<crate::desktop_state::Window> {
+        if !DeliveryMode::from_args(&self.args).is_foreground() {
+            return None;
+        }
+        let window = Window::named_by(&self.args).or(self.window)?;
+        Some(crate::desktop_state::Window {
+            pid: window.pid.try_into().ok()?,
+            id: window.window_id.filter(|&id| id != 0)?,
+        })
+    }
 }
 
 pub(crate) struct Plan {
@@ -293,7 +312,10 @@ impl Plan {
         let mut reports = Vec::with_capacity(total);
         let mut failed_step = None;
         let mut window = self.window;
-        for (index, step) in self.steps.into_iter().enumerate() {
+        let mut previous = None;
+        for (index, step) in self.steps.iter().enumerate() {
+            let foreground = step.foreground_window();
+            let next = self.steps.get(index + 1).and_then(Step::foreground_window);
             if index > 0 && !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
@@ -321,9 +343,19 @@ impl Plan {
                 } else {
                     crate::pacing::StepPacing::Single
                 };
-                let step = run_step(registry, index, &step, self.foreground_fallback);
-                crate::pacing::scope(pacing, step).await
+                let mut dispatch = Dispatch::current();
+                dispatch.step = Some(pacing);
+                dispatch.shared_foreground =
+                    foreground.filter(|_| foreground == previous || foreground == next);
+                let step = run_step(registry, index, step, self.foreground_fallback);
+                dispatch.scope(step).await
             };
+            // Return the previous window before a delay on a different target.
+            // The outer request owns the final handback, including on drop.
+            if index + 1 < total {
+                Dispatch::current().yield_foreground_unless(next);
+            }
+            previous = foreground;
             let ok = report.ok;
             reports.push(report);
             if !ok {
@@ -438,7 +470,9 @@ async fn run_step(
     step: &Step,
     foreground_fallback: bool,
 ) -> StepReport {
-    let mut result = registry.run_step(step.tool, step.args.clone()).await;
+    let mut result = registry
+        .run_step(step.tool, step.args.clone(), step.explicit_window_id)
+        .await;
     let refused_in_background = result.is_error == Some(true)
         && wants_foreground(&result)
         && DeliveryMode::from_args(&step.args).allows_escalation()
@@ -447,7 +481,9 @@ async fn run_step(
     if fell_back {
         let mut retry = step.args.clone();
         retry["delivery_mode"] = json!("foreground");
-        result = registry.run_step(step.tool, retry).await;
+        result = registry
+            .run_step(step.tool, retry, step.explicit_window_id)
+            .await;
     }
     if let (Some(slot), Some(record)) = (Dispatch::current().step_result, &result.action_record) {
         if let Ok(action) = record.public_result() {
@@ -508,7 +544,9 @@ async fn observe(
             args.entry("window_id").or_insert(json!(window_id));
         }
     }
-    registry.run_step(OBSERVE_TOOL, Value::Object(args)).await
+    registry
+        .run_step(OBSERVE_TOOL, Value::Object(args), false)
+        .await
 }
 
 fn observation(result: ToolResult) -> (Value, String, Vec<Content>) {
@@ -624,9 +662,20 @@ fn parse_step(
         let fields = args.as_object_mut().expect("object");
         fields.entry("delivery_mode").or_insert(delivery.clone());
     }
+    let own_explicit_window = args
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .is_some_and(|id| id > 0);
     let window = bind_window(registry, &mut args, inherited);
+    let explicit_window_id =
+        own_explicit_window || window.is_some_and(|window| window.explicit_window_id);
     validate(registry, tool, &args).map_err(|e| format!("{tool}: {e}"))?;
-    Ok(Step { tool, args, window })
+    Ok(Step {
+        tool,
+        args,
+        window,
+        explicit_window_id,
+    })
 }
 
 /// The window a step runs in: its own `pid`, its typed `target`, the one it
@@ -660,6 +709,7 @@ fn bind_window(
         Some(Window {
             pid: pid.into(),
             window_id: Some(id),
+            explicit_window_id: false,
         })
     };
     let exact = inherited.filter(|window| window.window_id.is_some());

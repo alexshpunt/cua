@@ -116,6 +116,10 @@ impl Services {
     ) {
         self.running_pids = Some(f)
     }
+    #[doc(hidden)]
+    pub fn running_pids_resolver(&self) -> Option<Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>> {
+        self.running_pids.clone()
+    }
     pub fn register_handler<
         F: Fn(Value) -> R + Send + Sync + 'static,
         R: Future<Output = ToolResult> + Send + 'static,
@@ -387,7 +391,7 @@ impl Wire {
         wire.provider = provider;
         wire
     }
-    fn build<B: Os>(os: B) -> Self {
+    pub(crate) fn build<B: Os>(os: B) -> Self {
         let base = restrictions::configured_restrictions().unwrap_or_else(|_| Restrictions {
             default_decision: restrictions::Decision::Deny,
             ..Default::default()

@@ -1,5 +1,71 @@
 # Changelog
 
+## [0.28.19](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.18...cua-spacesd-v0.28.19) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** find volume mounts whose path the kernel escapes ([#11760](https://github.com/trycua/cua/issues/11760)) ([dce86ec](https://github.com/trycua/cua/commit/dce86ec31c882e0e4b6ab5d9d7cf62bed225a56d))
+* **cua-spacesd:** do not panic when started within a minute of boot ([#11781](https://github.com/trycua/cua/issues/11781)) ([a19dd0a](https://github.com/trycua/cua/commit/a19dd0a3032caafc422ff37df2bf529369843426))
+
+## [0.28.18](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.17...cua-spacesd-v0.28.18) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-relay:** use JSON-aware assertion in forget_account test ([#11719](https://github.com/trycua/cua/issues/11719)) ([7b15444](https://github.com/trycua/cua/commit/7b154442c6de0010f0cec01abd57b87276d2a4f5))
+* **cua-spacesd-server:** preserve sub-second precision for pre-epoch timestamps ([#11711](https://github.com/trycua/cua/issues/11711)) ([9e8e2be](https://github.com/trycua/cua/commit/9e8e2be4868ec1015f921d9471f18d5dea18d94a))
+* **cua-spacesd-session:** saturate frame_samples instead of silently truncating to u16 ([#11717](https://github.com/trycua/cua/issues/11717)) ([6b38294](https://github.com/trycua/cua/commit/6b3829429f0b0b2bfb9987a338418e3d7a87b46c))
+
+## [0.28.17](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.16...cua-spacesd-v0.28.17) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-spacesd-session:** prevent integer overflow in rate controller arithmetic ([#11703](https://github.com/trycua/cua/issues/11703)) ([54e2972](https://github.com/trycua/cua/commit/54e29726f2885d3e84c1f43aa0bdb994699305c4))
+* **cua-spacesd-supervise:** prevent poll timeout overflow on large durations ([#11695](https://github.com/trycua/cua/issues/11695)) ([ffa4a5c](https://github.com/trycua/cua/commit/ffa4a5cc3de66b2756dd8604f49e382ae0e69d84))
+
+## [0.28.16](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.15...cua-spacesd-v0.28.16) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** bound the queues of viewer input, media control and replica links ([#11655](https://github.com/trycua/cua/issues/11655)) ([2f7ef8e](https://github.com/trycua/cua/commit/2f7ef8e493abb6dac966bde9787057f8db03cc6e))
+
+
+### Performance Improvements
+
+* **cua-relay:** use VecDeque for the meter event buffer ([#11675](https://github.com/trycua/cua/issues/11675)) ([05627fb](https://github.com/trycua/cua/commit/05627fb9d3601415a41c216873cba01e323c9d92))
+* **cua-spacesd:** list folders of over 1,000 entries 2 to 6 times faster ([#11646](https://github.com/trycua/cua/issues/11646)) ([daf1736](https://github.com/trycua/cua/commit/daf1736c4cf1e34935b1e5dc2a4970881250105a))
+
+## [0.28.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.14...cua-spacesd-v0.28.15) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-spacesd,cua-compat:** find form upload boundaries 20 times faster ([#11624](https://github.com/trycua/cua/issues/11624)) ([ac45880](https://github.com/trycua/cua/commit/ac4588081a39e3f166f68bd22f3b6980181c40a7))
+
+## [0.28.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.13...cua-spacesd-v0.28.14) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-spacesd:** encode Space screenshots 3 to 7 times faster ([#11621](https://github.com/trycua/cua/issues/11621)) ([68437ab](https://github.com/trycua/cua/commit/68437ab543327afe1d1b53ca4ef67c7d8cf3d9ed))
+
+## [0.28.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.12...cua-spacesd-v0.28.13) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** keep quotes and words with spaces in commands for Windows guests ([#11604](https://github.com/trycua/cua/issues/11604)) ([9d0cf69](https://github.com/trycua/cua/commit/9d0cf6987d98ddb5c54bfba37e906d2df6ecb5e9)), closes [#11557](https://github.com/trycua/cua/issues/11557) [#11560](https://github.com/trycua/cua/issues/11560)
+
+## [0.28.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.11...cua-spacesd-v0.28.12) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-driver:** encode large PNG screenshots on several threads ([#11583](https://github.com/trycua/cua/issues/11583)) ([f5b8920](https://github.com/trycua/cua/commit/f5b8920de3e35b7ab8b2842cece3d00bad3eb410))
+
 ## [0.28.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.10...cua-spacesd-v0.28.11) (2026-12-31)
 
 

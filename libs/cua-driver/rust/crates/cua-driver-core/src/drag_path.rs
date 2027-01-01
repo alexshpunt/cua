@@ -6,6 +6,11 @@
 
 use std::time::Duration;
 
+/// A drag cut short goes back to where it began before the button comes up:
+/// let go on the way, a file would land in whatever folder is under the
+/// pointer. This is the time the target gets to see it back there.
+pub const CUT_SETTLE: Duration = Duration::from_millis(50);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragPath {
     waypoints: Vec<(f64, f64)>,
@@ -210,16 +215,21 @@ impl DragPath {
             };
             if let Some(lead) = lead {
                 out.push(lerp(from, to, lead));
-            }
-            for step in 1..=seg_steps {
-                let part = step as f64 / seg_steps as f64;
-                if lead.is_some_and(|lead| part <= lead) {
-                    continue;
-                }
-                if step == seg_steps {
-                    out.push(to);
-                } else {
+                let remaining = seg_steps - 1;
+                for step in 1..remaining {
+                    let part = lead + (1.0 - lead) * step as f64 / remaining as f64;
                     out.push(lerp(from, to, part));
+                }
+                if remaining > 0 {
+                    out.push(to);
+                }
+            } else {
+                for step in 1..=seg_steps {
+                    if step == seg_steps {
+                        out.push(to);
+                    } else {
+                        out.push(lerp(from, to, step as f64 / seg_steps as f64));
+                    }
                 }
             }
         }
@@ -228,7 +238,8 @@ impl DragPath {
 
     /// The time between two points of a drag that takes `duration`.
     pub fn pause(&self, duration: Duration) -> Duration {
-        duration / self.step_count() as u32
+        let steps = u32::try_from(self.step_count()).unwrap_or(u32::MAX);
+        duration / steps
     }
 }
 
@@ -276,6 +287,30 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_past_multiple_steps_keeps_the_full_step_count() {
+        let path = DragPath::new((0.0, 0.0), (100.0, 60.0), 50).past((4.0, 4.0));
+        let emitted = points(&path);
+        assert_eq!(
+            emitted.len(),
+            path.step_count(),
+            "slop lead must not drop motion steps"
+        );
+        assert_eq!(emitted.last(), Some(&(100.0, 60.0)));
+        assert!(emitted.windows(2).all(|pair| pair[0].0 < pair[1].0));
+
+        for steps in [4, 10, 20, 100] {
+            let path = DragPath::new((0.0, 0.0), (10.0, 0.0), steps).past((4.0, 4.0));
+            let emitted = points(&path);
+            assert_eq!(
+                emitted.len(),
+                path.step_count(),
+                "steps={steps}: slop lead must preserve step count"
+            );
+            assert_eq!(emitted.last(), Some(&(10.0, 0.0)));
+        }
+    }
+
+    #[test]
     fn a_multipoint_drag_hits_every_waypoint_in_order() {
         let corner = DragPath::through(vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)], 4);
         assert_eq!(
@@ -309,5 +344,16 @@ mod tests {
         let zero = DragPath::through(vec![(5.0, 5.0), (5.0, 5.0), (5.0, 5.0)], 4);
         assert_eq!(points(&zero).len(), 4);
         assert!(points(&zero).into_iter().all(|p| p == (5.0, 5.0)));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn pause_does_not_panic_when_step_count_overflows_u32() {
+        for steps in [1usize << 32, (1usize << 32) + 1, usize::MAX] {
+            let path = DragPath::new((0.0, 0.0), (100.0, 0.0), steps);
+            let _pause = path.pause(Duration::from_secs(10));
+        }
+        let normal = DragPath::new((0.0, 0.0), (100.0, 0.0), 4);
+        assert_eq!(normal.pause(Duration::from_millis(500)).as_millis(), 125);
     }
 }

@@ -41,7 +41,7 @@
 // Handlers short-circuit with ready-made responses.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -377,7 +377,7 @@ struct State {
     teams: HashMap<String, HashSet<String>>,
     dirty: bool,
     /// Usage events waiting to be sent (bounded by [`MAX_EVENTS`]).
-    events: Vec<serde_json::Value>,
+    events: VecDeque<serde_json::Value>,
 }
 
 /// Most usage events held for sending; older ones are dropped.
@@ -1194,7 +1194,7 @@ impl Meter {
                 u.reported = u.secs;
             }
         }
-        std::mem::take(&mut st.events)
+        Vec::from(std::mem::take(&mut st.events))
     }
 
     /// Writes the usage file when something changed (at most every
@@ -1401,9 +1401,9 @@ fn apply(st: &mut State, user: &str, email: Option<&str>, a: Assignment) {
 
 fn push_event(st: &mut State, event: serde_json::Value) {
     if st.events.len() >= MAX_EVENTS {
-        st.events.remove(0);
+        st.events.pop_front();
     }
-    st.events.push(event);
+    st.events.push_back(event);
 }
 
 impl TeamDirectory for crate::teams::Teams {
@@ -2094,6 +2094,12 @@ mod tests {
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.0));
     }
 
+    /// The instant `age` ago.
+    fn ago(age: Duration) -> Instant {
+        let at = Instant::now().checked_sub(age);
+        at.expect("the clock is old enough")
+    }
+
     #[test]
     fn a_relayed_mesh_session_accrues_hours_while_its_packets_cross_the_relay() {
         let m = meter(fast());
@@ -2105,7 +2111,7 @@ mod tests {
         assert_eq!(m.usage(&ada).hours_used, 0.5);
         // The path went direct: relayed packets stop, and LINGER after the
         // last one so do the hours (the session stays live).
-        let long_ago = Instant::now() - LINGER - Duration::from_secs(1);
+        let long_ago = ago(LINGER + Duration::from_secs(1));
         m.state
             .lock()
             .unwrap()
@@ -2116,7 +2122,7 @@ mod tests {
             .get_mut("mach-1")
             .unwrap()
             .relay_seen = Some(long_ago);
-        m.relayed("ada", "mach-1", long_ago - Duration::from_secs(5)); // older: ignored
+        m.relayed("ada", "mach-1", ago(LINGER + Duration::from_secs(6))); // older: ignored
         m.tick(Duration::from_secs(1800), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.5));
@@ -2148,7 +2154,7 @@ mod tests {
             .sessions
             .get_mut("mach-1")
             .unwrap()
-            .relay_seen = Some(Instant::now() - LINGER - Duration::from_secs(1));
+            .relay_seen = Some(ago(LINGER + Duration::from_secs(1)));
         m.tick(Duration::from_secs(3600), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 1.0));
@@ -2178,6 +2184,23 @@ mod tests {
         );
         assert_eq!(v.reasons, vec!["sessions"]);
         assert!(m.usage(&ada).soft_limit_reached);
+    }
+
+    #[test]
+    fn events_at_capacity_drop_the_oldest_and_keep_the_newest() {
+        let m = meter(fast());
+        let mut st = m.state.lock().unwrap();
+        for i in 0..MAX_EVENTS + 50 {
+            push_event(&mut st, serde_json::json!({"n": i}));
+        }
+        assert_eq!(st.events.len(), MAX_EVENTS);
+        assert_eq!(st.events.front().unwrap()["n"], 50);
+        assert_eq!(st.events.back().unwrap()["n"], MAX_EVENTS + 49);
+        drop(st);
+        let taken = m.take_events(false);
+        assert_eq!(taken.len(), MAX_EVENTS);
+        assert_eq!(taken[0]["n"], 50);
+        assert_eq!(taken[MAX_EVENTS - 1]["n"], MAX_EVENTS + 49);
     }
 
     #[test]

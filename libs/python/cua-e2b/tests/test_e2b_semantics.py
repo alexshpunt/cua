@@ -496,6 +496,39 @@ async def test_request_timeout_bounds_the_input_of_a_command(backend, call):
         await asyncio.wait_for(stuck(), 1)
 
 
+@pytest.mark.parametrize("api", ["commands", "pty"])
+async def test_request_timeout_bounds_a_kill_by_pid(backend, api):
+    sb = await _sandbox(backend)
+    h = await sb.commands.run("forever", background=True, timeout=0)
+    p = backend.machines[sb.sandbox_id].procs[h.pid]
+
+    async def stalled():
+        await asyncio.sleep(3600)
+
+    p.kill = stalled
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(getattr(sb, api).kill(h.pid, request_timeout=0.01), 1)
+    del p.kill
+    assert await getattr(sb, api).kill(h.pid, request_timeout=1) is True
+
+
+async def test_request_timeout_bounds_make_dir(backend):
+    sb = await _sandbox(backend)
+    made = []
+
+    async def stalled(*_, **__):
+        await asyncio.sleep(3600)
+
+    async def make_dir(path, user=None):
+        made.append(path)
+
+    m = backend.machines[sb.sandbox_id]
+    m.stat, m.make_dir = stalled, make_dir
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(sb.files.make_dir("/tmp/d", request_timeout=0.01), 1)
+    assert made == []
+
+
 async def test_bad_lifecycle_is_refused(backend):
     with pytest.raises(e2b.InvalidArgumentException):
         await _sandbox(backend, lifecycle={"on_timeout": "explode"})
@@ -828,6 +861,11 @@ def test_git_status_parsing():
     fresh = parse_status("## No commits yet on main\0?? a.txt\0")
     assert fresh.current_branch == "main" and fresh.has_untracked
     assert parse_status("## HEAD (no branch)\0").detached
+    # what a clone of an empty repository reports: its upstream has no commit either
+    cloned = parse_status("## No commits yet on main...origin/main [gone]\0?? a.txt\0")
+    assert (cloned.current_branch, cloned.upstream) == ("main", "origin/main")
+    assert (cloned.ahead, cloned.behind, cloned.detached) == (0, 0, False)
+    assert [f.name for f in cloned.file_status] == ["a.txt"]
 
 
 async def test_git_runs_git_commands(backend):

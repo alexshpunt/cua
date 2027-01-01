@@ -17,6 +17,7 @@ use tokio::sync::{Notify, watch};
 use super::copymark::{CopyMark, position_word};
 use super::detector::{Detector, Health, Timing};
 use super::era::{EraRec, Eras, Pos};
+use super::every::Every;
 use super::link::{Counters, Handler, Link, Stream};
 use super::oplog::{Found, OpLog};
 use super::outbox::Outbox;
@@ -24,7 +25,7 @@ use super::roles::{self, Facts, Layout, Member, Role};
 use super::ship::Shipping;
 use super::status::{PeerView, PendingView, ReplicaStatus};
 use super::transport::Transport;
-use super::wire::{self, Beat, Chan, Frame, Hello, Msg};
+use super::wire::{self, Beat, Chan, Frame, Hello, Msg, Req};
 use super::words::Summary;
 use super::xfer::INCOMING;
 use super::{MachineId, backend::ReplicatedBackend};
@@ -1241,6 +1242,28 @@ impl Inner {
             return;
         }
         let id = frame.id;
+        // Answers read from this machine's files take turns (the others may
+        // wait for the peer, or are small).
+        let content = matches!(
+            frame.msg,
+            Msg::Block { .. }
+                | Msg::Hashes { .. }
+                | Msg::Req(
+                    Req::Get { .. }
+                        | Req::GetRange { .. }
+                        | Req::List { .. }
+                        | Req::ListDir { .. }
+                        | Req::Versions { .. }
+                )
+        );
+        let _turn = if content {
+            let Some(turn) = link.content_answer().await else {
+                return;
+            };
+            Some(turn)
+        } else {
+            None
+        };
         match frame.msg {
             Msg::Ping(b) => {
                 self.on_beat(&link.peer, b).await;
@@ -1248,16 +1271,16 @@ impl Inner {
                     let st = self.st.lock().await;
                     self.beat(&st)
                 };
-                link.reply(id, Msg::Pong(mine), &[]);
+                link.reply(id, Msg::Pong(mine), &[]).await;
             }
             Msg::Bye { reason } => self.on_bye(&link.peer, &reason).await,
             Msg::Append { epoch, records } => {
                 let reply = self.handle_append(&link, epoch, records, data).await;
-                link.reply(id, reply, &[]);
+                link.reply(id, reply, &[]).await;
             }
             Msg::Snapshot { at } => {
                 let reply = self.handle_snapshot(&link, at).await;
-                link.reply(id, reply, &[]);
+                link.reply(id, reply, &[]).await;
             }
             Msg::Prepare {
                 epoch,
@@ -1265,23 +1288,23 @@ impl Inner {
                 complete,
             } => {
                 let reply = self.handle_prepare(&link.peer, epoch, base, complete).await;
-                link.reply(id, reply, &[]);
+                link.reply(id, reply, &[]).await;
             }
             Msg::Era { recs } => {
                 self.handle_era(&link.peer, recs).await;
-                link.reply(id, Msg::Ack { applied: Pos::ZERO }, &[]);
+                link.reply(id, Msg::Ack { applied: Pos::ZERO }, &[]).await;
             }
             Msg::Handoff { epoch, to, base } => {
                 let reply = self.handle_handoff(&link.peer, epoch, to, base).await;
-                link.reply(id, reply, &[]);
+                link.reply(id, reply, &[]).await;
             }
             Msg::Submit { ops } => {
                 let reply = self.handle_submit(&link, ops, data).await;
-                link.reply(id, reply, &[]);
+                link.reply(id, reply, &[]).await;
             }
             Msg::Req(r) => {
                 let (rep, out) = self.handle_req(&link, r, data).await;
-                link.reply(id, Msg::Rep(rep), &out);
+                link.reply(id, Msg::Rep(rep), &out).await;
             }
             Msg::Hashes {
                 src,
@@ -1290,11 +1313,11 @@ impl Inner {
                 count,
             } => {
                 let reply = self.handle_hashes(src, block, from, count).await;
-                link.reply(id, reply, &[]);
+                link.reply(id, reply, &[]).await;
             }
             Msg::Block { src, block, idx } => match self.handle_block(src, block, idx).await {
                 Ok(bytes) => {
-                    link.reply(id, Msg::BlockIs, &bytes);
+                    link.reply(id, Msg::BlockIs, &bytes).await;
                 }
                 Err(e) => {
                     link.reply(
@@ -1304,7 +1327,8 @@ impl Inner {
                             message: e.to_string(),
                         },
                         &[],
-                    );
+                    )
+                    .await;
                 }
             },
             // Replies and handshakes are never dispatched.
@@ -1420,8 +1444,8 @@ impl Inner {
     /// The tick: heartbeats, health, dialing, takeover, hand-back, outbox.
     pub(super) async fn tick_loop(self: Arc<Self>) {
         let period = (self.cfg.timing.interval / 2).max(Duration::from_millis(10));
-        let mut last_ping = Instant::now() - self.cfg.timing.interval;
-        let mut last_size = Instant::now() - Duration::from_secs(3600);
+        let mut ping = Every::new(self.cfg.timing.interval);
+        let mut measure = Every::new(Duration::from_secs(60));
         let mut last_snap = Instant::now();
         let mut snapped = Pos::ZERO;
         loop {
@@ -1452,12 +1476,10 @@ impl Inner {
             if self.self_away.load(Ordering::SeqCst) {
                 continue;
             }
-            if now.saturating_duration_since(last_ping) >= self.cfg.timing.interval {
-                last_ping = now;
+            if ping.due(now) {
                 self.ping_all().await;
             }
-            if now.saturating_duration_since(last_size) >= Duration::from_secs(60) {
-                last_size = now;
+            if measure.due(now) {
                 self.measure_volume().await;
             }
             // A hard stop leaves the last snapshot, so keep it fresh.

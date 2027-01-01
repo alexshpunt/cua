@@ -10,18 +10,22 @@ use super::link::{
     PixelElementOrigin,
 };
 use super::press::PressProbe;
+pub(super) use crate::input::ax_actions::opens_menu;
 use crate::{
     apps,
     ax::{
         bindings::{
             ancestry, copy_bool_attr, copy_children, copy_element_attr, copy_string_attr,
-            element_at_screen_position, finite_screen_center, is_self_or_ancestor, kAXErrorSuccess,
-            perform_action, AXError, AXUIElementRef, Ax,
+            element_at_screen_position, finite_screen_center, is_self_or_ancestor, AXError,
+            AXUIElementRef, Ax,
         },
         exact_target::{sheet_target, Host, SheetTarget},
         snapshot::{ClickTarget, RetainedElement},
+        web_effect::{PageChange, PageProbe},
     },
+    element_effect::{is_text_entry_role, supports_press, toggle_press_shows},
     events::{AxSignal, AxWait},
+    input::ax_actions::{self, AfterPress, MenuCommit},
     input::mouse::{click_desktop, click_pid, Aim, PidClick},
     key_focus_guard::{stacked, KEY_FOCUS},
     os::{
@@ -82,21 +86,6 @@ pub(super) fn resolve_element_click_action(button: &str, action: String) -> Stri
     }
 }
 
-/// Roles whose click means "put the caret here" rather than "activate". AppKit
-/// advertises no `AXPress` on any of them.
-pub(super) fn is_text_entry_role(role: &str) -> bool {
-    matches!(
-        role,
-        "AXTextField"
-            | "AXTextArea"
-            | "AXSecureTextField"
-            | "AXSearchField"
-            | "AXComboBox"
-            | "AXDateField"
-            | "AXTimeField"
-    )
-}
-
 pub(super) fn selection_readback_confirms(
     before: bool,
     after: bool,
@@ -115,53 +104,6 @@ pub(super) const SELECTION_READBACK_POLL: Duration = Duration::from_millis(25);
 pub(super) const SELECTION_READBACK_STABILITY: Duration = Duration::from_millis(250);
 /// How long a delivered click may take to show a selection that holds.
 pub(super) const SELECTION_CLICK_TIMEOUT: Duration = Duration::from_millis(950);
-/// How long a menu-opening press waits for its menu to reach the AX tree.
-pub(super) const MENU_OPEN_TIMEOUT: Duration = Duration::from_millis(1000);
-/// The longest one AX read of the menu wait may block an unresponsive app.
-pub(super) const MENU_READ_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// Whether `ax_action` on `role` opens a menu that belongs to the element. A menu bar item keeps
-/// its menu in the tree while closed, and a context menu belongs to no element.
-pub(super) fn opens_menu(ax_action: &str, role: &str) -> bool {
-    matches!(ax_action, "AXPress" | "AXShowMenu")
-        && matches!(role, "AXMenuButton" | "AXPopUpButton")
-}
-
-/// Whether a menu with items is among `element`'s children or siblings (SwiftUI publishes it in
-/// both). Each read is capped, and none starts after `deadline`.
-pub(super) unsafe fn menu_beside(element: AXUIElementRef, deadline: Instant) -> bool {
-    use crate::ax::bindings::AXUIElementSetMessagingTimeout;
-    let left = || deadline.saturating_duration_since(Instant::now());
-    // Caps `node`'s next read at what is left of the budget; false, and no
-    // read, once none is.
-    let bound = |node: AXUIElementRef| {
-        let budget = left();
-        !budget.is_zero()
-            && unsafe {
-                AXUIElementSetMessagingTimeout(node, budget.min(MENU_READ_TIMEOUT).as_secs_f32())
-            } == kAXErrorSuccess
-            && !left().is_zero()
-    };
-    let mut nodes = Vec::new();
-    if bound(element) {
-        nodes = copy_children(element);
-        if bound(element) {
-            if let Some(parent) =
-                copy_element_attr(element, "AXParent").filter(|parent| bound(**parent))
-            {
-                nodes.extend(copy_children(*parent));
-            }
-        }
-    }
-    // The element is the snapshot's; give it the walker's bound back.
-    let _ = AXUIElementSetMessagingTimeout(element, crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS);
-    nodes.iter().any(|node| {
-        bound(**node)
-            && copy_string_attr(**node, "AXRole").as_deref() == Some("AXMenu")
-            && bound(**node)
-            && !copy_children(**node).is_empty()
-    })
-}
 
 /// AXPress on a radio button or checkbox that advertises it: a press whose
 /// effect the control's own AXValue shows.
@@ -211,12 +153,6 @@ pub(super) fn press_window_outcome(
         }
         sheet_blocks_target().then(|| "a modal sheet opened over it".to_owned())
     })
-}
-
-/// Whether a toggle's value moved as pressing it does. A radio button turning off was another's
-/// press.
-pub(super) fn toggle_press_shows(role: &str, before: &str, now: &str) -> bool {
-    now != before && (role != "AXRadioButton" || now == "1")
 }
 
 /// Finder's AXOpen on a folder icon navigates the window, destroys the icon and returns -25205.
@@ -595,8 +531,6 @@ impl AdmittedClick {
             };
             perform_ax_click(click, target, prior, read_at)
         });
-        // The page is watched under the guard: it can still take the focus.
-        let suspicion = pressed.as_ref().ok().and_then(Clicked::noop_suspicion);
         guard.finish();
         apps::invalidate_frontmost_pid_cache();
         crate::windows::invalidate_window_description_cache();
@@ -605,8 +539,7 @@ impl AdmittedClick {
         apps::invalidate_frontmost_pid_cache();
         let clicked = pressed.map_err(|error| click.failed(error))?;
         clicked.await_web_focus(click, acted_at);
-        let sent = suspected(self.on_element(clicked.sent), suspicion);
-        Ok(changes.after(sent))
+        Ok(changes.after(self.on_element(clicked.finish())))
     }
 
     /// The pointer click of a window that stays behind. Blocks.
@@ -634,8 +567,7 @@ impl AdmittedClick {
             });
             let clicked = clicked.map_err(|error| click.failed(error))?;
             clicked.await_web_focus(click, Instant::now());
-            let suspicion = clicked.noop_suspicion();
-            return Ok(suspected(self.on_element(clicked.sent), suspicion));
+            return Ok(self.on_element(clicked.finish()));
         }
         let center = self.pointer_center()?;
         click.prove().map_err(|error| click.failed(error))?;
@@ -663,9 +595,7 @@ pub(super) struct Clicked {
     pub(super) needs_webkit_delay: bool,
     /// Set when the element did not advertise the action.
     pub(super) unadvertised: bool,
-    /// The browser window of a background web press, read just before it, and
-    /// when it was pressed.
-    pub(super) page: Option<(crate::ax::web_effect::PageProbe, Instant)>,
+    pub(super) page: PageChange,
 }
 
 impl From<DeliveryOutcome> for Clicked {
@@ -674,7 +604,7 @@ impl From<DeliveryOutcome> for Clicked {
             sent,
             needs_webkit_delay: false,
             unadvertised: false,
-            page: None,
+            page: PageChange::Unknown,
         }
     }
 }
@@ -690,8 +620,12 @@ impl Clicked {
         }
     }
 
-    /// Watch the page of a background web press (blocking), and name the
-    /// suspected no-op, if any.
+    pub(super) fn finish(self) -> DeliveryOutcome {
+        let suspicion = self.noop_suspicion();
+        suspected(self.sent, suspicion)
+    }
+
+    /// A moving page alone can neither confirm a press nor establish a no-op.
     pub(super) fn noop_suspicion(&self) -> Option<NoopSuspicion> {
         if self.sent.record.effect == ActionEffect::Confirmed {
             return None;
@@ -699,9 +633,7 @@ impl Clicked {
         if self.unadvertised {
             return Some(NoopSuspicion::UnadvertisedAction);
         }
-        let (page, pressed_at) = self.page.as_ref()?;
-        (page.settle(*pressed_at) == crate::ax::web_effect::PageChange::Unchanged)
-            .then_some(NoopSuspicion::BackgroundWebUnchanged)
+        (self.page == PageChange::Unchanged).then_some(NoopSuspicion::BackgroundWebUnchanged)
     }
 }
 
@@ -774,7 +706,9 @@ pub(super) fn wait_for_web_focus(pid: i32, element: &RetainedElement, cap: Durat
     let start = Instant::now();
     let mut attempts = 0u32;
     let mut last_attempt = None;
-    AxWait::arm(pid, &[AxSignal::FocusedElement]).until_held(cap, Duration::from_millis(8), || {
+    ax_actions::watch_window(pid, 0);
+    let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
+    ax_actions::wait_for_focus(cap, Duration::from_millis(8), Some(&wait), || {
         if unsafe { copy_bool_attr(el, "AXFocused") } == Some(true) {
             return true;
         }
@@ -1061,10 +995,11 @@ pub(super) fn landed_despite_error(
         .as_deref()
         .filter(|_| press_error_may_have_acted(err))
     {
+        let until = Dispatch::current().limit(Instant::now() + SELECTION_READBACK_TIMEOUT);
         if let Some(now) = settled_value(
             &before.wait,
             |now| toggle_press_shows(role, was, now),
-            || state_value(element),
+            || state_value(&click.element, until),
             SELECTION_READBACK_TIMEOUT,
             SELECTION_READBACK_STABILITY,
         ) {
@@ -1108,10 +1043,12 @@ pub(super) fn landed_despite_error(
     Some(sent.into())
 }
 
-/// The value AX reports for a control, as snapshots show it.
-pub(super) fn state_value(element: AXUIElementRef) -> Option<String> {
-    unsafe { crate::ax::bindings::copy_stringish_attr(element, "AXValue") }
-        .map(|value| value.state_value)
+/// The erroring-toggle path needs only the scalar value, even when the
+/// control did not expose a window for the regular press readback.
+fn state_value(element: &RetainedElement, until: Instant) -> Option<String> {
+    element.ax()?.read_until(until, |el| unsafe {
+        crate::ax::bindings::copy_stringish_attr(el, "AXValue").map(|value| value.state_value)
+    })
 }
 
 pub(super) fn perform_ax_click(
@@ -1126,8 +1063,9 @@ pub(super) fn perform_ax_click(
         .frame
         .and_then(crate::ax::bindings::finite_screen_center);
     let (pid, window_id) = (click.pid, click.wid);
-    let element_ptr = click.element.as_ptr();
-    let element = element_ptr as AXUIElementRef;
+    let item = click.element.ax().ok_or_else(identity_changed)?;
+    let element = **item;
+    let element_ptr = element as usize;
     let ax_action = crate::ax::actions::wire_name(advertised, &click.action)?;
     let role = &target.identity.role;
     let watch_page = watches_page_after_press();
@@ -1149,40 +1087,50 @@ pub(super) fn perform_ax_click(
         }
     }
 
-    // A press whose effect the control's own AXValue shows.
-    let toggle = is_toggle_press(ax_action, role, advertised)
-        .then(|| state_value(element))
-        .flatten();
     let opened_from = (ax_action == "AXOpen" && !unadvertised)
         .then(|| unsafe { window_before_open(element) })
         .flatten();
     let primed = !click.mode.is_foreground()
         && prime_key_window_for_background_press(click, ax_action, prior)?;
     let host = ensure_sheet_target(&click.element)?;
-    let probe = watch_page && !click.mode.is_foreground() && press && host.web_window.is_some();
+    let web = host.web_window.is_some();
+    let probe = watch_page && !click.mode.is_foreground() && press && web;
     // The windows this press can close: the addressed one and, when that is
     // only the parent, the sheet the element is in (#10318).
     let own_sheet = host.sheet_window_id().filter(|own| *own != window_id);
-    let native = press && !unadvertised && host.web_window.is_none() && PressProbe::supports(role);
-    let readback = click
-        .element
-        .ax()
-        .filter(|_| native)
-        .and_then(|el| PressProbe::before(el, own_sheet.unwrap_or(window_id)));
     let page = host
         .web_window
         .filter(|_| probe)
-        .and_then(|window| crate::ax::web_effect::PageProbe::before_press(pid, role, window));
-    // A control that already shows a menu gives the wait nothing to see.
-    let menu_wait = watch_page && opens_menu(ax_action, role) && {
-        let deadline = Instant::now() + MENU_OPEN_TIMEOUT;
-        unsafe { !menu_beside(element, deadline) }
-    };
+        .and_then(|window| PageProbe::before_press(pid, role, window));
+    let after = AfterPress::for_click(item, ax_action, role, web, watch_page);
+    let opening = matches!(after, AfterPress::Opening);
+    let menu_lookup = after.waits_for_menu();
+    if menu_lookup {
+        ax_actions::watch_window(pid, window_id);
+    }
+    // Capture after the page scan has flushed any pending Chromium updates.
+    let observe_control = press && !unadvertised && !menu_lookup && supports_press(role);
+    let readback = click
+        .element
+        .ax()
+        .filter(|_| observe_control)
+        .and_then(|el| PressProbe::before(el, own_sheet.unwrap_or(window_id), web.then_some(pid)));
+    // Preserve the prior value for an erroring press without a second IPC.
+    let toggle = is_toggle_press(ax_action, role, advertised)
+        .then(|| match &readback {
+            Some(probe) => probe.value().map(str::to_owned),
+            None => state_value(
+                &click.element,
+                Dispatch::current().limit(Instant::now() + super::press::BEFORE),
+            ),
+        })
+        .flatten();
     // A readback, page scan or menu lookup may have yielded to a newly opened sheet.
-    if native || probe || menu_wait {
+    let probed = observe_control || probe || menu_lookup;
+    if probed {
         ensure_sheet_target(&click.element)?;
     }
-    let time_passed = (press && unadvertised) || primed || native || probe || menu_wait;
+    let time_passed = (press && unadvertised) || primed || probed;
     if time_passed || role == "AXMenuButton" || desktop_changed() {
         ensure_observed_identity(&click.element)?;
         ensure_ax_action_enabled(element_ptr, ax_action)?;
@@ -1198,52 +1146,35 @@ pub(super) fn perform_ax_click(
         open_windows.retain(|id| !window_closed(*id));
     }
     Dispatch::current().admit()?;
-    let wait = AxWait::arm(
-        pid,
-        &[AxSignal::ValueChanged, AxSignal::Title, AxSignal::Selection],
-    );
+    let wait = AxWait::for_element(pid);
     let pressed_at = Instant::now();
-    let err = unsafe { perform_action(element, ax_action) };
-    if err != kAXErrorSuccess {
-        let before = BeforePress {
-            wait,
-            advertised: !unadvertised,
-            open_windows,
-            opened_from,
-            toggle,
-        };
-        return landed_despite_error(click, ax_action, role, before, err).ok_or_else(|| {
-            anyhow::anyhow!("AXUIElementPerformAction({ax_action}) returned {err}")
-        });
-    }
+    let commit = match after.press(pid, item, ax_action) {
+        Ok(commit) => commit,
+        Err(err) => {
+            let before = BeforePress {
+                wait,
+                advertised: !unadvertised,
+                open_windows,
+                opened_from,
+                toggle,
+            };
+            return landed_despite_error(click, ax_action, role, before, err).ok_or_else(|| {
+                anyhow::anyhow!("AXUIElementPerformAction({ax_action}) returned {err}")
+            });
+        }
+    };
 
-    let mut sent = click.performed(ax_action);
-    if let Some(change) = readback.and_then(|probe| probe.after(&wait, watch_page)) {
-        sent = change.confirm(sent);
-    }
-    // The app publishes the menu after the press returns; wait so a snapshot
-    // taken right after this call finds its items.
-    let menu_opened = menu_wait.then(|| {
-        let deadline = Instant::now() + MENU_OPEN_TIMEOUT;
-        desktop()
-            .poll(deadline, SELECTION_READBACK_POLL, || {
-                unsafe { menu_beside(element, deadline) }.then_some(())
-            })
-            .is_some()
-    });
+    let mut sent = commit.confirm(click.performed(ax_action));
     let items = if opens_menu(ax_action, role) && role == "AXPopUpButton" {
         popup_options(element)
     } else {
         Vec::new()
     };
-    sent = match menu_opened {
-        Some(true) => sent
-            .verified(EvidenceKind::AccessibilityReadback, "")
-            .note(notes::menu_open(&items)),
-        Some(false) => sent.note("No menu showed yet; read the window before pressing again."),
-        None if items.is_empty() => sent,
-        None => sent.note(notes::menu_open(&items)),
-    };
+    if opening && commit != MenuCommit::Opened {
+        sent = sent.note("No menu showed yet; read the window before pressing again.");
+    } else if opening || !items.is_empty() {
+        sent = sent.note(notes::menu_open(&items));
+    }
     if let Some((x, y)) = center {
         CursorRegistry::emit_cursor_event(&click.cursor_key, x, y, true);
         OVERLAY.send(&click.cursor_key, OverlayCommand::ClickPulse { x, y });
@@ -1254,8 +1185,9 @@ pub(super) fn perform_ax_click(
             in_web_area(element)
         }),
         unadvertised,
-        page: page.map(|page| (page, pressed_at)),
-    })
+        page: PageChange::Unknown,
+    }
+    .observe(readback, page, &wait, pressed_at, watch_page))
 }
 
 /// The options that a pressed popup button lists.

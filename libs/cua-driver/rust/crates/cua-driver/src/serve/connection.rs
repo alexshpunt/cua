@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use cua_driver_core::ipc::lanes;
 use cua_driver_live::SdkAdapter;
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::{oneshot, Mutex};
 
 use super::grants::{self, GrantCoordinator};
@@ -91,6 +92,23 @@ fn empty_object() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
+/// Read through any pipelined requests to see a disconnect. Keep even a
+/// partial line for the normal decoder. At the read-ahead limit, apply
+/// backpressure instead of treating a full buffer as EOF.
+async fn disconnected(reader: &mut (impl AsyncBufRead + Unpin), ahead: &mut Vec<u8>) {
+    while let Ok(bytes) = reader.fill_buf().await {
+        if bytes.is_empty() {
+            return;
+        }
+        let n = bytes.len().min(lanes::MAX_REPLY - ahead.len());
+        if n == 0 {
+            return std::future::pending().await;
+        }
+        ahead.extend_from_slice(&bytes[..n]);
+        reader.consume(n);
+    }
+}
+
 impl Connection {
     fn is_fresh(&self) -> bool {
         self.control_session.is_none() && self.trusted.is_none()
@@ -101,8 +119,16 @@ impl Connection {
         reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
         mut writer: lanes::ServerWriter,
     ) {
-        let mut lines = lanes::Lines::new(tokio::io::BufReader::new(reader), lanes::MAX_REPLY);
-        while let Ok(Some(line)) = lines.next().await {
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut ahead = std::io::Cursor::new(Vec::new());
+        loop {
+            let mut lines = lanes::Lines::new((&mut ahead).chain(&mut reader), lanes::MAX_REPLY);
+            let Ok(Some(line)) = lines.next().await else {
+                return;
+            };
+            if ahead.position() == ahead.get_ref().len() as u64 {
+                ahead = std::io::Cursor::default();
+            }
             let request: DaemonRequest = match serde_json::from_slice(&line) {
                 Ok(request) => request,
                 Err(error) => {
@@ -119,8 +145,8 @@ impl Connection {
                 "session_begin" if request.args.is_some() => match self.lane_surface(request) {
                     Ok(surface) => {
                         let sdk = self.service.sdk.clone();
-                        let _ =
-                            cua_driver_live::accept(sdk, surface, lines.into_inner(), writer).await;
+                        let _ = cua_driver_live::accept(sdk, surface, ahead.chain(reader), writer)
+                            .await;
                         return;
                     }
                     Err(refusal) => refusal,
@@ -135,6 +161,16 @@ impl Connection {
                         return;
                     }
                     Err(refusal) => refusal,
+                },
+                "call" | "trusted_session_call" => tokio::select! {
+                    biased;
+                    () = disconnected(&mut reader, ahead.get_mut()) => {
+                        // Dropping answer also drops the request's focus loan.
+                        #[cfg(target_os = "macos")]
+                        platform_macos::key_focus_guard::KEY_FOCUS.end_detached();
+                        return;
+                    }
+                    response = self.answer(request) => response,
                 },
                 _ => self.answer(request).await,
             };
@@ -228,9 +264,9 @@ impl Connection {
                 };
                 let name = request.name.unwrap_or_default();
                 let arguments = request.args.unwrap_or_else(empty_object);
-                match trusted.session.call_tool(name, arguments.to_string()).await {
-                    Ok(result) => respond(
-                        serde_json::from_str(&result.raw_json).map_err(|error| {
+                match trusted.session.call_tool_json(&name, arguments).await {
+                    Ok(reply) => respond(
+                        cua_driver_core::mcp_result::readable_by_client(reply).map_err(|error| {
                             format!("trusted session returned invalid result: {error}")
                         }),
                         70,
@@ -736,6 +772,272 @@ mod session_tests {
         assert_eq!(reverse["code"], "session_owned_by_other_transport");
         assert_eq!(reverse["owner_transport"], "cli");
         assert!(ran(&daemon.send(call("start_session", label, cli)).await));
+        daemon.stop().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod disconnect_tests {
+    use super::*;
+    use crate::serve::listener::Listener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::time::timeout;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eof_cancels_the_batch_between_steps_on_both_call_paths() {
+        static STEPS: AtomicUsize = AtomicUsize::new(0);
+        static FIRST: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+        fn register(wire: &mut cua_driver_core::wire::Wire) {
+            let key = wire.get_def("press_key").unwrap().clone();
+            // The simulated window has no desktop to inspect on a headless host.
+            wire.lock_probe = Some(Arc::new(|_| Ok(())));
+            wire.prompt_probe = Some(Arc::new(|target| {
+                assert_eq!((target.pid, target.window_id), (Some(42), Some(7)));
+                Ok(())
+            }));
+            wire.register_handler(key, |_| async {
+                if STEPS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    #[cfg(target_os = "macos")]
+                    platform_macos::key_focus_guard::KEY_FOCUS
+                        .detach(None, Instant::now() + Duration::from_secs(30));
+                    FIRST.notify_one();
+                }
+                cua_driver_core::protocol::ToolResult::text("pressed")
+            });
+        }
+
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk) = crate::test_support::host_sdk(register).await;
+        let (service, _shutdown) = Service::new(sdk);
+        let dir = cua_driver_testkit::socket_tempdir().unwrap();
+        let path = dir.path().join("d.sock");
+        let mut listener = Listener::bind(path.to_str().unwrap(), None).unwrap();
+        for method in ["call", "trusted_session_call"] {
+            STEPS.store(0, Ordering::SeqCst);
+            let mut socket = BufReader::new(UnixStream::connect(&path).await.unwrap());
+            let mut client = listener.accept().await.unwrap();
+            // The test host and daemon share a process instead of a parent/child pair.
+            client.is_embedded_host = method == "trusted_session_call";
+            let server = tokio::spawn(service.clone().serve(client));
+            if method == "trusted_session_call" {
+                let options = cua_driver_sdk::TrustedSessionOptions {
+                    public_session: "eof-test".into(),
+                    mode: cua_driver_sdk::SessionPermissionMode::Standard,
+                    ttl_seconds: 60,
+                    idle_ttl_seconds: 30,
+                    capability_manifest_path: None,
+                };
+                let begin = json!({"method":"trusted_session_begin","args":options});
+                socket
+                    .write_all(&lanes::line(&begin, lanes::MAX_REPLY).unwrap())
+                    .await
+                    .unwrap();
+                let mut line = String::new();
+                timeout(Duration::from_secs(5), socket.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    serde_json::from_str::<DaemonResponse>(&line).unwrap().ok,
+                    "{line}"
+                );
+            }
+            let batch = json!({"method":method, "name":"run_steps", "args":{
+                "pid":42, "window_id":7, "delay_ms":300,
+                "steps":[{"press_key":{"key":"a"}},{"press_key":{"key":"b"}},{"press_key":{"key":"c"}}]
+            }});
+            let mut bytes = lanes::line(&batch, lanes::MAX_REPLY).unwrap();
+            if method == "trusted_session_call" {
+                // Neither a queued request nor a partial line may hide EOF.
+                bytes.extend_from_slice(b"{\"method\":\"metadata\"}\n{\"method\":");
+            }
+            socket.write_all(&bytes).await.unwrap();
+            let mut early = String::new();
+            tokio::select! {
+                () = FIRST.notified() => {}
+                read = socket.read_line(&mut early) => panic!("{method} ended before first key: {read:?} {early}"),
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("{method} did not send a key"),
+            }
+            #[cfg(target_os = "macos")]
+            assert!(platform_macos::key_focus_guard::KEY_FOCUS.has_detached());
+            drop(socket);
+            timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+            #[cfg(target_os = "macos")]
+            assert!(!platform_macos::key_focus_guard::KEY_FOCUS.has_detached());
+            // A trusted call crosses the SDK executor. Let both delays elapse
+            // to catch a worker detached by dropping just its reply channel.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            assert_eq!(STEPS.load(Ordering::SeqCst), 1, "{method}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_calls_keep_complete_and_partial_pipelined_lines_in_order() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, calls) = crate::probe_sdk().await;
+        let daemon = crate::test_support::TestDaemon::start(sdk).await;
+        let mut socket = BufReader::new(UnixStream::connect(daemon.socket()).await.unwrap());
+        let call = |n| {
+            format!(
+                "{}\n",
+                json!({"method":"call","name":"list_windows","args":{
+                    "structured":{"windows":[],"sequence":n}
+                }})
+            )
+        };
+        let third = call(3);
+        let (start, end) = third.split_at(12);
+        socket
+            .write_all(format!("{}{}{start}", call(1), call(2)).as_bytes())
+            .await
+            .unwrap();
+        for expected in 1..=3 {
+            if expected == 3 {
+                socket.write_all(end.as_bytes()).await.unwrap();
+            }
+            let mut line = String::new();
+            timeout(Duration::from_secs(5), socket.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                reply["result"]["structuredContent"]["sequence"], expected,
+                "{line}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        drop(socket);
+        daemon.stop().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reply_tests {
+    //! The bytes a client reads for one `call`, and what they cost.
+
+    use super::DaemonRequest;
+    use crate::test_support::TestDaemon;
+    use serde_json::{json, Value};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::time::{Duration, Instant};
+
+    fn probe(args: Value) -> Vec<u8> {
+        let request = DaemonRequest {
+            name: Some("list_windows".into()),
+            args: Some(args),
+            observation_origin: Some(cua_driver_core::daemon::ToolObservationOrigin::Direct),
+            ..DaemonRequest::new("call")
+        };
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        line
+    }
+
+    fn window(id: u64) -> Value {
+        json!({"window_id": id, "pid": 7, "app_name": "Notes", "title": format!("Note \"{id}\"\n"),
+            "bounds": {"x": 10.5, "y": -0.1, "width": 1e3, "height": 24.0},
+            "is_on_screen": true, "z_index": null})
+    }
+
+    /// A client must not be able to tell how the daemon carries a reply. The
+    /// expected lines were read from a daemon that still rendered and parsed
+    /// each reply on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_reaches_the_client_byte_for_byte() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        for (args, expected) in [
+            (
+                json!({}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"}]}}"#,
+            ),
+            (
+                json!({"image_len": 16}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"},{"data":"iVBORw0KiVBORw0K","mimeType":"image/png","type":"image"}]}}"#,
+            ),
+            (
+                json!({"structured": {"windows": [window(3)]}}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"}],"structuredContent":{"windows":[{"app_name":"Notes","bounds":{"height":24.0,"width":1000.0,"x":10.5,"y":-0.1},"is_on_screen":true,"pid":7,"title":"Note \"3\"\n","window_id":3,"z_index":null}]}}}"#,
+            ),
+            (
+                json!({"structured": {"windows": []}, "is_error": true}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"}],"isError":true,"structuredContent":{"windows":[]}}}"#,
+            ),
+            (
+                json!({"nesting": 130}),
+                r#"{"ok":false,"error":"list_windows returned invalid SDK result JSON: recursion limit exceeded at line 1 column 204","exit_code":1}"#,
+            ),
+        ] {
+            let socket = daemon.socket();
+            let line = tokio::task::spawn_blocking(move || {
+                let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+                stream.write_all(&probe(args)).unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                line
+            })
+            .await
+            .unwrap();
+            assert_eq!(line.strip_suffix('\n'), Some(expected));
+        }
+        daemon.stop().await;
+    }
+
+    /// Run with `cargo test --release -p cua-driver reply_latency -- --ignored --nocapture`.
+    #[ignore = "local transport microbenchmark"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reply_latency() {
+        const MIB: usize = 1024 * 1024;
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        let socket = daemon.socket();
+        tokio::task::spawn_blocking(move || {
+            let windows: Vec<Value> = (0..400).map(window).collect();
+            for (label, args, rounds) in [
+                ("text only", json!({}), 5000),
+                (
+                    "400 windows",
+                    json!({"structured": {"windows": windows}}),
+                    500,
+                ),
+                ("1 MiB screenshot", json!({"image_len": MIB}), 200),
+                ("3 MiB screenshot", json!({"image_len": 3 * MIB}), 200),
+            ] {
+                let request = probe(args);
+                let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+                let mut reader = BufReader::with_capacity(MIB, stream.try_clone().unwrap());
+                let mut line = Vec::with_capacity(4 * MIB);
+                let mut times = Vec::<Duration>::with_capacity(rounds);
+                for round in 0..rounds + rounds / 10 {
+                    line.clear();
+                    let started = Instant::now();
+                    stream.write_all(&request).unwrap();
+                    reader.read_until(b'\n', &mut line).unwrap();
+                    if round >= rounds / 10 {
+                        times.push(started.elapsed());
+                    }
+                }
+                assert!(line.starts_with(br#"{"ok":true"#));
+                times.sort_unstable();
+                println!(
+                    "{label:<18} reply {:>8} B  p50 {:>10.3?}  p90 {:>10.3?}",
+                    line.len(),
+                    times[rounds / 2],
+                    times[rounds * 9 / 10],
+                );
+            }
+        })
+        .await
+        .unwrap();
         daemon.stop().await;
     }
 }
