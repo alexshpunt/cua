@@ -1217,7 +1217,8 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
             return Ok(());
         }
         // The program of a tray icon puts a hidden window in front before its menu.
-        let may_show_menu = !unsafe { IsWindowVisible(now) }.as_bool();
+        let may_show_menu =
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(now) }.as_bool();
         if !may_show_menu || sent_at.elapsed() >= MENU_OPENING {
             break now;
         }
