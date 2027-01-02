@@ -285,7 +285,7 @@ mod tests {
         pid: 42,
     };
 
-    fn holder_at(folder: &Path) -> Claims {
+    fn holder_at(folder: &std::path::Path) -> Claims {
         Claims::new(folder.to_owned())
     }
 
