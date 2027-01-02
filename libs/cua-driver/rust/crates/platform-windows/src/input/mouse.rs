@@ -1373,20 +1373,26 @@ pub(crate) fn drag_desktop(hwnd: u64, path: &DragPath, drag: &Drag) -> Result<()
 /// detent of the physical mouse wheel.
 pub(super) const WHEEL_DELTA: i32 = 120;
 
+/// How long Windows can take to give a wheel to the window under the pointer.
+const WHEEL_ROUTING: Duration = Duration::from_millis(40);
+
 /// Turn the wheel at a screen point. Windows routes it to the window under the
 /// pointer, not to the foreground one. Positive ticks scroll up, or right.
 ///
-/// The pointer stays there. Windows can choose the receiver after it goes back,
-/// and nothing reports when the wheel arrived.
+/// The pointer stays there, and the caller keeps its window in front for a moment:
+/// Windows chooses the receiver after the call, and nothing reports when.
 pub(crate) fn wheel(at: (i32, i32), ticks: i32, horizontal: bool) -> Result<()> {
     let flag = if horizontal {
         MOUSEEVENTF_HWHEEL
     } else {
         MOUSEEVENTF_WHEEL
     };
-    let _ = unsafe { SetCursorPos(at.0, at.1) };
-    let sent = insert(&[mouse_input((0, 0), WHEEL_DELTA * ticks, flag)]);
+    let sent = insert(&[
+        at_point(at, MOUSEEVENTF_MOVE),
+        mouse_input((0, 0), WHEEL_DELTA * ticks, flag),
+    ]);
     anyhow::ensure!(sent, "SendInput did not insert the wheel event");
+    sleep(WHEEL_ROUTING);
     Ok(())
 }
 
