@@ -1166,6 +1166,7 @@ pub(super) fn await_click_point_owned(front: &Fronted, at: (i32, i32)) -> Result
 /// A click in the window that is in front, through the system input queue,
 /// which Chromium and retained-mode frameworks such as WPF read (#1623).
 pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let refused = |detail: String| foreground_refused(front.hwnd, detail);
     let mut clip = RECT::default();
     let clip = unsafe { GetClipCursor(&mut clip) }.ok().map(|()| clip);
@@ -1216,11 +1217,14 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
         if crate::win32::foreground_after_click_matches(front.target, &visible, now.0 as u64) {
             return Ok(());
         }
-        // The program of a tray icon puts a hidden window in front before its menu.
-        let may_show_menu =
-            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(now) }.as_bool();
-        if !may_show_menu || sent_at.elapsed() >= MENU_OPENING {
+        // The program of a tray icon puts a hidden window in front, and its menu
+        // opens a moment later. The hidden window stays in front.
+        let hidden = !now.is_invalid() && !unsafe { IsWindowVisible(now) }.as_bool();
+        if !hidden {
             break now;
+        }
+        if in_menu(now) || sent_at.elapsed() >= MENU_OPENING {
+            return Ok(());
         }
         sleep(Duration::from_millis(10));
     };
@@ -1230,6 +1234,20 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
     );
     let refusal = Refusal::uncertain(detail).reason("foreground_changed");
     Err(refusal.target(front.target.pid, front.hwnd.0 as u64).into())
+}
+
+/// Whether the thread of `window` shows a menu.
+fn in_menu(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let thread = super::console::gui_thread(window);
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+        && info.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0
 }
 
 /// A click at a screen point. Windows routes it and owns any focus change, as
