@@ -880,22 +880,12 @@ pub(crate) fn send_text(
         })
     };
     turn(front, focus, |queue, sent| {
-        let console = super::console::Layout::of(front.hwnd);
-        let sends = units.iter().map(|unit| match (unit, &console) {
-            (TextUnit::Packet(c), Some(layout)) => layout.press(*c).map_or_else(
-                || unit_events(unit).to_vec(),
-                |mut keys| {
-                    keys.extend([sentinel_key_input(false), sentinel_key_input(true)]);
-                    keys
-                },
-            ),
-            _ => unit_events(unit).to_vec(),
-        });
+        let console = super::console::is_console(front.hwnd);
         let Some(queue) = queue else {
             // Windows attaches no queue to that of a Store app, so a sentinel
             // cannot be observed there. Time keeps the units apart.
             let gap = Duration::from_millis(delay_ms).max(UNWATCHED_GAP);
-            for (written, events) in sends.enumerate() {
+            for (written, events) in units.iter().map(unit_events).enumerate() {
                 if written > 0 {
                     sleep(gap);
                 }
@@ -903,17 +893,24 @@ pub(crate) fn send_text(
                     *sent = Sent::Lost;
                     return Err(refusal.into());
                 }
-                insert_all(&events[..events.len() - 2], sent)?;
+                insert_all(&events[..2], sent)?;
             }
             return Ok(());
         };
-        for (read, events) in sends.enumerate() {
+        for (read, unit) in units.iter().enumerate() {
             if let Some(refusal) = lost(read) {
                 *sent = Sent::Lost;
                 return Err(refusal.into());
             }
             Dispatch::current().admit()?;
-            match queue.send_and_await_read(&events, READ_LIMIT) {
+            let events = unit_events(unit);
+            let mut events = &events[..];
+            if let (TextUnit::Packet(character), true) = (unit, console) {
+                super::console::post_char(front.hwnd, *character)?;
+                *sent = Sent::Unread;
+                events = &events[2..];
+            }
+            match queue.send_and_await_read(events, READ_LIMIT) {
                 UnitRead::Read => *sent = Sent::Read,
                 UnitRead::Short(inserted) => {
                     if inserted > 0 {
