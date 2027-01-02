@@ -297,3 +297,29 @@ where
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a class the driver lists a tool, but denies each call of it.
+    #[test]
+    fn each_tool_of_the_fork_is_reviewed() {
+        let mut wire = Wire::new();
+        window_state(&mut wire, |_, _, _| async {
+            Ok((WindowState::Normal, WindowState::Normal))
+        });
+        input_timeline(&mut wire, |_| async {
+            Err(Refusal::new(RefusalCode::InvalidArguments, "test"))
+        });
+        desktop_activity(&mut wire, |_| async { Ok(true) });
+        crate::fork::register_tools(&mut wire);
+        let list = wire.tools_list();
+        let names = list["tools"].as_array().unwrap().iter();
+        let names: Vec<_> = names.filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(names.contains(&"agent_desktop_activity") && names.contains(&"claim_window"));
+        for name in names {
+            assert!(crate::wire::reviewed_class(name).is_some(), "{name}");
+        }
+    }
+}

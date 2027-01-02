@@ -113,11 +113,14 @@ pub(crate) fn extend_element(node: &Node<'_>, entry: &mut Value) {
     }
 }
 
-/// The risk class of a tool of the fork, in the terms of `wire::inventory`.
+/// The risk class of a tool of the fork, in the terms of `wire::inventory`. The
+/// driver denies each call of a tool that has none.
 pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
-    let reviewed =
-        is_input(tool) || matches!(tool, "set_window_state" | "claim_window" | "release_window");
-    reviewed.then_some("r1")
+    match tool {
+        "agent_desktop_activity" => Some("r0"),
+        "set_window_state" | "claim_window" | "release_window" => Some("r1"),
+        _ => is_input(tool).then_some("r1"),
+    }
 }
 
 /// The tools of the fork that send input to the desktop.
