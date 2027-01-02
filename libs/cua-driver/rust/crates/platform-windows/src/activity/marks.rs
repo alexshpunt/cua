@@ -375,17 +375,17 @@ mod tests {
     #[test]
     fn a_result_to_read_stays_the_minimum_after_it_arrives() {
         let mut entries = Vec::new();
-        start(&mut entries, 1, mark("Waits", None), 1_000);
+        start(&mut entries, 1, mark("Click", None), 1_000);
         end(
             &mut entries,
             1,
-            Outcome::Verified,
-            Some("Verified: done".into()),
+            Outcome::NotMet,
+            Some("Not met: no change".into()),
             9_000,
         );
         assert_eq!(shown(&entries, 9_000 + MIN_MS - 1), [(1, false, true)]);
-        assert_eq!(entries[0].label(), "Verified: done");
-        assert_eq!(entries[0].state(), "Verified");
+        assert_eq!(entries[0].label(), "Not met: no change");
+        assert_eq!(entries[0].state(), "Not met");
     }
 
     #[test]
