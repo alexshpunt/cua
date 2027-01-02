@@ -1127,9 +1127,17 @@ mod tests {
             row(2, Some(1), "MenuItem", "File", &["expand"]),
             row(3, Some(2), "MenuItem", "Save", &["invoke"]),
         ];
-        let path = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+        let path = |names: &[&str]| {
+            names
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(exact_menu_path_matches(&nodes, &path(&["File"])), [2]);
-        assert_eq!(exact_menu_path_matches(&nodes, &path(&["File", "Save"])), [3]);
+        assert_eq!(
+            exact_menu_path_matches(&nodes, &path(&["File", "Save"])),
+            [3]
+        );
     }
 
     #[test]
