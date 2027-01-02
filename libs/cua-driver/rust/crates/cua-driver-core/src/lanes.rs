@@ -116,6 +116,20 @@ impl InputAdmission {
         Ok(())
     }
 
+    /// Keep the other driver processes from the desktop while this call has it.
+    pub(crate) async fn share_desktop(&mut self) -> Result<(), ToolResult> {
+        let Some(DesktopLease(held)) = self.desktop.as_ref().and_then(|call| call.0.as_ref())
+        else {
+            return Ok(());
+        };
+        if held.shared.get().is_none() {
+            if let Some(turn) = crate::fork::input_lock::acquire().await? {
+                let _ = held.shared.set(turn);
+            }
+        }
+        Ok(())
+    }
+
     /// Admit input to `window` that needs no desktop lane, or say that it has
     /// to take that lane after all.
     pub(crate) async fn admit_off_desktop(&mut self, window: u64) -> Result<bool, ToolResult> {
@@ -319,6 +333,7 @@ impl InputLane {
         let gen = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         *lock_state(&self.state) = LaneState::Held { gen };
         Arc::new(HeldLane {
+            shared: OnceLock::new(),
             _guard: guard,
             lane: self.clone(),
             gen,
@@ -329,6 +344,8 @@ impl InputLane {
 /// It owns its lane, so [`WindowLanes`] cannot replace one that is still held.
 /// The guard unlocks the lane before the lane is let go.
 struct HeldLane {
+    /// The turn among driver processes. It ends before the lane is free.
+    shared: OnceLock<crate::fork::input_lock::InputTurn>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     lane: Arc<InputLane>,
     gen: u64,

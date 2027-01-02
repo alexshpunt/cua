@@ -305,6 +305,8 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     async fn extra(&self, _command: Extra) -> Result<ExtraAnswer, Refusal> {
         Err(Refusal::failed("This OS has no such tool."))
     }
+    /// A physical action ended, and its lanes are still held.
+    async fn action_over(&self) {}
     async fn cursor(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal>;
 
     /// Wait until keys sent next reach the widget a focus click named. An

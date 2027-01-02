@@ -593,6 +593,7 @@ fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
     };
     let mut since_barrier = 0usize;
     for range in ranges {
+        Dispatch::current().check()?;
         let batch_len = range.len();
         for unit in &units[range] {
             match unit {

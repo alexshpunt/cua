@@ -70,6 +70,7 @@ impl Fronted {
         refuse_uipi(window)?;
         let hwnd = HWND(window as *mut _);
         let previous = unsafe { GetForegroundWindow() };
+        crate::focus_return::begin(hwnd);
         let worker = begin(hwnd, previous, true)?;
         let took = worker.first && previous != hwnd;
         if took {
@@ -135,6 +136,7 @@ impl Fronted {
     /// Input may still be on its way to the target: handing the front back
     /// would send the unread rest to another window (#4477).
     pub(crate) fn stay(&self, why: &'static str) {
+        crate::focus_return::unread();
         self.worker.leave_focus(why);
     }
 }

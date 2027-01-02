@@ -4,9 +4,61 @@
 //! What this fork adds to the shared tools. `docs/fork` has the list of the
 //! changes. Upstream files call this module, so a merge meets few lines.
 
-use crate::accessibility::Node;
-use cua_driver_contract::CheckedState;
+pub mod human_stop;
+pub(crate) mod input_lock;
+mod window_claims;
+
+use crate::{
+    accessibility::Node, driver::Command, lanes, os::Os, protocol::ToolResult, wire::Wire,
+};
+use cua_driver_contract::{CheckedState, RequestedDelivery};
 use serde_json::{json, Map, Value};
+
+/// Whether the host that started this driver asked for a feature of the fork.
+pub fn enabled(variable: &str) -> bool {
+    std::env::var(variable).is_ok_and(|value| value == "1")
+}
+
+/// A refusal before any input. The text has the code too, for a host that
+/// reads only the text.
+fn refusal(code: &str, message: &str) -> ToolResult {
+    ToolResult::error(message).with_structured(json!({
+        "status": "refused",
+        "effect": "refused",
+        "code": code,
+        "refusal": { "code": code, "message": message },
+    }))
+}
+
+/// The tools of the fork that work on each operating system.
+pub fn register_tools(wire: &mut Wire) {
+    window_claims::register(wire);
+}
+
+/// Refuse a call that the person or another agent does not permit.
+pub(crate) async fn admit<O: Os>(command: &Command<O>) -> Result<(), ToolResult> {
+    let name = command.name.as_str();
+    // To end something is not input.
+    let ends = matches!(name, "end_session" | "stop_recording" | "release_window");
+    if command.read_only || ends {
+        return Ok(());
+    }
+    if human_stop::stopped().is_some() {
+        return Err(human_stop::refusal());
+    }
+    if lanes::is_physical_desktop_action(name) || name == "set_window_state" {
+        window_claims::admit(command.window(), command.resolved_pid()).await?;
+    }
+    Ok(())
+}
+
+/// Whether the action can reach the input of another driver process: it takes the
+/// foreground, or it has no window of its own.
+pub(crate) fn shares_desktop<O: Os>(command: &Command<O>) -> bool {
+    command.target.delivery == Some(RequestedDelivery::Foreground)
+        || command.target.scope == crate::screen_lock::LockScope::DesktopInput
+        || command.window().is_none()
+}
 
 /// What a row of the full tree says beside the row of upstream. The full tree
 /// gives an index and a token to each row, also to a text that has no action.
@@ -51,14 +103,14 @@ pub(crate) fn extend_element(node: &Node<'_>, entry: &mut Value) {
 
 /// The risk class of a tool of the fork, in the terms of `wire::inventory`.
 pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
-    (tool == "set_window_state").then_some("r1")
+    matches!(tool, "set_window_state" | "claim_window" | "release_window").then_some("r1")
 }
 
 /// Whether the host that started this driver lets `launch_app` start a browser
 /// with remote debugging. For a host that gates such launches itself and
 /// attaches its own automation.
 pub(crate) fn remote_debugging_launch_allowed() -> bool {
-    std::env::var("CUA_DRIVER_ALLOW_DEBUGGING_LAUNCH").is_ok_and(|value| value == "1")
+    enabled("CUA_DRIVER_ALLOW_DEBUGGING_LAUNCH")
 }
 
 /// Arguments of the fork for a tool of upstream.

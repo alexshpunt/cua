@@ -407,7 +407,7 @@ pub(crate) fn visible_app_owners() -> Vec<(u32, u64)> {
     owners
 }
 
-fn for_each_visible_window<F: FnMut(u32, HWND)>(mut callback: F) {
+pub(crate) fn for_each_visible_window<F: FnMut(u32, HWND)>(mut callback: F) {
     unsafe extern "system" fn visit<F: FnMut(u32, HWND)>(hwnd: HWND, data: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd).as_bool() {
             let mut pid = 0;

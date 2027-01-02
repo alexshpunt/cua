@@ -533,6 +533,7 @@ impl Dispatch {
     /// Check cancellation without extending the native input idle deadline.
     /// An activation can race the deadline worker while still Acquiring.
     pub fn check(&self) -> Result<()> {
+        crate::fork::human_stop::check()?;
         self.owner
             .as_ref()
             .map_or(Ok(()), |owner| owner.check(self.mode))
@@ -540,7 +541,7 @@ impl Dispatch {
 
     /// A latched interruption, read without taking the desktop lock.
     pub fn stopped(&self) -> Option<&'static str> {
-        self.owner.as_ref()?.stopped.get().copied()
+        crate::fork::human_stop::stopped().or_else(|| self.owner.as_ref()?.stopped.get().copied())
     }
 
     /// Optional reads and activation attempts share the hard input budget.

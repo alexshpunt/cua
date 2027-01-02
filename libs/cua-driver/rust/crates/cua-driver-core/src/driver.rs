@@ -718,6 +718,7 @@ impl<O: Os> Session<O> {
             policy.bind(&mut command);
         }
         let process = self.authorize(&mut command).await?;
+        crate::fork::admit(&command).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
         // A queued action can outlive the policy file or a native window.
@@ -793,6 +794,9 @@ impl<O: Os> Session<O> {
             Some(call) => call.scope(action).await,
             None => action.await,
         };
+        if physical {
+            self.os.action_over().await
+        }
         crate::cursor_events::end_tool(event);
         drop(lanes);
         if let Some(turn) = turn {
@@ -844,6 +848,9 @@ impl<O: Os> Session<O> {
                     return Ok(lanes);
                 }
                 lanes.admit(Lane::Desktop).await?
+            }
+            if crate::fork::shares_desktop(command) {
+                lanes.share_desktop().await?
             }
             match turn {
                 Some(turn) => lanes.admit(Lane::Window(turn)).await?,

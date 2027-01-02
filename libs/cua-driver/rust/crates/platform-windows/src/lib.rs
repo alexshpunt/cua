@@ -39,8 +39,12 @@ mod events;
 #[cfg(target_os = "windows")]
 mod focus;
 #[cfg(target_os = "windows")]
+mod focus_return;
+#[cfg(target_os = "windows")]
 mod fork;
 mod health_report;
+#[cfg(target_os = "windows")]
+mod human_input;
 #[cfg(target_os = "windows")]
 mod os;
 pub mod overlay;

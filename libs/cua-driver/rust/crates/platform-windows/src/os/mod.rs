@@ -313,6 +313,11 @@ impl Os for Native {
     async fn permissions(&self, _request: PermissionRequest) -> PermissionReport {
         permissions::read(self.host.clone()).await
     }
+    async fn action_over(&self) {
+        if crate::focus_return::pending() {
+            let _ = blocking(crate::focus_return::end).await;
+        }
+    }
     async fn extra(&self, extra: Extra) -> Result<ExtraAnswer, Refusal> {
         match extra {
             Extra::WindowReport { pid } => report::read(pid).await,
@@ -354,6 +359,7 @@ pub(crate) fn live_uia_root_snapshot() -> crate::uia::snapshot::UiaSnapshot {
 /// The tools that only this fork has.
 pub(crate) fn register_fork_tools(wire: &mut cua_driver_core::wire::Wire) {
     window_state::register(wire);
+    cua_driver_core::fork::register_tools(wire);
 }
 
 /// Run `job` where it may block, in the order of the call.
