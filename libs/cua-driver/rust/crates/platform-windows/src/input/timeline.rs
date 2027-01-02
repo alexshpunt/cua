@@ -9,6 +9,7 @@ use super::{
     keyboard::{key_input, key_name_to_vk},
     mouse::{
         at_point, await_click_point_owned, insert, mouse_input, pointer_position, WHEEL_DELTA,
+        WHEEL_ROUTING,
     },
 };
 use crate::focus::{foreground_refused, Fronted};
@@ -65,6 +66,7 @@ struct Native<'a> {
     place: Place,
     started: Instant,
     sent: bool,
+    moved: Option<Instant>,
     held_keys: Vec<String>,
     held_buttons: Vec<Button>,
     held_pen: Option<(i32, i32, Pen)>,
@@ -192,6 +194,7 @@ impl Backend for Native<'_> {
             Event::ButtonUp(button) => self.button(*button, false),
             Event::Move { x, y } => {
                 let at = self.screen(*x, *y);
+                self.moved = Some(Instant::now());
                 self.insert(at_point(at, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE))
             }
             Event::MoveRelative { dx, dy } => {
@@ -199,6 +202,9 @@ impl Backend for Native<'_> {
                 self.insert(mouse_input((*dx, *dy), 0, flags))
             }
             Event::Wheel { dx, dy } => {
+                if let Some(moved) = self.moved.take() {
+                    sleep(WHEEL_ROUTING.saturating_sub(moved.elapsed()));
+                }
                 // A positive detent scrolls down. Windows counts up as positive.
                 for (detents, flag) in [(-dy, MOUSEEVENTF_WHEEL), (*dx, MOUSEEVENTF_HWHEEL)] {
                     if detents != 0 {
@@ -315,6 +321,7 @@ pub(crate) fn run(front: &Fronted, program: &[Timed], place: Place) -> Result<Re
         place,
         started: Instant::now(),
         sent: false,
+        moved: None,
         held_keys: Vec::new(),
         held_buttons: Vec::new(),
         held_pen: None,
