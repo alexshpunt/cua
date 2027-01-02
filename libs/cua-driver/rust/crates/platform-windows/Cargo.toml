@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Only to film the desktop activity in a test: captures show its windows.
+recordable-marks = []
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -23,6 +27,9 @@ cursor-overlay = { path = "../cursor-overlay" }
 clipboard-rs = "0.3.5"
 cua-driver-core = { path = "../cua-driver-core" }
 image = { workspace = true }
+# The list of agents, the cursor and the marks on the desktop.
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+uuid = { workspace = true }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_Accessibility",
@@ -41,6 +48,7 @@ windows = { version = "0.61", features = [
     "Win32_Storage_Packaging_Appx",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     # Pointer/touch injection (Track A background-actuation probe):
     # InitializeTouchInjection / InjectTouchInput / InjectSyntheticPointerInput
@@ -52,6 +60,7 @@ windows = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_Graphics_OpenGL",
     "Win32_Security",
+    "Win32_Security_Authorization",
     # SaferCreateLevel / SaferComputeTokenFromLevel: derive the standard-user
     # token an elevated Driver uses to run isolated browsers.
     "Win32_Security_AppLocker",

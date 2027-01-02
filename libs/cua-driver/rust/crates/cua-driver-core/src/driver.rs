@@ -852,6 +852,7 @@ impl<O: Os> Session<O> {
             if crate::fork::shares_desktop(command) {
                 lanes.share_desktop().await?
             }
+            lanes.guard_input().await?;
             match turn {
                 Some(turn) => lanes.admit(Lane::Window(turn)).await?,
                 None if window.is_none() => lanes.admit_every_window().await?,

@@ -27,6 +27,8 @@
 
 use cua_driver_core::wire::Wire;
 
+#[cfg(target_os = "windows")]
+mod activity;
 #[cfg(any(target_os = "windows", test))]
 mod capture_order;
 #[cfg(any(target_os = "windows", test))]
@@ -263,7 +265,14 @@ pub fn register_tools_with_cursor_and_provider(
 ) -> Wire {
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
-        overlay::init(cfg);
+        // The renderer of the desktop activity draws the cursor of this process.
+        let drawn_there = ["CUA_DESKTOP_ACTIVITY", "CUA_PERSISTENT_DESKTOP_CURSOR"]
+            .iter()
+            .all(|variable| cua_driver_core::fork::enabled(variable));
+        overlay::init(cursor_overlay::CursorConfig {
+            enabled: cfg.enabled && !drawn_there,
+            ..cfg
+        });
     }
     registry::build_registry(
         provider,

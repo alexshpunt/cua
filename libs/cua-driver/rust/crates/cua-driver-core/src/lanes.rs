@@ -116,6 +116,20 @@ impl InputAdmission {
         Ok(())
     }
 
+    /// Let the input of this call through the driver's own windows.
+    pub(crate) async fn guard_input(&mut self) -> Result<(), ToolResult> {
+        let Some(DesktopLease(held)) = self.desktop.as_ref().and_then(|call| call.0.as_ref())
+        else {
+            return Ok(());
+        };
+        if held.guard.get().is_none() {
+            if let Some(guard) = crate::fork::input_guard::acquire().await? {
+                let _ = held.guard.set(guard);
+            }
+        }
+        Ok(())
+    }
+
     /// Keep the other driver processes from the desktop while this call has it.
     pub(crate) async fn share_desktop(&mut self) -> Result<(), ToolResult> {
         let Some(DesktopLease(held)) = self.desktop.as_ref().and_then(|call| call.0.as_ref())
@@ -334,6 +348,7 @@ impl InputLane {
         *lock_state(&self.state) = LaneState::Held { gen };
         Arc::new(HeldLane {
             shared: OnceLock::new(),
+            guard: OnceLock::new(),
             _guard: guard,
             lane: self.clone(),
             gen,
@@ -346,6 +361,8 @@ impl InputLane {
 struct HeldLane {
     /// The turn among driver processes. It ends before the lane is free.
     shared: OnceLock<crate::fork::input_lock::InputTurn>,
+    /// Keeps the driver's own windows out of the way of the input.
+    guard: OnceLock<crate::fork::InputGuard>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     lane: Arc<InputLane>,
     gen: u64,

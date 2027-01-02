@@ -115,7 +115,8 @@ impl LayeredSurface {
         };
         let origin = tile.origin();
         if window.serial != tile.serial {
-            paint(window.id, tile).map_err(|error| lost("UpdateLayeredWindow", error))?;
+            paint(window.id, &tile.bgra(), (tile.width, tile.height), origin)
+                .map_err(|error| lost("UpdateLayeredWindow", error))?;
         } else if window.origin != origin {
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
             unsafe { SetWindowPos(window.id, None, origin.0, origin.1, 0, 0, flags) }
@@ -237,9 +238,14 @@ fn stack_above(window: HWND, below: HWND) {
     }
 }
 
-/// Make `tile` the window's content, size and position in one step.
-fn paint(window: HWND, tile: &Tile) -> windows::core::Result<()> {
-    let (width, height) = (tile.width as i32, tile.height as i32);
+/// Give the window its pixels, size and position in one step.
+pub(crate) fn paint(
+    window: HWND,
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    origin: (i32, i32),
+) -> windows::core::Result<()> {
+    let (width, height) = (width as i32, height as i32);
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -252,12 +258,10 @@ fn paint(window: HWND, tile: &Tile) -> windows::core::Result<()> {
         },
         ..Default::default()
     };
-    let pixels = tile.bgra();
     let size = SIZE {
         cx: width,
         cy: height,
     };
-    let origin = tile.origin();
     let to = POINT {
         x: origin.0,
         y: origin.1,

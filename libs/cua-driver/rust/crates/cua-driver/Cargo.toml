@@ -86,6 +86,7 @@ platform-linux = { path = "../platform-linux" }
 
 [features]
 default = []
+recordable-marks = ["platform-windows/recordable-marks"]
 # Opt-in display-only frame push, structural interrupts and direct cursor
 # motion. The live core and its MCP surfaces ship in the default build.
 experimental-realtime = ["cua-driver-live/experimental-realtime"]

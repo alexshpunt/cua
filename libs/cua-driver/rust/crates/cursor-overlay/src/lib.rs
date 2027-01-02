@@ -10,6 +10,7 @@
 //!    on screen in click-through windows.
 
 pub mod capture_exclusion;
+pub mod fork;
 pub mod host;
 pub mod raster;
 pub mod settings;

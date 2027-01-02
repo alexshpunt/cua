@@ -4,7 +4,7 @@
 //! Where Windows draws the agent cursors of [`cursor_overlay::OVERLAY`].
 
 #[cfg(target_os = "windows")]
-mod layered;
+pub(crate) mod layered;
 
 #[cfg(target_os = "windows")]
 pub use layered::CaptureExcluder;

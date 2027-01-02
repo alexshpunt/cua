@@ -167,7 +167,7 @@ pub fn sanitize_session_label(input: &str) -> Option<String> {
     Some(format!("{kept}…"))
 }
 
-fn font() -> Option<&'static fontdue::Font> {
+pub(crate) fn font() -> Option<&'static fontdue::Font> {
     static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
     FONT.get_or_init(|| {
         let bytes: &[u8] = include_bytes!("../assets/Inter.ttf");
