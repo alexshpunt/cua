@@ -5,7 +5,7 @@ name: Fork Windows build
 
 on:
   push:
-    branches: [pi-computer-use-next]
+    branches: [pi-computer-use-next, "pi-computer-use-next-*"]
     paths: ["libs/cua-driver/**", ".github/workflows/fork-windows-build.yml"]
   workflow_dispatch:
 
