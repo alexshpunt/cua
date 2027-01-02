@@ -205,6 +205,8 @@ pub enum WindowDetail {
     Linux,
     Windows {
         minimized: bool,
+        /// What the window is when it belongs to no application.
+        kind: Option<&'static str>,
     },
     Macos {
         layer: i32,

@@ -7,6 +7,7 @@ pub(crate) mod apps;
 pub(crate) mod combo;
 pub(crate) mod edit;
 pub(crate) mod installed_apps;
+pub(crate) mod special;
 pub mod windows;
 
 pub use apps::list_processes;

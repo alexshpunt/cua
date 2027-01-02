@@ -28,6 +28,7 @@ pub(crate) fn record(window: WindowInfo, app: String) -> WindowRecord {
         z_index: None,
         native: WindowDetail::Windows {
             minimized: window.minimized,
+            kind: None,
         },
     }
 }
@@ -40,13 +41,22 @@ fn process_names() -> HashMap<u32, String> {
 /// `EnumWindows` reports front to back. The shell's immersive windows, which it
 /// skips and which have no order, follow at the bottom.
 pub(crate) fn list(scope: WindowScope<'_>) -> WindowInventory {
-    let windows = win32::list_windows(scope.pid);
+    let special = win32::special::list(scope.pid);
+    let kinds: HashMap<_, _> = special.iter().map(|(w, kind)| (w.hwnd, *kind)).collect();
+    let mut windows = win32::list_windows(scope.pid);
+    // Some special windows have a title, so the list can have them already.
+    windows.retain(|window| !kinds.contains_key(&window.hwnd));
+    windows.extend(special.into_iter().map(|(window, _)| window));
     let names = process_names();
     let total = windows.len();
     let ranked = windows.into_iter().enumerate().map(|(slot, window)| {
         let app = names.get(&window.pid).cloned().unwrap_or_default();
         WindowRecord {
             z_index: Some(z_index_from_front_to_back(total, slot)),
+            native: WindowDetail::Windows {
+                minimized: window.minimized,
+                kind: kinds.get(&window.hwnd).copied(),
+            },
             ..record(window, app)
         }
     });

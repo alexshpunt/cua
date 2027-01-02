@@ -171,7 +171,9 @@ fn window_is_on_screen(minimized: bool, cloaked: Option<bool>, width: i32, heigh
 
 /// Resolve one exact Win32 window without enumerating the desktop.
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
-    exact_window_from_probe(pid, hwnd, window_info_by_handle)
+    exact_window_from_probe(pid, hwnd, |hwnd| {
+        super::special::find(hwnd).or_else(|| window_info_by_handle(hwnd))
+    })
 }
 
 /// Outcome of validating a caller-supplied `(pid, window_id)` pair.
@@ -700,7 +702,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     TRUE
 }
 
-fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
+pub(super) fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
     unsafe {
         let mut rect = RECT::default();
         // Try DwmGetWindowAttribute for accurate bounds (excludes drop shadow on W11).
@@ -723,7 +725,7 @@ fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
     }
 }
 
-fn window_class_name(hwnd: HWND) -> String {
+pub(super) fn window_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     if n <= 0 {

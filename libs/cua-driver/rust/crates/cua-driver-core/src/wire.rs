@@ -125,9 +125,12 @@ pub(crate) fn window(window: &WindowRecord) -> Value {
                 record[side] = value.clone();
             }
         }
-        WindowDetail::Windows { minimized } => {
+        WindowDetail::Windows { minimized, kind } => {
             record["layer"] = json!(0);
             record["minimized"] = json!(minimized);
+            if let Some(kind) = kind {
+                record["kind"] = (*kind).into();
+            }
         }
         WindowDetail::Macos {
             layer,
@@ -479,11 +482,18 @@ mod tests {
             (&linux["window_id"], &linux["pid"]),
             (&json!(48234499), &json!(4321))
         );
-        let windows = window(&listed(WindowDetail::Windows { minimized: true }));
+        let of = |kind| {
+            window(&listed(WindowDetail::Windows {
+                minimized: true,
+                kind,
+            }))
+        };
         assert_eq!(
-            (&windows["layer"], &windows["minimized"]),
+            (&of(None)["layer"], &of(None)["minimized"]),
             (&json!(0), &json!(true))
         );
+        assert!(of(None).get("kind").is_none());
+        assert_eq!(of(Some("taskbar"))["kind"], "taskbar");
         let mac = |kind| {
             window(&listed(WindowDetail::Macos {
                 layer: 0,

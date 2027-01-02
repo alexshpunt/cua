@@ -85,7 +85,10 @@ mod tests {
             frame: Frame::Pixels(0, 0, 1, 1),
             on_screen: true,
             z_index: None,
-            native: WindowDetail::Windows { minimized: false },
+            native: WindowDetail::Windows {
+                minimized: false,
+                kind: None,
+            },
         }
     }
 
