@@ -172,6 +172,8 @@ mod capture_scale;
 mod capture_source;
 #[cfg(target_os = "windows")]
 mod clipboard;
+#[cfg(target_os = "windows")]
+mod minimized_peek;
 #[cfg(any(target_os = "windows", test))]
 mod print_window_hint;
 

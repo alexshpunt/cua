@@ -62,8 +62,8 @@ pub(crate) fn extend_schema(tool: &str, properties: &mut Map<String, Value>) {
             "type": "string",
             "enum": ["refuse", "peek"],
             "description": "Windows: how to read the picture of a minimized window. \"peek\" \
-                shows the window transparent and behind all others for the picture, and then \
-                minimizes it again. Default \"refuse\"."
+                shows the window transparent for the picture, and then minimizes it again. \
+                The person sees nothing of it. Default \"refuse\"."
         }}),
         _ => return,
     };

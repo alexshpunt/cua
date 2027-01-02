@@ -215,6 +215,8 @@ pub struct ShotRequest {
     pub deadline: Instant,
     /// Nothing else is read, as for a live preview.
     pub image_only: bool,
+    /// Show a minimized window transparent for the picture (`crate::fork`).
+    pub peek: bool,
 }
 
 /// The pixels of a window.

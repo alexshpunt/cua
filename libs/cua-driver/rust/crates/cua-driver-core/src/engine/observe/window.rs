@@ -373,6 +373,7 @@ async fn shoot<B: Os>(seen: &Seen<B>, read: &WindowRead) -> Option<(ShotRead, Du
         },
         deadline: started + limit,
         image_only: !read.view.options.tree_read,
+        peek: read.call.minimized_peek,
     };
     let recorder = ShotRecorder::new();
     let recorded = recorder.clone();

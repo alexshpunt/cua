@@ -434,6 +434,9 @@ fn monitors_cover(target: Bounds, monitors: &[Bounds]) -> bool {
 /// surfaces that PrintWindow can't reach, as long as the window is on-screen
 /// (the daemon's typical case — see module docs).
 unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32, FrameGeometry)> {
+    if crate::minimized_peek::is_ghost(hwnd) {
+        bail!("screen-region fallback: the window is transparent for this capture");
+    }
     // Under Per-Monitor V2 DPI awareness, GetWindowRect already returns
     // PHYSICAL pixels (coordinate virtualization only applies to
     // DPI-unaware/system-aware processes), and BitBlt operates in physical
@@ -525,6 +528,7 @@ fn screenshot_window_mapped(
         };
         let target = HWND(hwnd as *mut _);
         (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0) != 0
+            && !crate::minimized_peek::is_ghost(target)
     };
 
     let primary_error = if layered {
@@ -1062,7 +1066,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     // autonomous-test journal). On older Windows / GPU stalls / cloaked
     // windows WGC may fail; fall back to the screen-region BitBlt
     // path, then to PrintWindow as a last resort.
-    if crate::input::is_xaml_host_hwnd(hwnd_raw) {
+    if crate::input::is_xaml_host_hwnd(hwnd_raw) && !crate::minimized_peek::is_ghost(hwnd) {
         match screenshot_window_via_wgc_checked(hwnd_raw) {
             Ok((pixels, w, h, geometry)) => {
                 return Ok((

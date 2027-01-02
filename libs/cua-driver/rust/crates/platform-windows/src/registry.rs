@@ -64,6 +64,7 @@ pub(crate) mod native {
     ) -> Wire {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
         crate::pin_mta_or_warn();
+        crate::minimized_peek::recover_stale();
         let mut r = Wire::new_with_protected_consent_provider(provider);
         let state = State::new(None, cursor_overlay_enabled);
         r.install_desktop(

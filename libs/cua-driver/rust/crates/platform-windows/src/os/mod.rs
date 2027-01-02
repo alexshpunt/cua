@@ -175,8 +175,8 @@ impl Os for Native {
     fn walk_tree(&self, window: &observe::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot> {
         observe::walk(window, walk)
     }
-    fn capture_window(&self, window: &observe::Window, _request: ShotRequest) -> ShotRead {
-        observe::capture(window).into()
+    fn capture_window(&self, window: &observe::Window, request: ShotRequest) -> ShotRead {
+        observe::capture(window, request.peek).into()
     }
     fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         Ok(observe::facts(window))

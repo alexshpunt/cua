@@ -5,7 +5,7 @@
 //! questions, bounds them and words the answer.
 
 use crate::{
-    capture, input,
+    capture, input, minimized_peek,
     uia::{
         self,
         snapshot::{SnapshotKind, UiaSnapshot},
@@ -105,10 +105,17 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
 }
 
 /// A minimized window has nothing to capture, and the error says so: the
-/// caller restores it instead of retrying (#1973).
-pub(crate) fn capture(window: &Window) -> Result<WindowShot, Refusal> {
+/// caller restores it instead of retrying (#1973), or asks for a peek.
+pub(crate) fn capture(window: &Window, peek: bool) -> Result<WindowShot, Refusal> {
     let hwnd = window.target.window.0;
-    let read = capture::screenshot_window_image_with_source(hwnd);
+    let shoot = || capture::screenshot_window_image_with_source(hwnd);
+    let read = if peek && input::window_is_iconic(hwnd) {
+        minimized_peek::run(hwnd, shoot, |(image, ..)| {
+            minimized_peek::is_flat_frame(&image.pixels)
+        })
+    } else {
+        shoot()
+    };
     let (image, source, crop) = read.map_err(|error| {
         let code = if input::window_is_iconic(hwnd) {
             RefusalCode::WindowMinimized

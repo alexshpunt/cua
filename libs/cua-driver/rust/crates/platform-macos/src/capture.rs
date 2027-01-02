@@ -791,6 +791,7 @@ pub(crate) fn native_image_within(
         cap: 0,
         deadline: effective_deadline,
         image_only: true,
+        peek: false,
     };
     let result = capture_window(seen, now, off_space, request, false, &ShotRecorder::noop())
         .0

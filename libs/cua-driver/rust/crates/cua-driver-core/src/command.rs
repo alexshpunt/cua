@@ -39,6 +39,8 @@ pub struct Call {
     /// Only the accessibility of the element may act, in the background
     /// (`crate::fork`).
     pub uia_only: bool,
+    /// Show a minimized window transparent for its picture.
+    pub minimized_peek: bool,
 }
 
 impl Call {
