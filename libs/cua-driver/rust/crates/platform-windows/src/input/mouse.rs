@@ -1358,16 +1358,17 @@ pub(super) const WHEEL_DELTA: i32 = 120;
 
 /// Turn the wheel at a screen point. Windows routes it to the window under the
 /// pointer, not to the foreground one. Positive ticks scroll up, or right.
+///
+/// The pointer stays there. Windows can choose the receiver after it goes back,
+/// and nothing reports when the wheel arrived.
 pub(crate) fn wheel(at: (i32, i32), ticks: i32, horizontal: bool) -> Result<()> {
     let flag = if horizontal {
         MOUSEEVENTF_HWHEEL
     } else {
         MOUSEEVENTF_WHEEL
     };
-    let pointer = BorrowedPointer::take();
     let _ = unsafe { SetCursorPos(at.0, at.1) };
     let sent = insert(&[mouse_input((0, 0), WHEEL_DELTA * ticks, flag)]);
-    pointer.give_back(at, Duration::from_millis(20));
     anyhow::ensure!(sent, "SendInput did not insert the wheel event");
     Ok(())
 }
