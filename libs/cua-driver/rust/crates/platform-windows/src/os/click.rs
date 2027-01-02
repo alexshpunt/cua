@@ -227,7 +227,11 @@ impl Native {
     /// the resulting state.
     async fn bg_pointer(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, mut aim } = act;
-        let transport = match aim.send_behind(input.action).await {
+        let sent = match crate::fork::refuse_messages(&input.call) {
+            Ok(()) => aim.send_behind(input.action).await,
+            Err(refusal) => Err(refusal),
+        };
+        let transport = match sent {
             Ok(transport) => transport,
             Err(refusal) => return Err(after_failed_calls(refusal, &aim.failed)),
         };

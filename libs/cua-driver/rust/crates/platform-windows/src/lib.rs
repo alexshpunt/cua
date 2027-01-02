@@ -38,6 +38,8 @@ pub mod dpi;
 mod events;
 #[cfg(target_os = "windows")]
 mod focus;
+#[cfg(target_os = "windows")]
+mod fork;
 mod health_report;
 #[cfg(target_os = "windows")]
 mod os;

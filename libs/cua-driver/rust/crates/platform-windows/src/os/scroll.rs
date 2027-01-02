@@ -164,6 +164,7 @@ impl Native {
 
     async fn bg_scroll(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
+        crate::fork::refuse_messages(&input.call)?;
         let hwnd = aim.target.hwnd;
         if let Some(wheel) = aim.wheel {
             return turn_wheel(&input.action, aim.target, wheel).await;

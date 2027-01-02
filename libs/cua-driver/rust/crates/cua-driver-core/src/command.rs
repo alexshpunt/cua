@@ -36,6 +36,9 @@ pub struct Call {
     /// The desktop screenshot and action selector. Omission means "primary".
     pub display_id: Option<String>,
     pub capture_id: Option<String>,
+    /// Only the accessibility of the element may act, in the background
+    /// (`crate::fork`).
+    pub uia_only: bool,
 }
 
 impl Call {

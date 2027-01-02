@@ -442,6 +442,7 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
         return schema;
     };
+    crate::fork::extend_schema(tool_name, properties);
     // Dispatch reads `session` for every tool, so every closed schema must admit it.
     if closed {
         properties
