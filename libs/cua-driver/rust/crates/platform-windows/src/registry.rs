@@ -110,6 +110,7 @@ pub(crate) mod native {
         r.register_browser(Arc::new(crate::browser_platform::WindowsBrowserPlatform));
         r.register_recording_tools();
         r.register_session_tools();
+        crate::os::register_fork_tools(&mut r);
         r
     }
 

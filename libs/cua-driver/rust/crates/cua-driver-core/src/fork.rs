@@ -49,6 +49,11 @@ pub(crate) fn extend_element(node: &Node<'_>, entry: &mut Value) {
     }
 }
 
+/// The risk class of a tool of the fork, in the terms of `wire::inventory`.
+pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
+    (tool == "set_window_state").then_some("r1")
+}
+
 /// Arguments of the fork for a tool of upstream.
 pub(crate) fn extend_schema(tool: &str, properties: &mut Map<String, Value>) {
     let extra = match tool {

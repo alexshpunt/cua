@@ -58,7 +58,7 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
         "create_space" | "fork_space" | "delete_space" | "stop_space" | "start_space"
         | "space_bash" | "share_tcp_port" | "stop_tcp_share" | "get_desktop_state"
         | "get_window_state" | "kill_app" | "stop_recording" => "r3",
-        _ => return None,
+        _ => return crate::fork::reviewed_class(tool),
     })
 }
 pub fn risk_metadata_json(tool: &str) -> Value {

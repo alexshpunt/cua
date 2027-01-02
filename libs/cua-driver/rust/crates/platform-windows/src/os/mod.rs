@@ -25,6 +25,7 @@ mod scroll;
 pub(crate) mod target;
 mod text;
 mod value;
+mod window_state;
 mod windows;
 
 use crate::{
@@ -348,6 +349,11 @@ pub(crate) fn live_uia_root_snapshot() -> crate::uia::snapshot::UiaSnapshot {
         &mut [node],
         crate::uia::snapshot::SnapshotKind::Uia,
     )
+}
+
+/// The tools that only this fork has.
+pub(crate) fn register_fork_tools(wire: &mut cua_driver_core::wire::Wire) {
+    window_state::register(wire);
 }
 
 /// Run `job` where it may block, in the order of the call.
