@@ -35,8 +35,9 @@ enum Route {
     PostToPage,
     /// The element that advertises the chord as its accelerator.
     Accelerator,
-    /// The command of the window's own menu bar.
-    MenuCommand,
+    /// The command of the window's own menu bar. Without one, `or_post` posts
+    /// the chord.
+    MenuCommand { or_post: bool },
 }
 
 type Act = Aimed<Native, Key, Aim>;
@@ -83,7 +84,11 @@ impl Native {
     /// session stays visible.
     async fn key_show(&self, act: &Act) {
         let Aim { target, route } = &act.aim;
-        if act.input.point.is_none() && matches!(route, Route::Post | Route::PostToPage) {
+        let posts = !matches!(
+            route,
+            Route::Accelerator | Route::MenuCommand { or_post: false }
+        );
+        if act.input.point.is_none() && posts {
             let center = target.element().map(|element| element.center);
             self.show_keys(&act.input.call, target.hwnd, center);
         }
@@ -95,8 +100,7 @@ impl Native {
 }
 
 impl Native {
-    /// The command a background chord stands for, where the target drops the
-    /// chord itself.
+    /// The command a background chord stands for.
     async fn control_key(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let action = &act.input.action;
         let mut keys = action.modifiers.clone();
@@ -104,7 +108,14 @@ impl Native {
         let done = match act.aim.route {
             Route::Post | Route::PostToPage => return Ok(Attempt::Fallback),
             Route::Accelerator => invoke_accelerator(act.aim.target.hwnd, keys.join("+")).await?,
-            Route::MenuCommand => post_menu_command(&act.aim.target, keys).await?,
+            Route::MenuCommand { or_post } => {
+                let sent = post_menu_command(&act.aim.target, keys).await?;
+                if sent.is_none() && or_post {
+                    act.aim.route = Route::Post;
+                    return Ok(Attempt::Fallback);
+                }
+                sent.ok_or_else(|| delivery::dropped(act.aim.target.hwnd, Event::KeyCombo))?
+            }
         };
         Ok(Attempt::Done(done))
     }
@@ -202,12 +213,12 @@ async fn background_route(input: &Input<Native, Key>, target: &Target) -> Result
             element,
         )
         .await;
+    // A menu command applies to the entire window. Never substitute
+    // it for input aimed at a control or a guessed window of the PID.
+    if chord && untargeted && !input.call.desktop_scope && input.window_id.is_some() {
+        return Ok(Route::MenuCommand { or_post: !dropped });
+    }
     if dropped {
-        // A menu command applies to the entire window. Never substitute
-        // it for input aimed at a control or a guessed window of the PID.
-        if chord && untargeted && !input.call.desktop_scope && input.window_id.is_some() {
-            return Ok(Route::MenuCommand);
-        }
         return Err(delivery::dropped(hwnd, event));
     }
     let Some(element) = element.filter(|_| crate::input::has_chromium_descendant(hwnd)) else {
@@ -243,11 +254,11 @@ async fn invoke_accelerator(hwnd: u64, keys: String) -> Result<DeliveryOutcome, 
     }
 }
 
-async fn post_menu_command(target: &Target, keys: Vec<String>) -> Result<DeliveryOutcome, Refusal> {
+async fn post_menu_command(
+    target: &Target,
+    keys: Vec<String>,
+) -> Result<Option<DeliveryOutcome>, Refusal> {
     let (pid, hwnd, name) = (target.pid, target.hwnd, keys.join("+"));
-    blocking(move || crate::input::menu_shortcut::try_post(pid, hwnd, &keys))
-        .await?
-        .ok_or_else(|| delivery::dropped(hwnd, Event::KeyCombo))?;
-    let sent = posted();
-    Ok(sent.by(format!("the menu command for {name}")))
+    let sent = blocking(move || crate::input::menu_shortcut::try_post(pid, hwnd, &keys)).await?;
+    Ok(sent.map(|()| posted().by(format!("the menu command for {name}"))))
 }

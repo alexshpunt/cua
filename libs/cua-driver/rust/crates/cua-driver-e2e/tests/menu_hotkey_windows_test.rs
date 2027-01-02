@@ -5,8 +5,8 @@
 #![cfg(target_os = "windows")]
 
 use cua_driver_testkit::e2e::{
-    execute_case, native_background_case, recording_evidence, CaseSpec, DriverRoute, Evidence,
-    Observation, OracleKind, RefusalCode, Targeting,
+    execute_case, native_background_case, recording_evidence, CaseSpec, DriverRoute, Observation,
+    OracleKind, Targeting,
 };
 use cua_driver_testkit::{Driver, McpDriver};
 use serde_json::json;
@@ -188,12 +188,30 @@ fn background_hotkey_posts_a_command_enabled_only_when_its_popup_initializes() {
 
 #[test]
 #[ignore = "requires a Windows desktop and a built driver"]
-fn unavailable_menu_shortcuts_refuse_without_a_command_or_bare_key() {
-    let case = menu_case("menu_hotkey_unavailable")
-        .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
-    run_menu_case(case, &[], |driver, window_id, oracles| {
-        // Ctrl+T comes first: a later refresh would gray it before its own call.
-        for key in ["t", "d", "b", "f", "r", "p", "z"] {
+fn unavailable_menu_shortcuts_post_the_chord_without_a_command() {
+    // Ctrl+T comes first: a later refresh would gray it before its own call.
+    let keys = [
+        ("t", 0x14),
+        ("d", 0x20),
+        ("b", 0x30),
+        ("f", 0x21),
+        ("r", 0x13),
+        ("p", 0x19),
+        ("z", 0x2C),
+    ];
+    let posted: Vec<(u32, usize, isize)> = keys
+        .iter()
+        .flat_map(|(key, scan)| {
+            let (key, down) = (
+                key.to_ascii_uppercase().as_bytes()[0].into(),
+                scan << 16 | 1,
+            );
+            [(WM_KEYDOWN, key, down), (WM_KEYUP, key, down | 0xC000_0000)]
+        })
+        .collect();
+    let case = menu_case("menu_hotkey_unavailable");
+    run_menu_case(case, &posted, |driver, window_id, oracles| {
+        for (key, _) in keys {
             let response = driver.call(
                 "press_key",
                 json!({
@@ -201,15 +219,9 @@ fn unavailable_menu_shortcuts_refuse_without_a_command_or_bare_key() {
                     "key": key, "modifiers": ["ctrl"], "delivery_mode": "background"
                 }),
             );
-            assert!(response.is_error(), "Ctrl+{key}: {}", response.text());
-            assert_eq!(response.structured()["code"], "background_unavailable");
-            assert_eq!(response.action_effect(), Some("refused"));
+            assert!(!response.is_error(), "Ctrl+{key}: {}", response.text());
+            assert_eq!(response.action_effect(), Some("unverifiable"));
         }
-        Observation::refused(
-            RefusalCode::BackgroundUnavailable,
-            oracles,
-            "no unique enabled shortcut",
-            Evidence::default(),
-        )
+        Observation::delivered_with_fixture_state(oracles)
     });
 }
