@@ -1210,10 +1210,19 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
     let sent = press_at(at, press);
     pointer.give_back(at, Duration::from_millis(120));
     sent?;
-    let now = unsafe { GetForegroundWindow() };
-    if crate::win32::foreground_after_click_matches(front.target, &visible, now.0 as u64) {
-        return Ok(());
-    }
+    let sent_at = Instant::now();
+    let now = loop {
+        let now = unsafe { GetForegroundWindow() };
+        if crate::win32::foreground_after_click_matches(front.target, &visible, now.0 as u64) {
+            return Ok(());
+        }
+        // The program of a tray icon puts a hidden window in front before its menu.
+        let may_show_menu = !unsafe { IsWindowVisible(now) }.as_bool();
+        if !may_show_menu || sent_at.elapsed() >= MENU_OPENING {
+            break now;
+        }
+        sleep(Duration::from_millis(10));
+    };
     let detail = format!(
         "the click was sent, and {}, which the window did not open, is in front now",
         window_label(now)
@@ -1373,6 +1382,8 @@ pub(crate) fn drag_desktop(hwnd: u64, path: &DragPath, drag: &Drag) -> Result<()
 /// detent of the physical mouse wheel.
 pub(super) const WHEEL_DELTA: i32 = 120;
 
+/// How long a program can take from the click on its tray icon to its menu.
+const MENU_OPENING: Duration = Duration::from_millis(500);
 /// How long Windows needs to see which window is under the pointer. A wheel that
 /// comes sooner after the move is lost or goes to the window that was there before.
 pub(super) const WHEEL_ROUTING: Duration = Duration::from_millis(40);
