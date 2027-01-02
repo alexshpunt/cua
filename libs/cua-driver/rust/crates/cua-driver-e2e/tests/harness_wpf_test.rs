@@ -1351,7 +1351,7 @@ fn harness_winforms_background_list_item_click_selects() {
         "winforms",
         "left_click",
         Targeting::Ax,
-        DriverRoute::UiaSelection,
+        DriverRoute::PostMessage,
     );
     case.cell_id = "windows-winforms-list-item-left-click-ax-background".into();
     run_native_keyboard_case(case, |pid, wid, state_path, driver| {
@@ -1373,11 +1373,7 @@ fn harness_winforms_background_list_item_click_selects() {
                 "background list item click: {}",
                 response.text()
             );
-            assert!(
-                response.text().contains("SelectionItem.Select"),
-                "list item click took another route: {}",
-                response.text()
-            );
+            assert_eq!(response.action_route(), Some("synthetic_events"));
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 let state = keyboard_fixture_state(state_path);

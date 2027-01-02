@@ -595,12 +595,13 @@ fn empty_window_point(
     ) else {
         panic!("get_window_state reported no screenshot or window bounds: {structured}");
     };
-    // Controls, not the containers (window, document, scroll panes) that
-    // hold them.
+    // Controls, not the containers (window, document, scroll panes, groups)
+    // that hold them.
     let controls: Vec<[f64; 4]> = structured["elements"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|element| element["role"] != "Group")
         .filter_map(|element| {
             let frame = &element["frame"];
             Some([
