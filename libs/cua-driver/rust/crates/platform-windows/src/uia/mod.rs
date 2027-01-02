@@ -57,6 +57,7 @@ mod row_tests;
 pub mod scroll;
 pub mod snapshot;
 pub(crate) mod text;
+pub(crate) mod told_click;
 mod tooltip;
 pub mod windows_enum;
 pub use snapshot::Snapshots;
