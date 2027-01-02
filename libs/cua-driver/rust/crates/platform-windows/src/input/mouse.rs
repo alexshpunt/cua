@@ -8,7 +8,7 @@
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
 
 use super::inject::{point_in_window_bounds, NoActivateGuard};
-use super::key_state::{mouse_flags, HeldKeys};
+use super::key_state;
 use super::refuse_uipi;
 use crate::focus::{self, foreground_refused, window_label, Fronted};
 use anyhow::{anyhow, bail, Result};
@@ -401,7 +401,7 @@ fn post_click_on(
 
     let (down_msg, double_msg, up_msg, mk_flag) = button_messages(button);
     let lparam = make_lparam(x, y);
-    let held = mouse_flags(modifiers);
+    let held = key_state::mouse_flags(modifiers);
     let wdown = WPARAM(mk_flag as usize | held);
     let wup = WPARAM(held);
     let wants_double = unsafe { (GetClassLongPtrW(hwnd, GCL_STYLE) as u32 & CS_DBLCLKS.0) != 0 };
@@ -412,7 +412,7 @@ fn post_click_on(
     // categorically non-activatable until the complete burst has settled.
     let (_worker, prev_fg) = focus::behind(target_root)?;
     let _noact = NoActivateGuard::arm(hwnd);
-    let _held = HeldKeys::hold(hwnd, modifiers, 3 * count)?;
+    let _held = key_state::HeldKeys::hold(hwnd, modifiers, 3 * count)?;
     let unavailable = |error: Error| anyhow!("target thread: {error}");
     for i in 0..count {
         let press_msg = posted_press_message(down_msg, double_msg, i, wants_double);
