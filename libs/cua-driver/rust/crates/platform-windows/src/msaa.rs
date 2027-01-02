@@ -191,10 +191,9 @@ unsafe fn walk(
 
     let mut next_parent = parent_index;
     if is_actionable || has_content {
-        let element_index = is_actionable.then_some(state.indexed);
-        next_parent = element_index.or(parent_index);
+        let element_index = Some(state.indexed);
+        next_parent = element_index;
         let (center_x, center_y) = rect
-            .filter(|_| is_actionable)
             .map(|(l, t, r, b)| ((l + r) / 2, (t + b) / 2))
             .unwrap_or_default();
         let node = UiaNode {

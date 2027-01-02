@@ -105,7 +105,7 @@ impl TreeRows {
     ) -> Self {
         Self {
             empty: nodes.is_empty(),
-            actionable: nodes.iter().any(|n| row(n).index.is_some()),
+            actionable: nodes.iter().any(|n| crate::fork::is_actionable(&row(n))),
             project: Box::new(move |snapshot, query, visible, text_only| {
                 let rows = nodes.iter().map(&row);
                 let projection = Projection::new(rows, snapshot, query, visible, text_only);

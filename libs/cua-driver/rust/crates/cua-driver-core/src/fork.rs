@@ -4,7 +4,50 @@
 //! What this fork adds to the shared tools. `docs/fork` has the list of the
 //! changes. Upstream files call this module, so a merge meets few lines.
 
+use crate::accessibility::Node;
+use cua_driver_contract::CheckedState;
 use serde_json::{json, Map, Value};
+
+/// What a row of the full tree says beside the row of upstream. The full tree
+/// gives an index and a token to each row, also to a text that has no action.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FullRow {
+    pub class_name: Option<String>,
+    /// Out of view, for example scrolled away.
+    pub offscreen: bool,
+    pub focused: bool,
+    pub expanded: Option<bool>,
+    pub checked: Option<CheckedState>,
+    /// The selection alone. Upstream puts the state of a check box there too.
+    pub selected: Option<bool>,
+}
+
+/// Whether a row can be used. In the full tree an index does not say this.
+pub(crate) fn is_actionable(node: &Node<'_>) -> bool {
+    node.index.is_some() && (node.full.is_none() || !node.actions.is_empty())
+}
+
+/// Add what only the full tree knows to a structured row.
+pub(crate) fn extend_element(node: &Node<'_>, entry: &mut Value) {
+    let Some(full) = node.full else {
+        return;
+    };
+    entry["actionable"] = is_actionable(node).into();
+    entry["selected"] = json!(full.selected);
+    for (key, value) in [
+        ("name", json!(node.name)),
+        ("class_name", json!(full.class_name)),
+        ("offscreen", json!(full.offscreen.then_some(true))),
+        ("focused", json!(full.focused.then_some(true))),
+        ("expanded", json!(full.expanded)),
+        ("checked", json!(full.checked)),
+    ] {
+        entry[key] = value;
+    }
+    if let Value::Object(entry) = entry {
+        entry.retain(|_, value| !value.is_null());
+    }
+}
 
 /// Arguments of the fork for a tool of upstream.
 pub(crate) fn extend_schema(tool: &str, properties: &mut Map<String, Value>) {
@@ -32,6 +75,52 @@ pub(crate) fn extend_schema(tool: &str, properties: &mut Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_of_the_full_tree_has_a_token_and_is_not_actionable() {
+        let full = FullRow {
+            class_name: Some("TextBlock".into()),
+            offscreen: true,
+            ..Default::default()
+        };
+        let text = Node {
+            index: Some(4),
+            role: "Text",
+            name: Some("Total"),
+            label: Some("Total"),
+            full: Some(&full),
+            ..Default::default()
+        };
+        assert!(!is_actionable(&text));
+        let row = text.element(Some(7)).unwrap();
+        assert!(row["element_token"].is_string());
+        assert_eq!(row["actionable"], false);
+        assert_eq!(row["name"], "Total");
+        assert_eq!(row["class_name"], "TextBlock");
+        assert_eq!(row["offscreen"], true);
+        assert!(row.get("focused").is_none() && row.get("checked").is_none());
+    }
+
+    #[test]
+    fn the_state_of_a_check_box_is_not_a_selection() {
+        let actions = ["toggle".to_owned()];
+        let full = FullRow {
+            checked: Some(CheckedState::Checked),
+            ..Default::default()
+        };
+        let node = Node {
+            index: Some(0),
+            role: "CheckBox",
+            selected: Some(true),
+            actions: &actions,
+            full: Some(&full),
+            ..Default::default()
+        };
+        let row = node.element(None).unwrap();
+        assert_eq!(row["checked"], true);
+        assert_eq!(row["actionable"], true);
+        assert!(row.get("selected").is_none());
+    }
 
     #[test]
     fn an_argument_of_the_fork_is_accepted_only_by_its_tool() {

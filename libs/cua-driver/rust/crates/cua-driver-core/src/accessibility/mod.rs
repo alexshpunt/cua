@@ -93,6 +93,8 @@ pub struct Node<'a> {
     pub custom_actions: &'a [ElementCustomAction],
     pub frame: Option<Frame>,
     pub notes: &'a [RowNote<'a>],
+    /// The rest of a row of the full tree.
+    pub full: Option<&'a crate::fork::FullRow>,
 }
 
 impl Node<'_> {
@@ -206,6 +208,7 @@ impl Node<'_> {
         if let Some(frame) = self.frame.as_ref().and_then(Frame::json) {
             entry["frame"] = frame;
         }
+        crate::fork::extend_element(self, &mut entry);
         Some(entry)
     }
 }

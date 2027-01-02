@@ -50,6 +50,7 @@ pub(crate) mod click;
 pub mod fg_bypass;
 pub(crate) mod focused_document;
 pub(crate) mod focused_element;
+mod full_tree;
 pub(crate) mod nav;
 #[cfg(test)]
 mod row_tests;
@@ -109,12 +110,13 @@ pub struct UiaNode {
     /// level). Defaults to 0 when the node came from a builder that
     /// doesn't track depth.
     pub depth: usize,
-    /// `element_index` of the nearest actionable ancestor, if any.
+    /// `element_index` of the nearest ancestor with a row, if any.
     /// Mirrors the text's parent-of-this-row.
     pub parent_element_index: Option<usize>,
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
     pub in_web_content: bool,
+    pub full: cua_driver_core::fork::FullRow,
 }
 
 impl UiaNode {
@@ -147,6 +149,7 @@ impl UiaNode {
                     b.saturating_sub(t).max(0) as u32,
                 )
             }),
+            full: Some(&self.full),
             ..Default::default()
         }
     }
@@ -201,8 +204,11 @@ fn exact_menu_path_matches(nodes: &[UiaNode], path: &[String]) -> Vec<usize> {
             let parent = n
                 .parent_element_index
                 .and_then(|index| positions.get(&index).copied());
-            if let Some(index) = n.element_index {
-                positions.insert(index, i);
+            // A named bar without an action is no step of the path. What it
+            // holds belongs to the next item above it.
+            let place = (!n.actions.is_empty()).then_some(i).or(parent);
+            if let Some((index, place)) = n.element_index.zip(place) {
+                positions.insert(index, place);
             }
             let name = n
                 .name
@@ -752,13 +758,9 @@ fn emit_cached_node(
     let document = control_type.eq_ignore_ascii_case("Document");
     let mut emitted_parent: Option<usize> = parent_index;
     if is_actionable || has_content {
-        let element_index = is_actionable.then_some(state.indexed);
-        emitted_parent = element_index.or(parent_index);
-        let (center_x, center_y, rect) = if is_actionable {
-            read_cached_bounding_rect_full(element)
-        } else {
-            (0, 0, None)
-        };
+        let element_index = Some(state.indexed);
+        emitted_parent = element_index;
+        let (center_x, center_y, rect) = read_cached_bounding_rect_full(element);
         let node = UiaNode {
             element_index,
             control_type,
@@ -777,6 +779,7 @@ fn emit_cached_node(
             depth,
             parent_element_index: parent_index,
             in_web_content,
+            full: full_tree::read(element),
             ..Default::default()
         };
         let line = Some(node.row().text(PLATFORM));
@@ -1105,6 +1108,28 @@ mod tests {
         assert!(!accepts(Some(HWND::default())));
         assert!(accepts(Some(settings)));
         assert!(accepts(Some(settings_core)));
+    }
+
+    #[test]
+    fn a_named_bar_of_the_full_tree_is_no_step_of_a_menu_path() {
+        let row = |index, parent, control_type: &str, name: &str, actions: &[&str]| UiaNode {
+            element_index: Some(index),
+            parent_element_index: parent,
+            control_type: control_type.to_owned(),
+            name: Some(name.to_owned()),
+            actions: actions.iter().map(|&action| action.to_owned()).collect(),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        let nodes = [
+            row(0, None, "Window", "Editor", &[]),
+            row(1, Some(0), "MenuBar", "Application", &[]),
+            row(2, Some(1), "MenuItem", "File", &["expand"]),
+            row(3, Some(2), "MenuItem", "Save", &["invoke"]),
+        ];
+        let path = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+        assert_eq!(exact_menu_path_matches(&nodes, &path(&["File"])), [2]);
+        assert_eq!(exact_menu_path_matches(&nodes, &path(&["File", "Save"])), [3]);
     }
 
     #[test]

@@ -69,6 +69,7 @@ impl Client {
         let mut complete = true;
         for &property in super::NODE_PROPERTIES
             .iter()
+            .chain(super::full_tree::PROPERTIES)
             .chain(super::ACTIONS.iter().map(|(property, _)| property))
         {
             complete &= one.AddProperty(property).is_ok();
