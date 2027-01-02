@@ -68,11 +68,12 @@ pub(crate) mod native {
         crate::human_input::start();
         let mut r = Wire::new_with_protected_consent_provider(provider);
         let state = State::new(None, cursor_overlay_enabled);
+        let native = Native {
+            state: state.clone(),
+            host,
+        };
         r.install_desktop(
-            Native {
-                state: state.clone(),
-                host,
-            },
+            native.clone(),
             Arc::new(crate::clipboard::WindowsClipboard::new()),
         );
         // Snapshot running PIDs directly from ToolHelp so `launch_app` ownership
@@ -111,7 +112,7 @@ pub(crate) mod native {
         r.register_browser(Arc::new(crate::browser_platform::WindowsBrowserPlatform));
         r.register_recording_tools();
         r.register_session_tools();
-        crate::os::register_fork_tools(&mut r);
+        crate::os::register_fork_tools(&mut r, native);
         r
     }
 

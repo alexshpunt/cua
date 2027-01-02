@@ -641,7 +641,7 @@ fn whole((x, y): (f64, f64)) -> (i32, i32) {
     (x.round() as i32, y.round() as i32)
 }
 
-fn pointer_position() -> Option<(i32, i32)> {
+pub(super) fn pointer_position() -> Option<(i32, i32)> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.ok()?;
     Some((point.x, point.y))
@@ -734,7 +734,7 @@ impl Drop for Raised {
     }
 }
 
-fn insert(events: &[INPUT]) -> bool {
+pub(super) fn insert(events: &[INPUT]) -> bool {
     events.is_empty()
         || unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize
             == events.len()
@@ -776,7 +776,7 @@ impl Drop for HeldKeys {
     }
 }
 
-fn mouse_input((dx, dy): (i32, i32), data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+pub(super) fn mouse_input((dx, dy): (i32, i32), data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -795,7 +795,7 @@ fn mouse_input((dx, dy): (i32, i32), data: i32, flags: MOUSE_EVENT_FLAGS) -> INP
 /// The event at a screen point, in coordinates that span the union of all
 /// monitors: without VIRTUALDESK they are relative to the primary one only
 /// (#1979).
-fn at_point((x, y): (i32, i32), flags: MOUSE_EVENT_FLAGS) -> INPUT {
+pub(super) fn at_point((x, y): (i32, i32), flags: MOUSE_EVENT_FLAGS) -> INPUT {
     let metric = |index| unsafe { GetSystemMetrics(index) };
     let at = crate::virtualdesk::to_virtualdesk_absolute(
         x,
@@ -1126,7 +1126,7 @@ fn click_hit_result(
     }
 }
 
-fn await_click_point_owned(front: &Fronted, at: (i32, i32)) -> Result<HWND> {
+pub(super) fn await_click_point_owned(front: &Fronted, at: (i32, i32)) -> Result<HWND> {
     let deadline = Dispatch::current().limit(Instant::now() + DRAG_START_HIT_TEST_TIMEOUT);
     let step = Duration::from_millis(15);
     let mut hit_root = HWND::default();
@@ -1351,7 +1351,7 @@ pub(crate) fn drag_desktop(hwnd: u64, path: &DragPath, drag: &Drag) -> Result<()
 
 /// Standard wheel notch delta. A `mouseData` value of `±WHEEL_DELTA` is one
 /// detent of the physical mouse wheel.
-const WHEEL_DELTA: i32 = 120;
+pub(super) const WHEEL_DELTA: i32 = 120;
 
 /// Turn the wheel at a screen point. Windows routes it to the window under the
 /// pointer, not to the foreground one. Positive ticks scroll up, or right.
@@ -1379,6 +1379,18 @@ pub(crate) fn wheel_in(
 ) -> Result<()> {
     await_click_point_owned(front, at)?;
     wheel(at, ticks, horizontal)
+}
+
+/// Move the pointer to a point of the window that is in front, and leave it there.
+/// The move goes through the input queue: content that reads only the pointer
+/// stream sees no SetCursorPos.
+pub(crate) fn hover(front: &Fronted, at: (i32, i32)) -> Result<()> {
+    await_click_point_owned(front, at)?;
+    if !move_pointer_for_winui_popup(at)? {
+        let detail = format!("Windows did not place the pointer at {at:?}");
+        return Err(foreground_refused(front.hwnd, detail).into());
+    }
+    Ok(())
 }
 
 /// Return the current foreground window for desktop-scope keyboard and drag

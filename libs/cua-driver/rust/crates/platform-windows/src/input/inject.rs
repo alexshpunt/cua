@@ -235,7 +235,7 @@ fn screen_to_injection_point(sx: i32, sy: i32, virtual_left: i32, virtual_top: i
 }
 
 /// [`screen_to_injection_point`] against the live virtual-desktop origin.
-fn injection_point(sx: i32, sy: i32) -> (i32, i32) {
+pub(super) fn injection_point(sx: i32, sy: i32) -> (i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };

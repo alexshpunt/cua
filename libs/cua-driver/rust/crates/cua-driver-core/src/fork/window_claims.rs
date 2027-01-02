@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions, TryLockError},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{LazyLock, Mutex, MutexGuard},
     time::{Duration, Instant},
 };

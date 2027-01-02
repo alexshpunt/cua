@@ -204,14 +204,15 @@ impl Native {
 }
 
 impl Native {
-    /// WM_*SCROLL addresses the window's scrollbar. Chromium instead needs a
-    /// wheel message for the specific panel under the point.
+    /// WM_*SCROLL addresses the window's scrollbar. A point needs a wheel message
+    /// for the panel under it.
     async fn wheel(&self, input: &Input<Self, Scroll>, target: &Target) -> Result<Wheel, Refusal> {
         let hwnd = target.hwnd;
         let inside = |(x, y): (f64, f64)| x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0;
         if input.window_id.is_none()
             || !input.point.is_some_and(inside)
-            || !crate::input::is_chromium_target_window(hwnd)
+            || !(crate::input::is_chromium_target_window(hwnd)
+                || delivery::posted_wheel_reaches(hwnd))
         {
             return Err(delivery::dropped(hwnd, Event::Scroll));
         }
@@ -223,8 +224,12 @@ impl Native {
         target.refuse_if_window_unanswered().await?;
         let still = target.hold_inactive().await?;
         let receiver = mouse::pointer_receiver(hwnd, target.pid, at.0, at.1);
+        let receiver = receiver.map_err(delivery::undelivered)?;
+        if delivery::reads_only_real_pointer(receiver) {
+            return Err(delivery::dropped(receiver, Event::Scroll));
+        }
         Ok(Wheel {
-            receiver: receiver.map_err(delivery::undelivered)?,
+            receiver,
             at,
             origin,
             _still: still,

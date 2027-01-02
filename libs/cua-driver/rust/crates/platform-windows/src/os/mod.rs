@@ -24,6 +24,7 @@ pub(crate) mod screen;
 mod scroll;
 pub(crate) mod target;
 mod text;
+mod timeline;
 mod value;
 mod window_state;
 mod windows;
@@ -357,8 +358,9 @@ pub(crate) fn live_uia_root_snapshot() -> crate::uia::snapshot::UiaSnapshot {
 }
 
 /// The tools that only this fork has.
-pub(crate) fn register_fork_tools(wire: &mut cua_driver_core::wire::Wire) {
+pub(crate) fn register_fork_tools(wire: &mut cua_driver_core::wire::Wire, os: Native) {
     window_state::register(wire);
+    timeline::register(wire, os);
     cua_driver_core::fork::register_tools(wire);
 }
 

@@ -9,9 +9,16 @@ pub(crate) mod input_lock;
 mod window_claims;
 
 use crate::{
-    accessibility::Node, driver::Command, lanes, os::Os, protocol::ToolResult, wire::Wire,
+    accessibility::Node,
+    action_record::RequestedDelivery,
+    command::Call,
+    driver::Command,
+    lanes,
+    os::{Os, OsCapabilities},
+    protocol::ToolResult,
+    wire::Wire,
 };
-use cua_driver_contract::{CheckedState, RequestedDelivery};
+use cua_driver_contract::CheckedState;
 use serde_json::{json, Map, Value};
 
 /// Whether the host that started this driver asked for a feature of the fork.
@@ -103,7 +110,24 @@ pub(crate) fn extend_element(node: &Node<'_>, entry: &mut Value) {
 
 /// The risk class of a tool of the fork, in the terms of `wire::inventory`.
 pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
-    matches!(tool, "set_window_state" | "claim_window" | "release_window").then_some("r1")
+    let reviewed =
+        is_input(tool) || matches!(tool, "set_window_state" | "claim_window" | "release_window");
+    reviewed.then_some("r1")
+}
+
+/// The tools of the fork that send input to the desktop.
+pub(crate) fn is_input(tool: &str) -> bool {
+    tool == "input_timeline"
+}
+
+/// Whether a hover names an element for the real pointer in place of a point.
+pub(crate) fn hovers_element(os: &OsCapabilities, args: &Value, call: &Call) -> bool {
+    os.hides_scrolled_rows
+        && os.foreground_hover
+        && !call.desktop_scope
+        && call.delivery.is_foreground()
+        && args["element_token"].is_string()
+        && args.get("x").is_none()
 }
 
 /// Whether the host that started this driver lets `launch_app` start a browser
@@ -121,6 +145,11 @@ pub(crate) fn extend_schema(tool: &str, properties: &mut Map<String, Value>) {
             "description": "Windows, in the background: use only the accessibility of the \
                 element. If it has no way to do this, refuse with background_unavailable before \
                 any message goes to the window. Default false."
+        }}),
+        "hover" => json!({"element_token": {
+            "type": "string",
+            "description": "Windows, in the foreground: move the real pointer to the center of \
+                this element. Give it in place of x and y."
         }}),
         "get_window_state" => json!({"minimized_capture": {
             "type": "string",

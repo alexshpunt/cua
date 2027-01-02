@@ -17,6 +17,7 @@ pub(crate) mod inject;
 pub(crate) mod keyboard;
 pub(crate) mod menu_shortcut;
 pub mod mouse;
+pub(crate) mod timeline;
 
 pub(crate) use inject::{
     point_in_window_bounds, point_on_virtual_desktop, window_is_iconic, NoActivateGuard,

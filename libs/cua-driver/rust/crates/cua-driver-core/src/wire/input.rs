@@ -560,6 +560,10 @@ fn amount_is_clamped_to_the_advertised_range() {
 impl<B: Os> Input<B, Hover> {
     pub(crate) fn hover(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let capabilities = os.capabilities();
+        if crate::fork::hovers_element(&capabilities, args, &call) {
+            let pid = target_pid(os, args, &call)?;
+            return Self::resolve(os, args, call, Hover { dwell_ms: None }, false, pid);
+        }
         let (_, point, window) = hover_target(args, &capabilities)?;
         let (pid, window_id) = window.unzip();
         if let Some(pid) = pid {

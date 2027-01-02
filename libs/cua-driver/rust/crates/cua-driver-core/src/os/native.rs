@@ -153,6 +153,7 @@ impl OsCapabilities {
         ..Self::NONE
     };
     pub const WINDOWS: Self = Self {
+        foreground_hover: true,
         capture_timeout: Some(Duration::from_secs(4)),
         hides_scrolled_rows: true,
         command_key: "win",

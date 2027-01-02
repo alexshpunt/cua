@@ -52,6 +52,8 @@ pub mod overlay;
 mod recording_hooks;
 mod registry;
 mod terminal;
+#[cfg(any(target_os = "windows", test))]
+mod timeline;
 
 // Cross-platform: pure math for MOUSEEVENTF_VIRTUALDESK absolute-coord
 // normalization. Lives outside the Windows-only `input` module so its

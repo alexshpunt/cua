@@ -237,6 +237,20 @@ pub(crate) fn posted_input_reaches(hwnd: u64, event: Event) -> bool {
     Aimed::Posted.reaches(|| would_be_silently_dropped(hwnd, event))
 }
 
+/// Whether a wheel message that is posted to the control at a point turns it.
+/// WPF reads the wheel only with the real pointer over the window.
+pub(crate) fn posted_wheel_reaches(hwnd: u64) -> bool {
+    !is_wpf_target_window(hwnd) && posted_input_reaches(hwnd, Event::Scroll)
+}
+
+/// XAML content takes pointer input only from the system queue.
+pub(crate) fn reads_only_real_pointer(hwnd: u64) -> bool {
+    let class = read_class_name(hwnd);
+    class.starts_with("Windows.UI.")
+        || class.starts_with("Microsoft.UI.")
+        || class == "WinUIDesktopWin32WindowClass"
+}
+
 /// This surface drops background input of this kind.
 pub(crate) fn dropped(hwnd: u64, event: Event) -> Refusal {
     let what = match event {

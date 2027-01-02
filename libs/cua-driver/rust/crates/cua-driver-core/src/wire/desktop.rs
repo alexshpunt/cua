@@ -155,8 +155,10 @@ impl Operation {
                     tooltips.\n\nWith a desktop target, x,y are get_desktop_state screenshot pixels and the \
                     real pointer moves there and stays, so hover-only controls and native tooltips appear. Then \
                     call get_window_state to read them.\n\nWith a window target, x,y are that window's \
-                    get_window_state screenshot pixels, but only the drawn agent cursor moves, in either \
-                    delivery_mode, and the app sees no hover. The same holds with no target.",
+                    get_window_state screenshot pixels. With delivery_mode \"background\" (default) only the \
+                    drawn agent cursor moves, and the app sees no hover. With \"foreground\" the window comes \
+                    to the front, and the real pointer moves to the point and stays. With no target only the \
+                    drawn cursor moves.",
             },
             PressKey => match platform {
                 Linux => "Press and release a key in the target window. For a shortcut, pass modifiers \
@@ -620,8 +622,9 @@ impl Operation {
                     Linux => "Window target: \"background\" (default) hovers through a separate pointer. \
                         \"foreground\" does not move the real pointer either. For that, use a desktop target, \
                         which refuses \"background\".",
-                    Windows => "Window target: only the drawn agent cursor moves, in either mode. To move the \
-                        real pointer use a desktop target, which refuses \"background\".",
+                    Windows => "Window target: \"background\" (default) moves only the drawn agent cursor. \
+                        \"foreground\" brings the window to the front and moves the real pointer to the \
+                        point. A desktop target always moves the real pointer and refuses \"background\".",
                 }),
             }),
             PressKey => json!({
@@ -1450,7 +1453,7 @@ fn hover_describes_what_each_platform_does_with_the_real_pointer() {
         );
         assert!(click.input_schema["properties"].get("dwell_ms").is_none());
     }
-    // Only macOS moves the real pointer for a foreground window target.
+    // macOS and Windows move the real pointer for a foreground window target.
     let delivery = |platform| {
         Hover.definition(platform).input_schema["properties"]["delivery_mode"]["description"]
             .as_str()
@@ -1459,5 +1462,5 @@ fn hover_describes_what_each_platform_does_with_the_real_pointer() {
     };
     assert!(delivery(Macos).contains("moves the real pointer to that window point"));
     assert!(delivery(Linux).contains("does not move the real pointer"));
-    assert!(delivery(Windows).contains("in either mode"));
+    assert!(delivery(Windows).contains("moves the real pointer to the point"));
 }
