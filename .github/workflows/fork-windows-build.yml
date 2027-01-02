@@ -86,3 +86,37 @@ jobs:
           key: fork-windows-test-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}-${{ github.sha }}
           restore-keys: fork-windows-test-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}-
       - run: cargo test --locked -p cua-driver-contract -p cua-driver-core -p platform-windows --lib
+
+  desktop_axi:
+    # The program that uses this driver runs each of its commands on a test window.
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/desktop-axi
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: alexshpunt/pi-agent-computer-use
+          ref: new-driver-tools
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --workspace packages/desktop-axi
+        working-directory: .
+      - run: npm run build
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-runtime-${{ inputs.source_ref || github.sha }}
+          path: packages/desktop-axi/runtime
+      - name: Run each command
+        run: |
+          node test/live/parity.ts "new=$(cygpath -m "$PWD/runtime/cua-driver.exe")" | tee table.md
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Run the background commands behind another window
+        if: success() || failure()
+        run: |
+          node test/live/parity.ts "new=$(cygpath -m "$PWD/runtime/cua-driver.exe")" --covered | tee covered.md
+          cat covered.md >> "$GITHUB_STEP_SUMMARY"

@@ -12,7 +12,7 @@ gh workflow run fork-sync-upstream.yml --repo alexshpunt/cua --ref pi-computer-u
 
 1. `prepare` merges upstream `main` into the branch in a temporary checkout. If nothing is new, the run ends here.
 2. `publish` pushes the merge to a branch `automation/upstream-*`.
-3. `windows_build` and `windows_e2e` build and test exactly this commit. The second one is the full set of Windows desktop tests of upstream.
+3. `windows_build` and `windows_e2e` build and test exactly this commit. The first one also runs each command of `desktop-axi` with the new build. The second one is the full set of Windows desktop tests of upstream.
 4. `land` moves the branch to the tested commit and deletes the candidate. It never force-pushes. If the branch moved after the merge, it stops, and the next run makes a new merge.
 
 The sync follows `main` and not the release tags. A tag of upstream is on a side branch, so the version files would conflict at each release.

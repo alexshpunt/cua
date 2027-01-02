@@ -1,7 +1,7 @@
 name: Fork sync upstream
 
 # Merges upstream main into the branch of this fork every day. The merge lands
-# only after the Windows build and the Windows desktop tests. See docs/FORK.md.
+# only after the Windows build, the commands of desktop-axi and the desktop tests. See docs/FORK.md.
 
 on:
   schedule:
