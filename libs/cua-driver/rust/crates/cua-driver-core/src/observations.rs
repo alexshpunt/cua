@@ -1147,6 +1147,19 @@ pub fn current_runtime_store<S: SnapshotPayload>() -> Option<Arc<Observations<S>
     downcast(store)
 }
 
+/// What the session of a call read. A host tool keeps the store of the driver,
+/// but each session has its own.
+pub fn session_store<S: SnapshotPayload>(
+    call: &crate::command::Call,
+) -> Option<Arc<Observations<S>>> {
+    let store = runtime_stores()
+        .lock()
+        .unwrap()
+        .get(call.session()?)?
+        .upgrade()?;
+    downcast(store)
+}
+
 pub fn retire_runtime_scope(runtime_scope: &str) -> usize {
     let store = runtime_stores()
         .lock()

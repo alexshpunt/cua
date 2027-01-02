@@ -1414,3 +1414,18 @@ fn revisions_only_grow_and_track_the_wall_clock() {
     let ahead = u64::MAX / 2;
     assert_eq!(next_revision(ahead), ahead + 1);
 }
+
+/// A host tool is registered once, before any session has a store.
+#[test]
+fn a_host_tool_finds_what_the_session_of_its_call_read() {
+    let own = Observations::<Payload>::scoped("session-store-test", Default::default());
+    let id = own.publish(42, 7, Payload(vec![1]));
+    let call = |session: Option<&str>| crate::command::Call {
+        session: session.map(str::to_owned),
+        ..Default::default()
+    };
+    let found = session_store::<Payload>(&call(Some("session-store-test"))).unwrap();
+    assert_eq!(found.snapshot_window(42, &format_snapshot_id(id)), Some(7));
+    assert!(session_store::<Payload>(&call(Some("another"))).is_none());
+    assert!(session_store::<Payload>(&call(None)).is_none());
+}

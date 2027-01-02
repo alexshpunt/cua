@@ -8,12 +8,14 @@ use super::{blocking, target::bitmap_to_screen, Native};
 use crate::{
     focus::{Front, Fronted, Purpose},
     input::{mouse, timeline as native},
+    uia::snapshot::UiaSnapshot,
 };
 use cua_driver_core::{
     fork::{
         timeline::{Event, Report},
         tools::{self, TimelineCall},
     },
+    observations::session_store,
     os::{Refusal, RefusalCode},
     wire::Wire,
 };
@@ -32,10 +34,9 @@ async fn play(os: &Native, call: TimelineCall) -> Result<Report, Refusal> {
         call,
         request,
     } = call;
-    let scale = os
-        .state
-        .snapshots
-        .screenshot_scale(pid as i32, Some(window), &call)?;
+    let own = session_store::<UiaSnapshot>(&call);
+    let snapshots = own.as_ref().unwrap_or(&os.state.snapshots);
+    let scale = snapshots.screenshot_scale(pid as i32, Some(window), &call)?;
     let program = request.into_program(scale);
     let program = program.map_err(|what| Refusal::new(RefusalCode::InvalidArguments, what))?;
     blocking(move || {
