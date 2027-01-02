@@ -1,0 +1,80 @@
+name: Fork Windows build
+
+# Builds the Windows driver of this fork and runs the tests of its crates.
+# The runtime files are an artifact, unsigned. A release takes them from here.
+
+on:
+  push:
+    branches: [pi-computer-use-next]
+    paths: ["libs/cua-driver/**", ".github/workflows/fork-windows-build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUA_TELEMETRY: "0"
+  CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"
+  DO_NOT_TRACK: "1"
+
+defaults:
+  run:
+    shell: bash
+    working-directory: libs/cua-driver/rust
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1, as in rust-toolchain.toml
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            libs/cua-driver/rust/target
+          key: fork-windows-build-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: fork-windows-build-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}-
+      - run: cargo build --locked -p cua-driver -p cua-driver-uia --release --target x86_64-pc-windows-msvc
+      - name: Collect the runtime
+        run: |
+          mkdir runtime
+          cp target/x86_64-pc-windows-msvc/release/{cua-driver,cua-driver-uia}.exe runtime/
+          cp ../../../LICENSE.md THIRD_PARTY_NOTICES.md runtime/
+          runtime/cua-driver.exe --version
+          (cd runtime && sha256sum *) | tee SHA256SUMS
+          mv SHA256SUMS runtime/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-runtime-${{ github.sha }}
+          path: libs/cua-driver/rust/runtime/
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1, as in rust-toolchain.toml
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            libs/cua-driver/rust/target
+          key: fork-windows-test-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: fork-windows-test-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}-
+      - run: cargo test --locked -p cua-driver-contract -p cua-driver-core -p platform-windows --lib
