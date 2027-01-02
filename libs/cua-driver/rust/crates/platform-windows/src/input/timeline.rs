@@ -37,7 +37,7 @@ use windows::Win32::{
                 MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
                 MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
                 MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSE_EVENT_FLAGS,
-                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
             },
             Pointer::{
                 InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_DOWN,
@@ -307,7 +307,8 @@ pub(crate) fn check_keys(program: &[Timed]) -> Result<(), Refusal> {
 /// Run the whole program in the window that is in front.
 pub(crate) fn run(front: &Fronted, program: &[Timed], place: Place) -> Result<Report, Refusal> {
     let held = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
-    if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+    // A side button does not draw or drag, and tests of other programs leave it held.
+    if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
         .iter()
         .any(|key| held(key.0))
     {
