@@ -12,6 +12,7 @@
 //! For clicks, coordinates are window-client-relative (ScreenToClient applied
 //! if screen coords are given). We pack with MAKELPARAM(x,y).
 
+pub(crate) mod console;
 pub(crate) mod delivery;
 pub(crate) mod inject;
 mod key_state;

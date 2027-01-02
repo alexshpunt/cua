@@ -880,7 +880,17 @@ pub(crate) fn send_text(
         })
     };
     turn(front, focus, |queue, sent| {
-        let sends = units.iter().map(unit_events);
+        let console = super::console::Layout::of(front.hwnd);
+        let sends = units.iter().map(|unit| match (unit, &console) {
+            (TextUnit::Packet(c), Some(layout)) => layout.press(*c).map_or_else(
+                || unit_events(unit).to_vec(),
+                |mut keys| {
+                    keys.extend([sentinel_key_input(false), sentinel_key_input(true)]);
+                    keys
+                },
+            ),
+            _ => unit_events(unit).to_vec(),
+        });
         let Some(queue) = queue else {
             // Windows attaches no queue to that of a Store app, so a sentinel
             // cannot be observed there. Time keeps the units apart.
@@ -893,7 +903,7 @@ pub(crate) fn send_text(
                     *sent = Sent::Lost;
                     return Err(refusal.into());
                 }
-                insert_all(&events[..2], sent)?;
+                insert_all(&events[..events.len() - 2], sent)?;
             }
             return Ok(());
         };
@@ -1066,7 +1076,7 @@ fn pump_own_queue(pumped: &std::cell::Cell<u32>, misrouted_input: &std::cell::Ce
 impl InputQueueAttachment {
     fn attach(foreground: HWND) -> Option<Self> {
         use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        let target_thread = unsafe { GetWindowThreadProcessId(foreground, None) };
+        let target_thread = super::console::gui_thread(foreground);
         let own_thread = unsafe { GetCurrentThreadId() };
         if target_thread == 0 || target_thread == own_thread {
             return None;
@@ -1385,7 +1395,7 @@ enum Press {
 /// Named keys and other chords such as ctrl+s stay on their virtual keys.
 fn resolve_press(target: HWND, key: &str, modifiers: &[String]) -> Result<Press> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, VkKeyScanExW};
-    let target_layout = || unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, None)) };
+    let target_layout = || unsafe { GetKeyboardLayout(super::console::gui_thread(target)) };
     let mut chars = key.chars();
     if let (Some(ch), None, true) = (chars.next(), chars.next(), modifiers.is_empty()) {
         if !ch.is_control() {
