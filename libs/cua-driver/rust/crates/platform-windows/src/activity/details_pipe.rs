@@ -275,11 +275,6 @@ impl Cache {
         })
     }
 
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        while self.result.try_recv().is_ok() {}
-    }
-
     /// Invalidate by exact row ID, generation and revision before using an old reply.
     pub(super) fn refresh(&mut self, now: u64, rows: &[Agent]) {
         let desired = rows

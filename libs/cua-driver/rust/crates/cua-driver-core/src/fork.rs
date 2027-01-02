@@ -7,6 +7,8 @@
 pub mod human_stop;
 pub(crate) mod input_guard;
 pub(crate) mod input_lock;
+pub mod timeline;
+pub mod tools;
 mod window_claims;
 
 pub use input_guard::{before_desktop_input, InputGuard, InputGuardFuture};

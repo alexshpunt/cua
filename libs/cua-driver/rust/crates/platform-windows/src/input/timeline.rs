@@ -11,11 +11,9 @@ use super::{
         at_point, await_click_point_owned, insert, mouse_input, pointer_position, WHEEL_DELTA,
     },
 };
-use crate::{
-    focus::{foreground_refused, Fronted},
-    timeline::{self, Backend, Button, Event, Pen, Report, Timed},
-};
+use crate::focus::{foreground_refused, Fronted};
 use anyhow::{anyhow, ensure, Result};
+use cua_driver_core::fork::timeline::{self, Backend, Button, Event, Pen, Report, Timed};
 use cua_driver_core::{
     desktop_state::Dispatch,
     os::{Refusal, RefusalCode},

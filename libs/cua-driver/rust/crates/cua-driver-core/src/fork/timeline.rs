@@ -3,15 +3,15 @@
 
 //! The program of `input_timeline`: keys, all mouse buttons, absolute and relative
 //! motion, wheel and pen contacts at their times. All that it holds is released
-//! when it ends. The native backend is in `input::timeline`.
+//! when it ends. Each OS has its own backend.
 use serde_json::{json, Value};
 
 /// Longest accepted program and largest event count.
-pub(crate) const MAX_DURATION_MS: u64 = 120_000;
-pub(crate) const MAX_EVENTS: usize = 5_000;
+pub const MAX_DURATION_MS: u64 = 120_000;
+pub const MAX_EVENTS: usize = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Button {
+pub enum Button {
     Left,
     Right,
     Middle,
@@ -20,7 +20,7 @@ pub(crate) enum Button {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Pen {
+pub struct Pen {
     /// 0..=1024, as Windows reports pen pressure.
     pub pressure: u32,
     /// -90..=90 degrees.
@@ -31,7 +31,7 @@ pub(crate) struct Pen {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Event {
+pub enum Event {
     KeyDown(String),
     KeyUp(String),
     ButtonDown(Button),
@@ -69,12 +69,12 @@ pub(crate) enum Event {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Timed {
+pub struct Timed {
     pub at_ms: u64,
     pub event: Event,
 }
 
-pub(crate) struct Request {
+pub struct Request {
     /// Events with screenshot-pixel coordinates; `into_program` scales them.
     events: Vec<(u64, RawEvent)>,
 }
@@ -327,7 +327,7 @@ fn validate(program: &[Timed]) -> Result<(), &'static str> {
 }
 
 /// Native work; every method sends one event or checks the target.
-pub(crate) trait Backend {
+pub trait Backend {
     fn check_target(&mut self) -> anyhow::Result<()>;
     /// Sleep until `at_ms` after the start, checking the target meanwhile.
     fn wait_until(&mut self, at_ms: u64) -> anyhow::Result<()>;
@@ -342,7 +342,7 @@ pub(crate) trait Backend {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Report {
+pub struct Report {
     pub total: usize,
     pub sent: usize,
     pub released: bool,
@@ -358,7 +358,7 @@ impl Report {
 }
 
 /// Run the program in order; on any error or completion release everything still held.
-pub(crate) fn execute(program: &[Timed], backend: &mut impl Backend) -> Report {
+pub fn execute(program: &[Timed], backend: &mut impl Backend) -> Report {
     let mut report = Report {
         total: program.len(),
         ..Default::default()
