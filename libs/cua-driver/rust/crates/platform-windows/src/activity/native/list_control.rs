@@ -290,6 +290,12 @@ mod tests {
         let mut desk = Desk::new(1080, vec![row("a", true), row("b", true)]);
         let (bounds, list) = desk.frame((0, 0), false);
         assert!(list.above);
+        // The first row keeps away from the border, and the second one begins later.
+        let row_at = |y| list.row_at((50, y - list.header_y()));
+        assert_eq!(
+            (row_at(3), row_at(54), row_at(60)),
+            (None, Some(0), Some(1))
+        );
         let second = (bounds.x + 50, bounds.y + 60);
         desk.press(second, true);
         desk.frame(second, false);

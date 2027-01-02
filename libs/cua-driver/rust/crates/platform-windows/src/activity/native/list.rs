@@ -107,7 +107,17 @@ impl List {
             return 0;
         }
         let rows = self.rows.iter().map(|row| self.row_height(row));
-        rows.sum::<i32>() + self.px(if self.hidden > 0 { 25 } else { 5 })
+        rows.sum::<i32>() + self.rows_y() + self.px(if self.hidden > 0 { 25 } else { 5 })
+    }
+
+    /// The top of the first row in the body. The header is not there to keep it
+    /// away from the border.
+    fn rows_y(&self) -> i32 {
+        if self.above {
+            self.px(5)
+        } else {
+            0
+        }
     }
 
     fn steps_height(&self, row: &Row) -> i32 {
@@ -147,7 +157,7 @@ impl List {
             -self.shown
         } else {
             self.header_height()
-        };
+        } + self.rows_y();
         for (index, row) in self.rows.iter().enumerate() {
             let bottom = top + self.row_height(row);
             if (top..bottom).contains(&y) {
@@ -283,7 +293,7 @@ impl List {
         let s = |n| self.px(n);
         let (lead, size) = (s(23), s(11));
         let right = self.width - s(23);
-        let mut y = 0;
+        let mut y = self.rows_y();
         for (index, row) in self.rows.iter().enumerate() {
             let (title, detail) = if row.working {
                 (TEXT, SECONDARY)
