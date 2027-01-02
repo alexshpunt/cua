@@ -211,8 +211,7 @@ impl Native {
         let inside = |(x, y): (f64, f64)| x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0;
         if input.window_id.is_none()
             || !input.point.is_some_and(inside)
-            || !(crate::input::is_chromium_target_window(hwnd)
-                || delivery::posted_wheel_reaches(hwnd))
+            || !delivery::posted_wheel_reaches(hwnd)
         {
             return Err(delivery::dropped(hwnd, Event::Scroll));
         }

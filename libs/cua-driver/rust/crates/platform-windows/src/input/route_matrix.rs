@@ -5,8 +5,9 @@
 //! in front and the pointer away from the target.
 //!
 //! Chrome, Edge and VS Code take posted clicks, drags, keys and text in their
-//! top-level window, and chords whose modifiers [`super::key_state`] holds. Only
-//! the messages of a scroll bar mean nothing to them. Blender reads the real
+//! top-level window, and chords whose modifiers [`super::key_state`] holds. They
+//! drop a posted wheel, also beside the other window, and the messages of a
+//! scroll bar. Blender reads the real
 //! pointer and raw keys, so it drops all but the wheel.
 
 use super::{delivery::read_class_name, is_chromium_target_window};
