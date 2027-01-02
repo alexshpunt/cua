@@ -72,9 +72,9 @@ fn would_be_silently_dropped(hwnd: u64, kind: Event) -> bool {
         // clicks, drawing-area widgets accept them. We cannot distinguish
         // at the HWND level (single HWND for the whole GTK window) so we
         // flag mouse clicks broadly. Canvas-style drag works in practice.
-        // GDK reads modifier state from the thread keyboard state, so a posted
-        // chord arrives without its modifiers like any other Win32 target.
-        return matches!(kind, Event::Click) || posted_modifiers_are_ignored(kind);
+        // GDK reads modifier state from the thread keyboard state, where
+        // `key_state` holds the modifiers of a posted chord.
+        return matches!(kind, Event::Click);
     }
     if is_vcl_target_window(hwnd) {
         // VCL (LibreOffice / OpenOffice family) routes accelerator keys
@@ -89,10 +89,9 @@ fn would_be_silently_dropped(hwnd: u64, kind: Event) -> bool {
     }
     // Every other Win32 target (classic Edit / RichEdit, dialogs, Notepad,
     // WinForms, Qt, ...) reads modifiers through GetKeyState or
-    // TranslateAccelerator. A posted WM_KEYDOWN(VK_CONTROL) does not update
-    // that state, so Ctrl+Z arrives as a bare `z` and is typed into the
-    // document while PostMessage reports success (#7711).
-    posted_modifiers_are_ignored(kind)
+    // TranslateAccelerator. `key_state` holds the modifiers there for a posted
+    // chord, so Ctrl+Z does not arrive as a bare `z` (#7711).
+    false
 }
 
 /// Run the synchronous Win32 delivery-drop check and (when
@@ -132,9 +131,8 @@ fn hybrid_element_targets_chromium_sync(
         })
 }
 
-/// A posted modifier key never reaches `GetKeyState`, so a background chord
-/// lands as its bare key on any target not proven to read modifiers from the
-/// message itself. Refuse it rather than type the wrong key.
+/// WPF and Tk do not take a posted chord, also with the modifiers held in their
+/// thread. Refuse it rather than type the wrong key.
 fn posted_modifiers_are_ignored(kind: Event) -> bool {
     matches!(kind, Event::KeyCombo)
 }

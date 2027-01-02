@@ -123,9 +123,12 @@ impl Native {
         if !live {
             target.refuse_unready(true).await?;
         }
-        if background && !input.action.modifiers.is_empty() {
+        if background
+            && !input.action.modifiers.is_empty()
+            && !delivery::posted_input_reaches(hwnd, Event::Click)
+        {
             return Err(Refusal::background(
-                "background clicks carry no modifier keys",
+                "background clicks in this window carry no modifier keys",
             ));
         }
         let admitted = if input.call.capture_id.is_some() {
@@ -602,7 +605,7 @@ impl Aim {
             blocking(move || match told {
                 ToldClick::Button(button) => told_click::press_button(button),
                 ToldClick::Point(control, (x, y)) => {
-                    mouse::post_click_screen(control, x, y, 1, "left")
+                    mouse::post_click_screen(control, x, y, 1, "left", &[])
                 }
                 ToldClick::Entry(combo, index) => {
                     crate::win32::combo::choose(combo as isize, index)
@@ -642,7 +645,12 @@ impl Aim {
         }
         let ((x, y), pid) = (self.at, self.target.pid);
         let sent = blocking(move || {
-            let Click { button, count, .. } = &action;
+            let Click {
+                button,
+                count,
+                modifiers,
+                ..
+            } = &action;
             if msaa {
                 // NOT `accDoDefaultAction`: LO's MSAA impl applies the change
                 // asynchronously and returns S_OK either way.
@@ -655,7 +663,7 @@ impl Aim {
                 !page || crate::win32::window_owner_pid(hwnd) == Some(pid),
                 "the window closed before the click"
             );
-            mouse::post_click_screen(hwnd, x, y, *count, button)
+            mouse::post_click_screen(hwnd, x, y, *count, button, modifiers)
         });
         let sent = sent.await?;
         if inject {

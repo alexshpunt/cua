@@ -8,6 +8,7 @@
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
 
 use super::inject::{point_in_window_bounds, NoActivateGuard};
+use super::key_state::{mouse_flags, HeldKeys};
 use super::refuse_uipi;
 use crate::focus::{self, foreground_refused, window_label, Fronted};
 use anyhow::{anyhow, bail, Result};
@@ -228,11 +229,18 @@ pub(crate) fn hits_control(root: u64, control: u64, x: i32, y: i32) -> bool {
 
 /// Post a click at **screen** coordinates, resolving the deepest child of
 /// `root_hwnd` at that point.  Call this when you already have screen coords.
-pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str) -> Result<()> {
+pub fn post_click_screen(
+    root: u64,
+    sx: i32,
+    sy: i32,
+    count: usize,
+    button: &str,
+    modifiers: &[String],
+) -> Result<()> {
     let root_hwnd = HWND(root as *mut _);
     let screen_pt = POINT { x: sx, y: sy };
     let (target, client) = deepest_child(root_hwnd, screen_pt);
-    post_click_on(target, client.x, client.y, count, button)
+    post_click_on(target, client.x, client.y, count, button, modifiers)
 }
 
 // Skipping a disabled child could silently scroll or press its parent.
@@ -381,13 +389,21 @@ fn a_held_button_releases_the_same_button_as_a_complete_click() {
 }
 
 /// Internal: post click messages to `hwnd` using its own client coordinates.
-fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Result<()> {
+fn post_click_on(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    count: usize,
+    button: &str,
+    modifiers: &[String],
+) -> Result<()> {
     refuse_uipi(hwnd.0 as u64)?;
 
     let (down_msg, double_msg, up_msg, mk_flag) = button_messages(button);
     let lparam = make_lparam(x, y);
-    let wdown = WPARAM(mk_flag as usize);
-    let wup = WPARAM(0);
+    let held = mouse_flags(modifiers);
+    let wdown = WPARAM(mk_flag as usize | held);
+    let wup = WPARAM(held);
     let wants_double = unsafe { (GetClassLongPtrW(hwnd, GCL_STYLE) as u32 & CS_DBLCLKS.0) != 0 };
     let target_root = root_of(hwnd);
 
@@ -396,6 +412,7 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
     // categorically non-activatable until the complete burst has settled.
     let (_worker, prev_fg) = focus::behind(target_root)?;
     let _noact = NoActivateGuard::arm(hwnd);
+    let _held = HeldKeys::hold(hwnd, modifiers, 3 * count)?;
     let unavailable = |error: Error| anyhow!("target thread: {error}");
     for i in 0..count {
         let press_msg = posted_press_message(down_msg, double_msg, i, wants_double);
@@ -410,7 +427,7 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
         let suspended = SuspendedThread::suspend(hwnd).map_err(unavailable)?;
         let posted = unsafe {
             // WM_MOUSEMOVE first so hover state is correct before the click.
-            PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lparam)
+            PostMessageW(Some(hwnd), WM_MOUSEMOVE, wup, lparam)
                 // Win32 controls do not infer a double-click from two posted DOWN
                 // messages. The second press must use WM_*BUTTONDBLCLK.
                 .and_then(|()| PostMessageW(Some(hwnd), press_msg, wdown, lparam))
@@ -2064,7 +2081,7 @@ mod posted_click_tests {
             let trace = MouseTrace::new();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&trace) as isize);
             assert!(super::SuspendedThread::suspend(hwnd).unwrap().is_none());
-            post_click_on(hwnd, ON_BUTTON, ON_BUTTON, 1, "left").expect("post without pause");
+            post_click_on(hwnd, ON_BUTTON, ON_BUTTON, 1, "left", &[]).expect("post without pause");
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&msg);
@@ -2086,7 +2103,7 @@ mod posted_click_tests {
             .unwrap_or_else(|e| e.into_inner());
         let window = PumpedWindow::spawn("CuaPostedClickSdlLeave");
         for _ in 0..200 {
-            post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 1, "left").expect("post click");
+            post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 1, "left", &[]).expect("post click");
         }
         let (trace, clicks) = window.finish(200 * 4);
 
@@ -2107,7 +2124,8 @@ mod posted_click_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let window = PumpedWindow::spawn("CuaPostedClickSdlDouble");
-        post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 2, "left").expect("post double click");
+        post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 2, "left", &[])
+            .expect("post double click");
         let (trace, clicks) = window.finish(2 * 4);
         let messages: Vec<u32> = trace
             .into_iter()

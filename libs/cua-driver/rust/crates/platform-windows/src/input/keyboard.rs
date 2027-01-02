@@ -18,7 +18,7 @@
 //! the existing `set_value` tool; this module deliberately stays
 //! Win32-only so the unit tests don't depend on UIA initialisation.
 
-use super::refuse_uipi;
+use super::{key_state::HeldKeys, refuse_uipi};
 use crate::focus::{
     active_thread, foreground_refused, gui_thread_active_and_focus, window_label, Fronted,
 };
@@ -740,19 +740,9 @@ fn post_key_messages(target: HWND, key: &str, modifiers: &[String]) -> Result<()
         (WM_KEYDOWN, WM_KEYUP)
     };
 
-    let mod_vks: Vec<VIRTUAL_KEY> = modifiers.iter().filter_map(|m| modifier_vk(m)).collect();
+    let _held = HeldKeys::hold(target, modifiers, 2)?;
 
     unsafe {
-        // Press modifiers.
-        for mvk in &mod_vks {
-            let ms = MapVirtualKeyW(mvk.0 as u32, MAPVK_VK_TO_VSC);
-            PostMessageW(
-                Some(target),
-                down_msg,
-                WPARAM(mvk.0 as usize),
-                repeat_lp(ms, false, false),
-            )?;
-        }
         // Press key.
         PostMessageW(
             Some(target),
@@ -768,16 +758,6 @@ fn post_key_messages(target: HWND, key: &str, modifiers: &[String]) -> Result<()
             WPARAM(vk.0 as usize),
             repeat_lp(scan, is_extended(vk), true),
         )?;
-        // Release modifiers (reverse order).
-        for mvk in mod_vks.iter().rev() {
-            let ms = MapVirtualKeyW(mvk.0 as u32, MAPVK_VK_TO_VSC);
-            PostMessageW(
-                Some(target),
-                up_msg,
-                WPARAM(mvk.0 as usize),
-                repeat_lp(ms, false, true),
-            )?;
-        }
     }
     Ok(())
 }
