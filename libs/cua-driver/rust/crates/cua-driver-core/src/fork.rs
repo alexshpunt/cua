@@ -54,6 +54,13 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
     (tool == "set_window_state").then_some("r1")
 }
 
+/// Whether the host that started this driver lets `launch_app` start a browser
+/// with remote debugging. For a host that gates such launches itself and
+/// attaches its own automation.
+pub(crate) fn remote_debugging_launch_allowed() -> bool {
+    std::env::var("CUA_DRIVER_ALLOW_DEBUGGING_LAUNCH").is_ok_and(|value| value == "1")
+}
+
 /// Arguments of the fork for a tool of upstream.
 pub(crate) fn extend_schema(tool: &str, properties: &mut Map<String, Value>) {
     let extra = match tool {

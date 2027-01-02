@@ -48,6 +48,7 @@ impl Launch {
             .chain(&launch.name)
             .chain(&launch.additional_arguments)
             .any(|value| contains_remote_debugging_flag(value))
+            && !crate::fork::remote_debugging_launch_allowed()
         {
             return Err(ToolResult::error(REMOTE_DEBUGGING_LAUNCH_REFUSAL)
                 .with_structured(json!({ "code": "invalid_arguments" })));
