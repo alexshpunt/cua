@@ -69,6 +69,8 @@ pub struct NoActivateGuard {
     // across `.await` in the async tools.
     root_addr: isize,
     applied: bool,
+    // Chromium takes the foreground also with the style, when Windows lets it.
+    _front: Option<crate::focus::ForegroundHold>,
 }
 
 impl NoActivateGuard {
@@ -119,6 +121,7 @@ impl NoActivateGuard {
         let mut guard = Self {
             root_addr: root.0 as isize,
             applied: false,
+            _front: crate::focus::hold_foreground(),
         };
         unsafe {
             let want = WS_EX_NOACTIVATE.0 as isize;
