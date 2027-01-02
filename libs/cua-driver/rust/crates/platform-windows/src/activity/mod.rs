@@ -15,6 +15,7 @@ mod message;
 mod native;
 mod publisher;
 mod tool;
+mod wake;
 
 use marks::Entry;
 use message::{is_label, Message, Outcome, LABEL};

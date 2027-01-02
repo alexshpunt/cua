@@ -7,6 +7,7 @@
 use super::{
     details_pipe::{self, Cache, Reference},
     native::Renderer,
+    wake::Wake,
     Agent, Details, Message, Outcome, Session, RECENT_MS, STALE_MS,
 };
 use cua_driver_core::fork::human_stop;
@@ -15,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 use windows::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME,
@@ -51,7 +52,7 @@ struct Publisher {
     visible: AtomicBool,
     /// Held while the file changes, so an old row cannot follow a new one.
     writing: Mutex<()>,
-    wake: mpsc::SyncSender<()>,
+    wake: Wake,
 }
 
 static PUBLISHER: OnceLock<Option<Publisher>> = OnceLock::new();
@@ -67,7 +68,7 @@ pub(super) fn apply(message: Message) -> Result<bool, &'static str> {
         if at_once {
             let _ = publisher.publish();
         }
-        let _ = publisher.wake.try_send(());
+        publisher.wake.wake();
     }
     Ok(changed)
 }
@@ -127,12 +128,12 @@ fn start() -> Option<Publisher> {
         .join(desktop.to_string());
     fs::create_dir_all(&folder).ok()?;
     let id = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
-    let (wake, woken) = mpsc::sync_channel(1);
+    let wake = Wake::new().ok()?;
     std::thread::Builder::new()
         .name("cua-desktop-activity".into())
         .spawn(move || {
             if let Some(publisher) = PUBLISHER.wait().as_ref() {
-                publisher.run(&woken);
+                publisher.run();
             }
         })
         .ok()?;
@@ -235,7 +236,7 @@ impl Publisher {
         details_pipe::is_current(&agent.row, now(), reference).then(|| agent.details.clone())
     }
 
-    fn run(&'static self, woken: &mpsc::Receiver<()>) {
+    fn run(&'static self) {
         let lookup = move |reference: &Reference| self.details(reference);
         let mut details = Cache::start(self.desktop, &self.id, lookup);
         // The lease drops after the renderer, so two never draw at once.
@@ -250,11 +251,7 @@ impl Publisher {
                 true => REFRESH_MS,
                 false => HEARTBEAT_MS,
             };
-            match woken.recv_timeout(Duration::from_millis(interval)) {
-                Ok(()) => dirty = true,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
+            dirty |= self.wake.pause(Duration::from_millis(interval));
             let now = now();
             if human_stop::stopped().is_some() {
                 self.agent().finish(Outcome::Interrupted, now);
