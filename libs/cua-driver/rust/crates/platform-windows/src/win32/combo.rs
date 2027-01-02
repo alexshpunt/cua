@@ -302,6 +302,16 @@ pub fn set_value(combo: Combo, value: &str) -> anyhow::Result<ComboWrite> {
     })
 }
 
+/// Select the option at `index` and tell the app.
+pub(crate) fn choose(combo: isize, index: usize) -> anyhow::Result<()> {
+    let chosen = send(combo, CB_SETCURSEL, index, 0)
+        .ok_or_else(|| anyhow::anyhow!("the combo box did not answer CB_SETCURSEL"))?;
+    anyhow::ensure!(chosen != CB_ERR, "the combo box has no option {index}");
+    notify_parent(combo, CBN_SELENDOK);
+    notify_parent(combo, CBN_SELCHANGE);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

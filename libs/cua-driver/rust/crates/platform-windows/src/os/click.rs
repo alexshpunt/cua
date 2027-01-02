@@ -21,6 +21,7 @@ use crate::uia::{
         explicit_action_pattern, multi_invoke, ClickPattern, PatternAction,
     },
     snapshot::SnapshotKind,
+    told_click::{self, ToldClick},
     windows_enum::{self, PointInvokeOutcome},
 };
 use cua_driver_core::os::{Button, Sent, WindowTarget};
@@ -41,6 +42,8 @@ pub(crate) struct Aim {
     /// An opening dialog can finish animating after the snapshot. This
     /// button's enabled state and center are read together after the glide.
     live: bool,
+    /// Set when the control tells its program only about its own messages.
+    told: Option<ToldClick>,
     /// The UIA calls that failed, any of which may still have clicked.
     failed: Vec<ActionTransport>,
     /// Keeps the window from activating until a background click is done.
@@ -168,6 +171,7 @@ impl Native {
             at,
             pixel,
             live,
+            told: None,
             failed: Vec::new(),
             _still: still,
         })
@@ -198,6 +202,9 @@ impl Native {
             // Use the live center for both the pulse and the post.
             aim.read_live_center(action).await?;
         }
+        if background && plain(action) && explicit(action).is_none() {
+            aim.find_told_click(action).await?;
+        }
         self.pulse(&input.call, aim.at);
         if aim.pixel.is_some() {
             return if background {
@@ -213,7 +220,11 @@ impl Native {
             return Ok(done);
         }
         if background {
-            return aim.press_element(action).await;
+            return match aim.told {
+                // The messages of the control are the click: `bg_pointer`.
+                Some(_) => Ok(Attempt::Fallback),
+                None => aim.press_element(action).await,
+            };
         }
         // Some WPF ScrollViewers report a clipped item as on-screen, because
         // its stale rectangle is still inside the window. A modified selection
@@ -368,6 +379,34 @@ impl Aim {
         };
         let at = blocking(resolve).await??;
         self.move_to(at, action);
+        Ok(())
+    }
+
+    /// Find out whether UI Automation would act behind the program's back. A row
+    /// out of view scrolls into it, so the point can move.
+    async fn find_told_click(&mut self, action: &Click) -> Result<(), Refusal> {
+        let Some(element) = self.target.element().filter(|e| e.is_uia()).cloned() else {
+            return Ok(());
+        };
+        if crate::input::is_chromium_target_window(self.target.hwnd) {
+            return Ok(());
+        }
+        self.target.refuse_minimized()?;
+        self.told = blocking(move || {
+            let wait = windows_enum::run_pattern_action_with_deadline(
+                "control of an element",
+                windows_enum::PATTERN_ACTION_TIMEOUT,
+                move |_| told_click::resolve(&element),
+            );
+            match wait {
+                windows_enum::PatternActionWait::Finished(told) => told,
+                _ => None,
+            }
+        })
+        .await?;
+        if let Some(ToldClick::Point(_, at)) = self.told {
+            self.move_to(at, action);
+        }
         Ok(())
     }
 
@@ -554,6 +593,20 @@ impl Aim {
 
     /// The click no accessibility call made.
     async fn send_behind(&mut self, action: Click) -> Result<ActionTransport, Refusal> {
+        if let Some(told) = self.told {
+            self.target.refuse_blocked()?;
+            blocking(move || match told {
+                ToldClick::Button(button) => told_click::press_button(button),
+                ToldClick::Point(control, (x, y)) => {
+                    mouse::post_click_screen(control, x, y, 1, "left")
+                }
+                ToldClick::Entry(combo, index) => {
+                    crate::win32::combo::choose(combo as isize, index)
+                }
+            })
+            .await??;
+            return Ok(ActionTransport::WindowsPostMessage);
+        }
         let hwnd = self.target.hwnd;
         let chromium = crate::input::is_chromium_target_window(hwnd);
         let single = action.button == "left" && action.count == 1;
