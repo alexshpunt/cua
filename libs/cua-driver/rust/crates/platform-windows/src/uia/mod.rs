@@ -55,6 +55,7 @@ pub(crate) mod nav;
 #[cfg(test)]
 mod row_tests;
 pub mod scroll;
+mod small_control;
 pub mod snapshot;
 pub(crate) mod text;
 pub(crate) mod told_click;

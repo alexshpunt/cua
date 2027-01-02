@@ -13,6 +13,9 @@
 //!   one cost most of a Paint read;
 //! - a row of a DirectUI list, such as a file in Explorer, which holds one cell
 //!   per column. The list itself is still read row by row.
+//!
+//! A standard list control with few items is read at once too
+//! ([`super::small_control`]).
 
 use std::sync::OnceLock;
 
@@ -106,6 +109,7 @@ impl Client {
         } else if class_name(window.0 as isize) == RIBBON
             || (control_type == UIA_ListItemControlTypeId
                 && element.CachedFrameworkId().is_ok_and(|id| id == DIRECT_UI))
+            || super::small_control::reads_at_once(window)
         {
             // A failure here is not the walk's: the walker may still answer.
             element
