@@ -850,6 +850,9 @@ fn stalled(front: &Fronted, reason: &'static str, what: impl std::fmt::Display) 
 /// How long the target's thread gets to read one text unit, or the last input.
 const READ_LIMIT: Duration = Duration::from_secs(2);
 
+/// Between two characters for a window that cannot show when it read one.
+const UNWATCHED_GAP: Duration = Duration::from_millis(20);
+
 /// Type into the window in front, as Unicode so that every codepoint lands
 /// whatever the keyboard layout. The next unit goes out once the target has
 /// read the last one; a positive `delay_ms` adds a pause between them.
@@ -877,12 +880,22 @@ pub(crate) fn send_text(
         })
     };
     turn(front, focus, |queue, sent| {
-        let mut sends = foreground_events(&units, queue.is_some())?;
+        let sends = units.iter().map(unit_events);
         let Some(queue) = queue else {
-            // Without an attachment there is no way to observe a sentinel, and
-            // a single unit needs no barrier.
-            let only = sends.next().expect("nonempty text");
-            return insert_all(&only[..2], sent);
+            // Windows attaches no queue to that of a Store app, so a sentinel
+            // cannot be observed there. Time keeps the units apart.
+            let gap = Duration::from_millis(delay_ms).max(UNWATCHED_GAP);
+            for (written, events) in sends.enumerate() {
+                if written > 0 {
+                    sleep(gap);
+                }
+                if let Some(refusal) = lost(written) {
+                    *sent = Sent::Lost;
+                    return Err(refusal.into());
+                }
+                insert_all(&events[..2], sent)?;
+            }
+            return Ok(());
         };
         for (read, events) in sends.enumerate() {
             if let Some(refusal) = lost(read) {
@@ -1233,6 +1246,10 @@ fn text_units(text: &str) -> Vec<TextUnit> {
 }
 
 /// The unit's key events followed by the drain sentinel, inserted by one SendInput.
+///
+/// Packaged Notepad can read several VK_PACKETs before TranslateMessage, making
+/// earlier characters repeat the last packet (#4830, #9078). So only one unit is
+/// in flight, even when the caller requests no extra delay.
 fn unit_events(unit: &TextUnit) -> [INPUT; 4] {
     let (d, u) = unit_down_up(unit);
     [d, u, sentinel_key_input(false), sentinel_key_input(true)]
@@ -1245,20 +1262,6 @@ fn unit_down_up(unit: &TextUnit) -> (INPUT, INPUT) {
         TextUnit::Return => (key_input(VK_RETURN, false), key_input(VK_RETURN, true)),
         TextUnit::Tab => (key_input(VK_TAB, false), key_input(VK_TAB, true)),
     }
-}
-
-/// Packaged Notepad can read several VK_PACKETs before TranslateMessage,
-/// making earlier characters repeat the last packet (#4830, #9078). Keep
-/// only one unit in flight even when the caller requests no extra delay.
-fn foreground_events(
-    units: &[TextUnit],
-    attached: bool,
-) -> Result<impl Iterator<Item = [INPUT; 4]> + '_> {
-    if !attached && units.len() > 1 {
-        let detail = "the driver could not attach to the window's input queue to pace the text";
-        return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail).into());
-    }
-    Ok(units.iter().map(unit_events))
 }
 
 /// Build a single Unicode keyboard INPUT struct for one UTF-16 code unit,
@@ -1847,7 +1850,7 @@ mod text_unit_tests {
         ] {
             let units = text_units(text);
             let mut received = Vec::new();
-            for events in foreground_events(&units, true).unwrap() {
+            for events in units.iter().map(unit_events) {
                 // A reader can dequeue all packets before translating the first.
                 let keys = events.map(|event| unsafe { event.Anonymous.ki });
                 assert_eq!(keys[2].wVk, DRAIN_SENTINEL_VK);
@@ -1856,17 +1859,6 @@ mod text_unit_tests {
             }
             assert_eq!(received, text.encode_utf16().collect::<Vec<_>>());
         }
-    }
-
-    #[test]
-    fn unattached_foreground_refuses_multiple_units_before_sending() {
-        assert_eq!(
-            foreground_events(&text_units("x"), false).unwrap().count(),
-            1
-        );
-        let units = text_units("xy");
-        let err = foreground_events(&units, false).err().expect("must refuse");
-        assert!(Refusal::from(err).is(RefusalCode::ForegroundUnavailable));
     }
 
     #[test]
