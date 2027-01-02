@@ -9,22 +9,22 @@ The branch `pi-computer-use` had 344 commits on top of upstream `f1bb398202`. Th
 | Merges of upstream and of our own branches | 56 | Dropped | The new branch starts from upstream. |
 | Fork CI, sync workflows and CI tests | 23 | New design | Two workflows stay: the build of the Windows release and the daily sync. The rest served the old sync and the old upstream gates. |
 | cua-spacesd: window streams in a headless session | 6 | Dropped, to confirm | Nothing uses these streams. `desktop-axi` only ships the file `cua-spacesd.exe`. |
-| Desktop activity: list, cursor and marks of the agents | 68 | Carry over | `agent_desktop_activity` draws the list, the cursor and the marks. Only the current version moves, in files of its own. The older presentation (`set_agent_visuals`, `present_agent_activity`) is dropped, because `desktop-axi` does not call it. |
+| Desktop activity: list, cursor and marks of the agents | 68 | Carried over | `platform-windows/src/activity`. Carried over: the list of the agents with its details, the marks and the cursor of each agent. The cursor has the new arrow of upstream in the color of the agent. Dropped, because `desktop-axi` never sends them: `set_agent_visuals`, `present_agent_activity`, previews of screenshots, status cards, captions of windows, marks on web pages, marks for looks and waits, the cue for typed text and the "Shared input" chip. |
 | Retained capture with Windows Graphics Capture | 12 | Dropped | It was an experiment and slower than the default way. Nothing uses it. |
-| Stop with three Escape presses, shared input lock, claims of windows | 1 | Carry over | Upstream has none of it. |
-| Return of the focus and safe activation | 36 | Carry over in a new form | Upstream now gives the foreground back after an action, but in the trial the target stayed in front. First measure the current version, then add only what is missing. The pause while a person types was dropped earlier. |
-| Picture of a minimized window | 2 | Carry over | `desktop-axi` takes pictures of minimized windows with it. Upstream refuses them. |
-| Input in the background by the route matrix | 14 | Carry over where a test fails | Upstream has its own routes and refuses more in Chromium and Electron. Measure each program type of the matrix, and add only the routes that upstream lacks. |
-| Clicks in Windows Forms | 3 | Carry over, offer upstream | Upstream has the fault too: trycua/cua #12012. |
-| Tray, taskbar and native menus | 2 | Carry over | Upstream leaves these windows out of its list. |
-| Timed input and pen | 9 | Carry over | `input_timeline` with the pen. Upstream has a pen only for other uses. |
-| Actions only through UI Automation | 8 | Carry over | `semantic_action` and `uia_only`. Upstream falls back to messages that some programs ignore. |
-| Full structural tree | 2 | Carry over | Upstream gives an index only to elements with actions. `desktop-axi` also needs texts and disabled elements, and the field `offscreen`. |
-| Refusal when another window covers the point | 5 | Upstream has it, to prove | Upstream refuses with `target_occluded` and accepts a click that closes its window. `desktop-axi` must learn the new code. |
-| Real pointer: move, hover and wheel at a point | 10 | Carry over | `move_pointer` and `scroll_at`. The `hover` of upstream does not move the real pointer on Windows. |
-| Restore, move and manage a window | 8 | Carry over | Upstream only sets the frame of a window and brings it to the front. |
-| Windows of another program inside the target | 3 | Carry over | A Unity Editor inside another program needs it. Check first what upstream accepts now. |
-| Drag along a path, and keys held during it | 13 | Upstream has it, to prove | Upstream drags along a path. Keys held during a drag have no user in `desktop-axi`, and `input_timeline` does the same. |
+| Stop with three Escape presses, shared input lock, claims of windows | 1 | Carried over | `cua-driver-core/src/fork`. The stop reaches the client as the error code `human_stop`. The extra notification is dropped. |
+| Return of the focus and safe activation | 36 | Carried over in a new form | Upstream gives the foreground back after an action, but it keeps the target in front if it cannot prove that the program read the input. `focus_return.rs` adds the proof and the return after it. The note about it in the answer is dropped. |
+| Picture of a minimized window | 2 | Carried over | `minimized_peek.rs`. |
+| Input in the background by the route matrix | 14 | Carried over where a test failed | `input/key_state.rs`: keys and clicks with Ctrl, Shift or Alt in a background window. `uia/told_click.rs`: programs that ignore posted clicks. The other routes of upstream passed the tests. |
+| Clicks in Windows Forms | 3 | Carried over, offered to upstream | `uia/told_click.rs`. The fault of upstream is trycua/cua #12012. |
+| Tray, taskbar and native menus | 2 | Carried over | `win32/special.rs`. |
+| Timed input and pen | 9 | Carried over | `input_timeline`, with the pen. |
+| Actions only through UI Automation | 8 | Upstream has it | Upstream uses UI Automation first for an element. Where a program ignores it, `uia/told_click.rs` helps. `semantic_action` and `uia_only` are dropped. |
+| Full structural tree | 2 | Carried over | `uia/full_tree.rs`. |
+| Refusal when another window covers the point | 5 | Upstream has it | `target_occluded`. |
+| Real pointer: move, hover and wheel at a point | 10 | Carried over in the tools of upstream | `hover` with the delivery mode `foreground` moves the real pointer, and `scroll` takes a point. `move_pointer` and `scroll_at` are dropped. |
+| Restore, move and manage a window | 8 | Carried over in a new form | `set_window_state` is new. `set_window_frame` and `bring_to_front` are from upstream. `manage_window`, `restore_window` and `get_window_control_state` are dropped. |
+| Windows of another program inside the target | 3 | Carried over | `win32/embedded.rs`. |
+| Drag along a path, and keys held during it | 13 | Upstream has it | Upstream drags along a path. Keys held during a drag have no user in `desktop-axi`, and `input_timeline` does the same. |
 | Read of a selected display and virtual desktops | 6 | Upstream has it | Upstream selects a display. `desktop-axi` reads the screen with its own script. |
 | Faster and correct pictures of windows | 12 | Upstream has it, to prove | Upstream has new capture code for scaled and hidden windows. Prove it with a window without DPI support and in a session without a compositor. The `crop` argument has no user and is dropped. |
 | Faster lookup of processes and windows | 6 | Upstream has it, to prove | Prove it with the speed measurement. |
