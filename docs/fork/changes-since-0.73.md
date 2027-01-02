@@ -18,17 +18,17 @@ The branch `pi-computer-use` had 344 commits on top of upstream `f1bb398202`. Th
 | Clicks in Windows Forms | 3 | Carried over, offered to upstream | `uia/told_click.rs`. The fault of upstream is trycua/cua #12012. |
 | Tray, taskbar and native menus | 2 | Carried over | `win32/special.rs`. |
 | Timed input and pen | 9 | Carried over | `input_timeline`, with the pen. |
-| Actions only through UI Automation | 8 | Upstream has it | Upstream uses UI Automation first for an element. Where a program ignores it, `uia/told_click.rs` helps. `semantic_action` and `uia_only` are dropped. |
+| Actions only through UI Automation | 8 | Carried over in the tools of upstream | `click` and `scroll` take `uia_only`. `semantic_action` is dropped. |
 | Full structural tree | 2 | Carried over | `uia/full_tree.rs`. |
-| Refusal when another window covers the point | 5 | Upstream has it | `target_occluded`. |
+| Refusal when another window covers the point | 5 | Upstream has it | Upstream lifts the target above the other window for the click, also above one that is always on top. If this fails, it refuses with `target_occluded`. |
 | Real pointer: move, hover and wheel at a point | 10 | Carried over in the tools of upstream | `hover` with the delivery mode `foreground` moves the real pointer, and `scroll` takes a point. `move_pointer` and `scroll_at` are dropped. |
 | Restore, move and manage a window | 8 | Carried over in a new form | `set_window_state` is new. `set_window_frame` and `bring_to_front` are from upstream. `manage_window`, `restore_window` and `get_window_control_state` are dropped. |
 | Windows of another program inside the target | 3 | Carried over | `win32/embedded.rs`. |
 | Drag along a path, and keys held during it | 13 | Upstream has it | Upstream drags along a path. Keys held during a drag have no user in `desktop-axi`, and `input_timeline` does the same. |
 | Read of a selected display and virtual desktops | 6 | Upstream has it | Upstream selects a display. `desktop-axi` reads the screen with its own script. |
-| Faster and correct pictures of windows | 12 | Upstream has it, to prove | Upstream has new capture code for scaled and hidden windows. Prove it with a window without DPI support and in a session without a compositor. The `crop` argument has no user and is dropped. |
-| Faster lookup of processes and windows | 6 | Upstream has it, to prove | Prove it with the speed measurement. |
-| Start of a browser with a debugging port | 1 | Carry over | `agent-browser` needs it. Upstream refuses such a start. |
+| Faster and correct pictures of windows | 12 | Upstream has it | Upstream has new capture code. The picture of a window without DPI support is complete, and a click at a point of it arrives there. The `crop` argument has no user and is dropped. |
+| Faster lookup of processes and windows | 6 | Upstream has it, with one addition | The actions are faster than before. Upstream reads the elements of a window one by one, so a long list was slow. `uia/small_control.rs` reads a short standard list in one request. |
+| Start of a browser with a debugging port | 1 | Carried over | `CUA_DRIVER_ALLOW_DEBUGGING_LAUNCH`. `agent-browser` needs it. |
 | Text as key presses of the keyboard layout | 1 | Carry over where a test fails | Upstream sends characters. Some programs, such as games, read only keys. |
 | Contract, schemas and typed SDK | 7 | Dropped | It described our tools in the typed SDK. `desktop-axi` uses MCP. New tools have their schema beside their code. |
 | FORK.md and other documents | 16 | New text | `FORK.md` describes the new branch. |
