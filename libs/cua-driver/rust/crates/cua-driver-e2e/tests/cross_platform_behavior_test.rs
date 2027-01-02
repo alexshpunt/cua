@@ -1542,6 +1542,8 @@ fn run_type_submit_action(fixture: &mut Fixture, addressing: &str, delivery: &st
     assert_fixture_value(fixture, "number-input", "42");
 
     let post_type = snapshot(fixture);
+    // The text stays also when the key is refused.
+    let journal_before = fixture.journal.snapshot();
     let mut enter_args =
         action_target_args(fixture, &post_type, "keyboard-input", addressing, delivery);
     enter_args
