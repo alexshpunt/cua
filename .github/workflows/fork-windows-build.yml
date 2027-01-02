@@ -5,15 +5,21 @@ name: Fork Windows build
 
 on:
   push:
-    branches: [pi-computer-use-next, "pi-computer-use-next-*"]
+    branches: [pi-computer-use, pi-computer-use-next, "pi-computer-use-next-*"]
     paths: ["libs/cua-driver/**", ".github/workflows/fork-windows-build.yml"]
+  workflow_call:
+    inputs:
+      source_ref:
+        description: "Full commit SHA to build"
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: fork-windows-build-${{ github.ref }}
+  group: fork-windows-build-${{ inputs.source_ref || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -33,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1, as in rust-toolchain.toml
         with:
@@ -56,7 +63,7 @@ jobs:
           mv SHA256SUMS runtime/
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-runtime-${{ github.sha }}
+          name: windows-runtime-${{ inputs.source_ref || github.sha }}
           path: libs/cua-driver/rust/runtime/
           if-no-files-found: error
           retention-days: 14
@@ -67,6 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1, as in rust-toolchain.toml
       - uses: actions/cache@v4

@@ -1,0 +1,128 @@
+name: Fork sync upstream
+
+# Merges upstream main into the branch of this fork every day. The merge lands
+# only after the Windows build and the Windows desktop tests. See docs/FORK.md.
+
+on:
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    if: github.repository == 'alexshpunt/cua'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      changed: ${{ steps.candidate.outputs.changed }}
+      branch: ${{ steps.candidate.outputs.branch }}
+      sha: ${{ steps.candidate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge upstream without credentials
+        id: candidate
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          branch="automation/upstream-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          result=$(python3 scripts/ci/fork-sync.py prepare --target "$GITHUB_REF_NAME" --branch "$branch")
+          echo "$result"
+          jq -r 'to_entries[] | "\(.key)=\(.value)"' <<< "$result" >> "$GITHUB_OUTPUT"
+          if [[ $(jq -r .changed <<< "$result") == true ]]; then
+            git bundle create "$RUNNER_TEMP/candidate.bundle" "refs/heads/$branch" "^$GITHUB_SHA"
+          fi
+      - if: steps.candidate.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The token is present here, so only code that landed before runs.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Push the candidate without a checkout of it
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          git fetch --no-tags "$RUNNER_TEMP/candidate.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH"
+          gh auth setup-git
+          python3 scripts/ci/fork-sync.py publish --target "$GITHUB_REF_NAME" --branch "$BRANCH" --sha "$SHA"
+
+  windows_build:
+    needs: [prepare, publish]
+    uses: ./.github/workflows/fork-windows-build.yml
+    with:
+      source_ref: ${{ needs.prepare.outputs.sha }}
+
+  windows_e2e:
+    needs: [prepare, publish]
+    uses: ./.github/workflows/e2e-rust-windows.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      runner: windows-latest
+      lane: all
+
+  land:
+    needs: [prepare, windows_build, windows_e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Move the branch to the tested merge
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          gh auth setup-git
+          python3 scripts/ci/fork-sync.py land --target "$GITHUB_REF_NAME" --branch "$BRANCH" --sha "$SHA"
+
+  explain_failure:
+    needs: [prepare, publish, windows_build, windows_e2e, land]
+    if: always() && !cancelled() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Name the failed stage in the alert
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          STAGES: prepare=${{ needs.prepare.result }}, publish=${{ needs.publish.result }}, Windows build=${{ needs.windows_build.result }}, Windows desktop tests=${{ needs.windows_e2e.result }}, land=${{ needs.land.result }}
+        run: |
+          echo "::error title=Upstream sync::Candidate ${SHA:-none}: $STAGES. docs/FORK.md tells how to repair it."
+          exit 1

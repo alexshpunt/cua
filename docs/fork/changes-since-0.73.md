@@ -2,26 +2,24 @@
 
 The branch `pi-computer-use` had 344 commits on top of upstream `f1bb398202`. This branch starts again from upstream 0.92.2. The list names each of these commits and what happened to it.
 
-"To prove" means that a test on Windows must show it before the release. If the test fails, we carry the change over.
-
 | Change | Commits | Result | Reason |
 | --- | --- | --- | --- |
 | Merges of upstream and of our own branches | 56 | Dropped | The new branch starts from upstream. |
 | Fork CI, sync workflows and CI tests | 23 | New design | Two workflows stay: the build of the Windows release and the daily sync. The rest served the old sync and the old upstream gates. |
-| cua-spacesd: window streams in a headless session | 6 | Dropped, to confirm | Nothing uses these streams. `desktop-axi` only ships the file `cua-spacesd.exe`. |
+| cua-spacesd: window streams in a headless session | 6 | Dropped | No program of ours uses these streams. `desktop-axi` only shipped the file `cua-spacesd.exe`. |
 | Desktop activity: list, cursor and marks of the agents | 68 | Carried over | `platform-windows/src/activity`. Carried over: the list of the agents with its details, the marks and the cursor of each agent. The cursor has the new arrow of upstream in the color of the agent. Dropped, because `desktop-axi` never sends them: `set_agent_visuals`, `present_agent_activity`, previews of screenshots, status cards, captions of windows, marks on web pages, marks for looks and waits, the cue for typed text and the "Shared input" chip. |
 | Retained capture with Windows Graphics Capture | 12 | Dropped | It was an experiment and slower than the default way. Nothing uses it. |
 | Stop with three Escape presses, shared input lock, claims of windows | 1 | Carried over | `cua-driver-core/src/fork`. The stop reaches the client as the error code `human_stop`. The extra notification is dropped. |
 | Return of the focus and safe activation | 36 | Carried over in a new form | Upstream gives the foreground back after an action, but it keeps the target in front if it cannot prove that the program read the input. `focus_return.rs` adds the proof and the return after it. The note about it in the answer is dropped. |
 | Picture of a minimized window | 2 | Carried over | `minimized_peek.rs`. |
-| Input in the background by the route matrix | 14 | Carried over where a test failed | `input/key_state.rs`: keys and clicks with Ctrl, Shift or Alt in a background window. `uia/told_click.rs`: programs that ignore posted clicks. The other routes of upstream passed the tests. |
+| Input in the background by the route matrix | 14 | Carried over where a test failed | `input/key_state.rs`: keys and clicks with Ctrl, Shift or Alt in a background window. `input/route_matrix.rs`: what Chrome, Edge, Electron and Blender drop, such as a background wheel. `uia/told_click.rs`: programs that ignore posted clicks. The other routes of upstream passed the tests. |
 | Clicks in Windows Forms | 3 | Carried over, offered to upstream | `uia/told_click.rs`. The fault of upstream is trycua/cua #12012. |
-| Tray, taskbar and native menus | 2 | Carried over | `win32/special.rs`. |
+| Tray, taskbar and native menus | 2 | Carried over | `win32/special.rs`. New: a click on a tray icon waits for the menu of its program. |
 | Timed input and pen | 9 | Carried over | `input_timeline`, with the pen. |
 | Actions only through UI Automation | 8 | Carried over in the tools of upstream | `click` and `scroll` take `uia_only`. `semantic_action` is dropped. |
 | Full structural tree | 2 | Carried over | `uia/full_tree.rs`. |
 | Refusal when another window covers the point | 5 | Upstream has it | Upstream lifts the target above the other window for the click, also above one that is always on top. If this fails, it refuses with `target_occluded`. |
-| Real pointer: move, hover and wheel at a point | 10 | Carried over in the tools of upstream | `hover` with the delivery mode `foreground` moves the real pointer, and `scroll` takes a point. `move_pointer` and `scroll_at` are dropped. |
+| Real pointer: move, hover and wheel at a point | 10 | Carried over in the tools of upstream | `hover` with the delivery mode `foreground` moves the real pointer, and `scroll` takes a point. New: the wheel turns only after Windows moved the pointer, because an earlier turn got lost. `move_pointer` and `scroll_at` are dropped. |
 | Restore, move and manage a window | 8 | Carried over in a new form | `set_window_state` is new. `set_window_frame` and `bring_to_front` are from upstream. `manage_window`, `restore_window` and `get_window_control_state` are dropped. |
 | Windows of another program inside the target | 3 | Carried over | `win32/embedded.rs`. |
 | Drag along a path, and keys held during it | 13 | Upstream has it | Upstream drags along a path. Keys held during a drag have no user in `desktop-axi`, and `input_timeline` does the same. |
@@ -29,7 +27,7 @@ The branch `pi-computer-use` had 344 commits on top of upstream `f1bb398202`. Th
 | Faster and correct pictures of windows | 12 | Upstream has it | Upstream has new capture code. The picture of a window without DPI support is complete, and a click at a point of it arrives there. The `crop` argument has no user and is dropped. |
 | Faster lookup of processes and windows | 6 | Upstream has it, with one addition | The actions are faster than before. Upstream reads the elements of a window one by one, so a long list was slow. `uia/small_control.rs` reads a short standard list in one request. |
 | Start of a browser with a debugging port | 1 | Carried over | `CUA_DRIVER_ALLOW_DEBUGGING_LAUNCH`. `agent-browser` needs it. |
-| Text as key presses of the keyboard layout | 1 | Carry over where a test fails | Upstream sends characters. Some programs, such as games, read only keys. |
+| Text as key presses of the keyboard layout | 1 | Carried over for consoles | `input/console.rs`. PowerShell in a console window ignores characters that are not keys. New there: both drivers refused each foreground key in a console window, because Windows names another thread as its owner. |
 | Contract, schemas and typed SDK | 7 | Dropped | It described our tools in the typed SDK. `desktop-axi` uses MCP. New tools have their schema beside their code. |
 | FORK.md and other documents | 16 | New text | `FORK.md` describes the new branch. |
 | Repairs of our own code after a merge, and test repairs | 14 | Dropped | These commits repair the old code or its tests. Their subjects do not exist in the new engine. |
