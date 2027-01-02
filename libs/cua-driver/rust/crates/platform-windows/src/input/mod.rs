@@ -18,6 +18,7 @@ mod key_state;
 pub(crate) mod keyboard;
 pub(crate) mod menu_shortcut;
 pub mod mouse;
+mod route_matrix;
 pub(crate) mod timeline;
 
 pub(crate) use inject::{

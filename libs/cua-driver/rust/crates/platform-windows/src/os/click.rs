@@ -619,15 +619,10 @@ impl Aim {
         let single = action.button == "left" && action.count == 1;
         let msaa = self.is_msaa();
         // A posted single left click reaches a fully occluded Chromium renderer
-        // without changing foreground, z-order, or the real cursor. Every other
-        // click on a surface known to drop posted ones is injected, which lands
-        // while the point is visible and is refused while it is covered.
-        let inject = !msaa
-            && if chromium {
-                !single
-            } else {
-                !delivery::posted_input_reaches(hwnd, Event::Click)
-            };
+        // without changing foreground, z-order, or the real cursor. A click on
+        // a surface known to drop posted ones is injected, which lands while
+        // the point is visible and is refused while it is covered.
+        let inject = !msaa && !delivery::posted_input_reaches(hwnd, Event::Click);
         let page = chromium && single && !msaa;
         if page {
             // Posted at the center as it is, so check it here.

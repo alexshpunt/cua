@@ -20,6 +20,9 @@ use windows::Win32::{
 
 /// Whether the target's input stack is known to drop this kind of posted event.
 fn would_be_silently_dropped(hwnd: u64, kind: Event) -> bool {
+    if let Some(drops) = super::route_matrix::drops(hwnd, kind) {
+        return drops;
+    }
     // Chromium top-level frames require SendInput-queue origin for all pointer
     // and keyboard events (#1623). Hybrid native windows (such as Office/Win32/
     // WPF frames embedding CEF or WebView2 children) retain the existing drag/
@@ -108,6 +111,7 @@ pub(crate) async fn background_key_would_be_dropped(
     cua_driver_core::desktop_state::spawn_blocking(move || {
         !posted_input_reaches(hwnd, kind)
             || (check_element_target
+                && !crate::input::is_chromium_target_window(hwnd)
                 && hybrid_element_targets_chromium_sync(hwnd, admitted.as_ref()))
     })
     .await
