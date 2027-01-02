@@ -290,23 +290,24 @@ fn target_dismissed(current_pid: Option<u32>, snapshot_pid: u32, hidden: bool) -
     }
 }
 
-fn owner_chain_reaches_target(
+/// Whether `next`, such as the owner or the parent, leads from `actual` to `target`.
+pub(super) fn chain_reaches_target(
     target: u64,
     actual: u64,
-    mut owner_of: impl FnMut(u64) -> Option<u64>,
+    mut next: impl FnMut(u64) -> Option<u64>,
 ) -> bool {
     let mut current = actual;
     for _ in 0..64 {
-        let Some(owner) = owner_of(current) else {
+        let Some(step) = next(current) else {
             return false;
         };
-        if owner == target {
+        if step == target {
             return true;
         }
-        if owner == current || owner == actual {
+        if step == current || step == actual {
             return false;
         }
-        current = owner;
+        current = step;
     }
     false
 }
@@ -328,7 +329,7 @@ pub(crate) fn in_enabled_owned_dialog(pid: u32, owner: u64, control: u64) -> boo
         && unsafe { IsWindowVisible(root) }.as_bool()
         && unsafe { IsWindowEnabled(root) }.as_bool()
         && unsafe { IsWindowEnabled(target) }.as_bool()
-        && owner_chain_reaches_target(owner, dialog, window_owner)
+        && chain_reaches_target(owner, dialog, window_owner)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -526,11 +527,14 @@ fn foreground_matches(
 ) -> bool {
     let after_click = visible_before_click.is_some();
     let current_target_pid = window_owner_pid(target.hwnd);
+    if current_target_pid == Some(target.pid) && super::is_embedded(target.hwnd, actual) {
+        return true;
+    }
     let actual_pid = window_owner_pid(actual);
     let actual_hwnd = HWND(actual as *mut _);
     let actual_visible = actual_pid.is_some() && unsafe { IsWindowVisible(actual_hwnd) }.as_bool();
     let ownership_reaches_target = target.hwnd != actual
-        && owner_chain_reaches_target(target.hwnd, actual, |hwnd| {
+        && chain_reaches_target(target.hwnd, actual, |hwnd| {
             let owner = unsafe { GetWindow(HWND(hwnd as *mut _), GW_OWNER) }
                 .ok()
                 .unwrap_or_default();
@@ -1098,8 +1102,8 @@ pub(crate) fn find_new_explorer_windows(
 #[cfg(test)]
 mod exact_window_tests {
     use super::{
-        exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
-        owner_chain_reaches_target, post_action_foreground_allowed, select_new_explorer_windows,
+        chain_reaches_target, exact_window_from_probe, lookup_window_for_pid_with,
+        merge_top_level_windows, post_action_foreground_allowed, select_new_explorer_windows,
         target_dismissed, untitled_window_is_listable, window_is_on_screen, PidWindowLookup,
         PostActionForegroundRelation, WindowFilter, WindowInfo,
     };
@@ -1285,7 +1289,7 @@ mod exact_window_tests {
     #[test]
     fn nested_owned_popup_chain_reaches_exact_target() {
         let owners = [(30, 20), (20, 10)];
-        assert!(owner_chain_reaches_target(10, 30, |hwnd| {
+        assert!(chain_reaches_target(10, 30, |hwnd| {
             owners
                 .iter()
                 .find_map(|(child, owner)| (*child == hwnd).then_some(*owner))
@@ -1300,7 +1304,7 @@ mod exact_window_tests {
         assert!(!post_action_foreground_allowed(relation(
             false, false, true
         )));
-        assert!(!owner_chain_reaches_target(10, 30, |hwnd| {
+        assert!(!chain_reaches_target(10, 30, |hwnd| {
             (hwnd == 30).then_some(40)
         }));
     }
@@ -1352,7 +1356,7 @@ mod exact_window_tests {
         stale.actual_live = true;
         stale.actual_visible = false;
         assert!(!post_action_foreground_allowed(stale));
-        assert!(!owner_chain_reaches_target(10, 30, |_| Some(30)));
+        assert!(!chain_reaches_target(10, 30, |_| Some(30)));
     }
 
     #[test]

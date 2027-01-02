@@ -72,12 +72,13 @@ impl Fronted {
         let previous = unsafe { GetForegroundWindow() };
         crate::focus_return::begin(hwnd);
         let worker = begin(hwnd, previous, true)?;
-        let took = worker.first && previous != hwnd;
+        let front = embedded_front(hwnd, previous).unwrap_or(hwnd);
+        let took = worker.first && previous != front;
         if took {
             force_foreground_assisted(hwnd);
         }
         let mut settled_by = Instant::now();
-        if !wait_for_exact_foreground(hwnd, CONFIRM) {
+        if !wait_for_exact_foreground(front, CONFIRM) {
             return Err(foreground_refused(
                 hwnd,
                 "Windows kept another window in front",
@@ -87,7 +88,7 @@ impl Fronted {
             Purpose::Pointer => {}
             // Focus and input both need the target's queue to be active.
             // Confirm it without attaching.
-            Purpose::Keys => active_thread(hwnd)?,
+            Purpose::Keys => active_thread(front)?,
             Purpose::Menu if took => {
                 settled_by = Instant::now() + MENU_SETTLE;
                 settle_activation(hwnd, MENU_SETTLE);
@@ -103,8 +104,15 @@ impl Fronted {
             hwnd,
             settled_by,
         };
-        guard.confirm(hwnd, purpose == Purpose::Keys)?;
+        guard.confirm(front, purpose == Purpose::Keys)?;
         Ok(guard)
+    }
+
+    /// The window that reads the keys. One inside the target can have another
+    /// keyboard layout.
+    pub(crate) fn reader(&self) -> HWND {
+        let actual = unsafe { GetForegroundWindow() };
+        embedded_front(self.hwnd, actual).unwrap_or(self.hwnd)
     }
 
     /// The window that is in front already, held there for keys.
@@ -139,6 +147,12 @@ impl Fronted {
         crate::focus_return::unread();
         self.worker.leave_focus(why);
     }
+}
+
+/// The window in front when it is inside `target`. To activate `target` would take
+/// the keyboard from it.
+fn embedded_front(target: HWND, actual: HWND) -> Option<HWND> {
+    crate::win32::is_embedded(target.0 as u64, actual.0 as u64).then_some(actual)
 }
 
 /// Windows did not put the target in front, or not for long enough.
@@ -192,7 +206,10 @@ fn begin(target: HWND, previous: HWND, activate: bool) -> anyhow::Result<Worker>
     anyhow::ensure!(target.pid != 0, "target HWND disappeared");
     let mode = if !activate {
         Mode::Background
-    } else if prior.id == 0 || prior.id == target.id {
+    } else if prior.id == 0
+        || prior.id == target.id
+        || crate::win32::is_embedded(target.id, prior.id)
+    {
         Mode::Active
     } else {
         Mode::Borrowed

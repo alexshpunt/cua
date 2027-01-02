@@ -250,7 +250,10 @@ pub(crate) fn pointer_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u6
         let mut point = POINT { x, y };
         let mut rect = RECT::default();
         unsafe {
-            if crate::win32::window_owner_pid(window.0 as u64) != Some(pid)
+            let owner = crate::win32::window_owner_pid(window.0 as u64);
+            // A window of another process inside the target is a part of it.
+            if owner.is_none()
+                || (window.0 as u64 == root && owner != Some(pid))
                 || !IsWindowEnabled(window).as_bool()
                 || !IsWindowVisible(window).as_bool()
                 || IsIconic(window).as_bool()
@@ -334,7 +337,7 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> R
     let hwnd = HWND(button.receiver as *mut _);
     let root = HWND(button.target.window.0 as *mut _);
     if root_of(hwnd) != root
-        || crate::win32::window_owner_pid(button.receiver) != Some(button.target.pid.0)
+        || crate::win32::window_owner_pid(button.target.window.0) != Some(button.target.pid.0)
     {
         bail!("The pointer target changed owners")
     }

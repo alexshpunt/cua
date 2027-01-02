@@ -69,7 +69,7 @@ impl Native {
                 aimed.keep(os, sent, read, watch, || {
                     // The user may have left meanwhile, and a XAML text
                     // box takes the front with a write.
-                    guard.confirm(guard.hwnd, true)?;
+                    guard.confirm(guard.reader(), true)?;
                     Ok(write(target, &aimed.input.action, true, None, &mut false)?.0)
                 });
             }

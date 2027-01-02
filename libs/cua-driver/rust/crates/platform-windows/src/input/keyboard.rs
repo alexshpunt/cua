@@ -798,7 +798,7 @@ pub(crate) fn send_key(
     modifiers: &[String],
     focus: impl FnOnce() -> Result<(), Refusal>,
 ) -> Result<(), Refusal> {
-    let (key_vk, key_scan) = match resolve_press(front.hwnd, key, modifiers)? {
+    let (key_vk, key_scan) = match resolve_press(front.reader(), key, modifiers)? {
         Press::Key { vk, scan } => (vk, scan),
         Press::Text(ch) => {
             return send_text(front, &ch.to_string(), pacing::DEFAULT_DELAY_MS, focus)
@@ -948,7 +948,14 @@ fn turn(
     let foreground = || unsafe { GetForegroundWindow() };
     let start = foreground();
     // `focus` may click, which needs the exact target confirmed first.
-    front.confirm(if front.is(start) { start } else { front.hwnd }, true)?;
+    front.confirm(
+        if front.is(start) {
+            start
+        } else {
+            front.reader()
+        },
+        true,
+    )?;
     focus()?;
     let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
     let actual = desktop()

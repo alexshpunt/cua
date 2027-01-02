@@ -6,6 +6,7 @@
 pub(crate) mod apps;
 pub(crate) mod combo;
 pub(crate) mod edit;
+mod embedded;
 pub(crate) mod installed_apps;
 pub(crate) mod special;
 pub mod windows;
@@ -14,6 +15,7 @@ pub use apps::list_processes;
 pub(crate) use apps::{
     process_exists, process_package_identity, related_processes, PackageIdentity,
 };
+pub(crate) use embedded::is_embedded;
 pub(crate) use installed_apps::{list_installed_apps, InstalledApp};
 pub(crate) use windows::{
     active_menu_owner_root, capture_foreground_target, find_new_explorer_windows,
