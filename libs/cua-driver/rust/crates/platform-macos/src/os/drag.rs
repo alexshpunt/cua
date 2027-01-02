@@ -9,6 +9,7 @@ use super::{
     cursor::{pointer_location, resolve_cursor_key},
     foreground::{self, Front, Guard},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
+    helper_surface::Hit,
     pixel_route::{self, PointerGesture},
     px_frame,
     refuse::{bad_argument, needs_window},
@@ -97,12 +98,19 @@ impl Native {
             return self.drag_screen(input).await;
         }
         let act = Aimed::prepare(self, input, Self::drag_aim, Self::drag_show).await?;
-        act.deliver(self, Self::drag_front, Self::bg_drag, Self::fg_drag)
-            .await
+        let (session, pid) = (act.input.call.session().map(str::to_owned), act.input.pid);
+        let window = act.input.window_id.and_then(|id| u32::try_from(id).ok());
+        let sent = act
+            .deliver(self, Self::drag_front, Self::bg_drag, Self::fg_drag)
+            .await?;
+        let clicked = &self.state.clicked;
+        clicked.clicked(session.as_deref(), pid as i32, window, None);
+        Ok(sent)
     }
 
     async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+        self.state.clicked.screen_used(input.call.session());
         let button = button(&input.action)?;
         let points = input.action.path.waypoints().to_vec();
         let to = *points.last().expect("drag has at least two waypoints");
@@ -148,6 +156,9 @@ impl Native {
             pixel_route::resolve(pid, Some(wid), PointerGesture::Other).await?;
             let (x, y) = waypoints[0].screen;
             windows = cover::refuse_point_under_own_popup(pid, wid, x, y, windows).await?;
+            // What takes the button down gets the whole gesture.
+            let hit = Hit::at(input.call.prompt, (pid, wid), (x, y)).await?;
+            hit.refuse_mouse((pid, wid))?;
         }
         Ok(DragAim {
             window: wid,
@@ -249,6 +260,7 @@ impl Native {
 impl Native {
     fn real_drag(&self, front: &Guard, act: &Act) -> anyhow::Result<DeliveryOutcome> {
         let (pid, prompt) = (act.input.pid as i32, act.input.call.prompt);
+        front.await_reachable(prompt, act.aim.from().screen)?;
         front.send(|| {
             posted(self, act, |gesture, observe| {
                 drag_foreground(prompt, gesture, observe)

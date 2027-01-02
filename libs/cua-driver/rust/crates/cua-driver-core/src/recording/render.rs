@@ -80,7 +80,7 @@ pub struct RenderResult {
 }
 
 /// Render a recording directory at `input_dir` into a polished mp4 at
-/// `output_path`.
+/// `output_path`, which must not be the recording's own video.
 pub fn render(
     input_dir: &Path,
     output_path: &Path,
@@ -88,6 +88,14 @@ pub fn render(
 ) -> anyhow::Result<RenderResult> {
     let traj =
         load(input_dir).map_err(|e: LoadError| anyhow::anyhow!("load {input_dir:?}: {e}"))?;
+    // ffmpeg compares only the spelling of the two paths. Under another
+    // spelling it would empty the source while still reading it.
+    if is_same_file(&traj.metadata.video_path, output_path) {
+        anyhow::bail!(
+            "{} is the recording's own video; choose another output path",
+            output_path.display()
+        );
+    }
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
         anyhow::anyhow!(
             "ffmpeg not found on PATH. Install with: \
@@ -126,7 +134,8 @@ pub fn render(
         //         expressions from `build_xy_expressions`
         //   - d=1: produce one output frame per input frame (zoompan's
         //         default is 90 which is a slideshow assumption)
-        //   - fps=30: target frame rate
+        //   - fps=30: target frame rate, which `zoomed_source` gives the
+        //         input too
         //   - s=WxH: output size matches input
         let video_w = traj.metadata.video_width as f64;
         let video_h = traj.metadata.video_height as f64;
@@ -223,17 +232,40 @@ pub fn render(
     })
 }
 
+/// Whether both paths lead to one existing file, however they are spelled and
+/// through any link.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let identity = |path: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).map(|file| (file.dev(), file.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = |path: &Path| std::fs::canonicalize(path);
+    matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Makes the frame size even, as the codec needs, and ends every graph.
 const GRAPH_TAIL: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]";
+
+/// The start of a graph: the source video, zoomed when there is a zoom chain.
+///
+/// zoompan emits one frame at its own fixed rate for every input frame, so
+/// the recording has to be at that rate going in. Otherwise a recording that
+/// holds frames only for screen changes (ScreenCaptureKit) plays too fast, and
+/// the zooms miss their clicks.
+fn zoomed_source(zoom_chain: &str) -> String {
+    if zoom_chain.is_empty() {
+        "[0:v]".to_owned()
+    } else {
+        format!("[0:v]fps=30,{zoom_chain},")
+    }
+}
 
 /// Build the filter graph that (optionally) zooms the stream and leaves its
 /// timeline alone.
 fn build_zoom_graph(zoom_chain: &str) -> String {
-    if zoom_chain.is_empty() {
-        format!("[0:v]{GRAPH_TAIL}")
-    } else {
-        format!("[0:v]{zoom_chain},{GRAPH_TAIL}")
-    }
+    format!("{}{GRAPH_TAIL}", zoomed_source(zoom_chain))
 }
 
 /// Build the filter graph that cuts the (optionally zoomed) stream into
@@ -251,15 +283,7 @@ fn build_fast_forward_graph(
     label_height: Option<u32>,
 ) -> String {
     let n = segments.len();
-    let mut graph = String::from("[0:v]");
-    if !zoom_chain.is_empty() {
-        // zoompan emits one frame per input frame at its own fixed rate, so
-        // a variable-rate recording has to be constant-rate going in, or
-        // its output timestamps drift away from the turn times.
-        graph.push_str("fps=30,");
-        graph.push_str(zoom_chain);
-        graph.push(',');
-    }
+    let mut graph = zoomed_source(zoom_chain);
     graph.push_str(&format!("fps=30,settb=AVTB,split={n}"));
     for i in 0..n {
         graph.push_str(&format!("[s{i}]"));
@@ -578,6 +602,121 @@ mod tests {
             select_by_time(&branches).unwrap(),
             "if(lt(time,2),if(lt(time,1),b0,b1),if(lt(time,3),b2,if(lt(time,4),b3,b4)))"
         );
+    }
+
+    #[test]
+    fn only_a_zoomed_graph_changes_the_frame_rate() {
+        assert_eq!(
+            build_zoom_graph("zoompan=z='1'"),
+            "[0:v]fps=30,zoompan=z='1',pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        );
+        assert_eq!(
+            build_zoom_graph(""),
+            "[0:v]pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        );
+    }
+
+    /// Runs the real ffmpeg. ScreenCaptureKit records no frames while the
+    /// screen is still, and a recording can also be faster than 30 fps.
+    #[test]
+    fn a_zoomed_recording_keeps_its_length_at_any_frame_rate() {
+        let Some(ffmpeg) = find_ffmpeg().filter(|_| find_ffprobe().is_some()) else {
+            eprintln!("skipping: ffmpeg and ffprobe are not installed");
+            return;
+        };
+        for source in [
+            // Six seconds with no frames between the first and the last.
+            "testsrc=size=160x120:rate=30:duration=6,select='lt(t,1)+gt(t,5)'",
+            "testsrc=size=160x120:rate=60:duration=6",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let made = Command::new(&ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", source])
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                // Older ffmpeg fills gaps with repeated frames for MP4.
+                .args(["-f", "matroska"])
+                .arg(root.join("recording.mp4"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            std::fs::write(
+                root.join("session.json"),
+                r#"{"video":{"width":160,"height":120}}"#,
+            )
+            .unwrap();
+            let turn = root.join("turn-00001");
+            std::fs::create_dir(&turn).unwrap();
+            std::fs::write(
+                turn.join("action.json"),
+                r#"{"tool":"click","arguments":{"x":40,"y":30},"t_ms_from_session_start":5200}"#,
+            )
+            .unwrap();
+
+            let output = root.join("rendered.mp4");
+            let done = render(root, &output, &RenderOptions::default()).unwrap();
+            assert_eq!(done.zoom_region_count, 1);
+            let rendered_ms = probe_duration_ms(&output).unwrap();
+            assert!(
+                (rendered_ms - 6000.0).abs() < 150.0,
+                "{source}: {rendered_ms} ms"
+            );
+        }
+    }
+
+    /// With ffmpeg installed the source is a real video, which an unguarded
+    /// render would replace.
+    #[test]
+    fn a_render_never_replaces_its_own_source_video() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("demo");
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("recording.mp4");
+        if let Some(ffmpeg) = find_ffmpeg() {
+            let made = Command::new(ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc=size=160x120:rate=30:duration=1")
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        } else {
+            std::fs::write(&source, "video").unwrap();
+        }
+        std::fs::write(
+            root.join("session.json"),
+            r#"{"video":{"width":160,"height":120}}"#,
+        )
+        .unwrap();
+        let original = std::fs::read(&source).unwrap();
+
+        #[allow(unused_mut)]
+        let mut outputs = vec![root.join("../demo/recording.mp4"), source.clone()];
+        #[cfg(unix)]
+        {
+            let symlink = directory.path().join("symlink.mp4");
+            std::os::unix::fs::symlink(&source, &symlink).unwrap();
+            let hard_link = directory.path().join("hard-link.mp4");
+            std::fs::hard_link(&source, &hard_link).unwrap();
+            outputs.extend([symlink, hard_link]);
+        }
+        for output in outputs {
+            let result = render(&root, &output, &RenderOptions::default());
+            assert!(
+                std::fs::read(&source).unwrap() == original,
+                "rendering to {} changed the recording",
+                output.display()
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("the recording's own video"), "{error}");
+        }
+
+        // A copy, or a path with no file yet, is a separate output.
+        let copy = directory.path().join("copy.mp4");
+        std::fs::copy(&source, &copy).unwrap();
+        assert!(!is_same_file(&source, &copy));
+        assert!(!is_same_file(&source, &root.join("new.mp4")));
     }
 
     /// Runs the real ffmpeg. CI's Linux lane installs it.

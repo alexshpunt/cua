@@ -14,6 +14,7 @@ from cua_bench.adapters import datasets
 from cua_bench.cli.commands import prune
 from cua_bench.cli.commands.agent import create_agent_scaffold
 from cua_bench.computers.remote import RemoteDesktopSession
+from cua_bench.netlist_compare import compare_kicad_netlists, compare_schematic_to_netlist
 from cua_bench.processors import get_processor
 from cua_bench.processors.base import ProcessorArgs
 from cua_bench.results import build_atif
@@ -172,3 +173,93 @@ async def test_scaffolded_agent_runs_in_an_episode(scaffold, tmp_path):
     session = SimpleNamespace(screenshot=screenshot)
     result = await run_episode(env, 0, opts, tmp_path / "out", session=session)
     assert (result.success, result.reward) == (True, 1.0)
+
+
+# A full, valid KiCad netlist that a proper candidate would match.
+_VALID_NETLIST = (
+    '(export (version "E")'
+    ' (components (comp (ref "R1") (value "1k")'
+    ' (libsource (lib "Device") (part "R"))))'
+    ' (nets (net (code 1) (name "/GND")'
+    ' (node (ref "R1") (pin "1")))))'
+)
+
+# A reference that looks like a netlist but is missing a required section. The
+# s-expression parser can still pick components or nets out of it, and the
+# grader used to give a candidate that happened to line up partial credit.
+_REF_NO_NETS_SECTION = (
+    '(export (components (comp (ref "R1") (value "1k") (libsource (lib "Device") (part "R")))))'
+)
+_REF_NO_COMPONENTS_SECTION = (
+    '(export (nets (net (code 1) (name "/GND") (node (ref "R1") (pin "1")))))'
+)
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [_REF_NO_NETS_SECTION, _REF_NO_COMPONENTS_SECTION],
+    ids=["missing_nets_section", "missing_components_section"],
+)
+def test_a_reference_missing_a_section_is_not_a_netlist(reference):
+    """A reference with only one of (components ...) and (nets ...) is not a
+    KiCad netlist, so it must score 0.0 against any candidate — not leak
+    partial credit through the section it does have."""
+    assert compare_kicad_netlists(_VALID_NETLIST, reference) == 0.0
+    # Identical malformed inputs on both sides are not a match either.
+    assert compare_kicad_netlists(reference, reference) == 0.0
+
+
+def test_a_reference_missing_nets_does_not_pass_a_schematic():
+    """``compare_schematic_to_netlist`` asks only for components, so a
+    reference that has components but no (nets ...) section used to score
+    1.0 against a schematic with the same components. Force it to 0.0."""
+    schematic = (
+        '(kicad_sch (symbol (lib_id "Device:R")'
+        ' (property "Reference" "R1") (property "Value" "1k")))'
+    )
+    assert compare_schematic_to_netlist(schematic, _REF_NO_NETS_SECTION) == 0.0
+
+
+def test_a_valid_empty_netlist_still_matches_another_empty_netlist():
+    """The explicit-empty case must keep working: a valid (components)/(nets)
+    pair with no entries still matches only another valid empty netlist."""
+    empty = '(export (version "E") (components) (nets))'
+    assert compare_kicad_netlists(empty, empty) == 1.0
+    assert compare_kicad_netlists(_VALID_NETLIST, empty) == 0.0
+    # A malformed candidate cannot pass off as the empty netlist either.
+    assert compare_kicad_netlists("(export)", empty) == 0.0
+
+
+# A file whose outer s-expression is not (export ...) but that wraps the same
+# (components ...) and (nets ...) a real netlist would have. The grader used
+# to strip off the wrapper and credit the inner nodes, so an agent could write
+# anything at all (a .kicad_pcb, a made-up root) and still score 1.0.
+_NETLIST_WRONG_ROOT = (
+    '(random_root (version "E")'
+    ' (components (comp (ref "R1") (value "1k")'
+    ' (libsource (lib "Device") (part "R"))))'
+    ' (nets (net (code 1) (name "/GND")'
+    ' (node (ref "R1") (pin "1")))))'
+)
+
+
+def test_a_candidate_that_is_not_a_netlist_does_not_pass():
+    """Only a file whose outermost s-expression is (export ...) is a KiCad
+    netlist. A candidate with any other root must score 0.0, even when it
+    wraps the reference's components and nets verbatim."""
+    assert compare_kicad_netlists(_NETLIST_WRONG_ROOT, _VALID_NETLIST) == 0.0
+
+
+# Same contents as a valid schematic but wrapped in (kicad_pcb ...). A .kicad_pcb
+# file is not a schematic: grading it with compare_schematic_to_netlist used to
+# credit its top-level (symbol ...) nodes the same way.
+_SCHEMATIC_WRONG_ROOT = (
+    '(kicad_pcb (symbol (lib_id "Device:R") (property "Reference" "R1") (property "Value" "1k")))'
+)
+
+
+def test_a_candidate_that_is_not_a_schematic_does_not_pass():
+    """Only a file whose outermost s-expression is (kicad_sch ...) is a KiCad
+    schematic. A candidate with any other root must score 0.0, even when it
+    wraps matching top-level (symbol ...) nodes."""
+    assert compare_schematic_to_netlist(_SCHEMATIC_WRONG_ROOT, _VALID_NETLIST) == 0.0

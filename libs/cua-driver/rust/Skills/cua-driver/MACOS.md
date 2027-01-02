@@ -812,9 +812,12 @@ mouse events (LibreOffice) refuse the background drag with
 `background_unavailable` before anything is sent.
 
 A foreground window-scoped **pixel** `click` (`x`/`y` with `window_id`) is delivered like a desktop-scope click, not through the per-pid path: Cua Driver
-activates the exact window (refusing with `foreground_unavailable` when that
-window never becomes focused), moves the hardware pointer to the mapped
-screen point, and posts through the HID event tap. The pointer stays at the
+activates the exact window and waits until its app is active and the window is
+on top at the point, moves the hardware pointer to the mapped screen point, and
+posts through the HID event tap. It refuses before the press with
+`foreground_unavailable` when the window never takes the focus or its app never
+becomes active, and with `target_occluded` when another window stays over the
+point. The pointer stays at the
 target afterward, matching Windows `SendInput` and X11 XTest foreground
 clicks, and the prior frontmost app is restored. The result reports
 `route: "global_input"` and says the pointer moved.
@@ -881,6 +884,13 @@ There is no backgrounded path that reaches these apps today.
   cheaply; their background result stays "not driver-verified" and says the
   pointer was not moved. Retry with `delivery_mode:"foreground"`, which moves
   the pointer first.
+- **Parts of a window that another process draws** (System Settings panes,
+  system panels). Mouse events sent to the app in the background never reach
+  them. A background click, button hold or drag that would need them returns
+  `background_unavailable` with `reason: "helper_process_surface"`. Press the
+  control by its `element_token` if it offers a press, or retry with
+  `delivery_mode:"foreground"`. A web page inside such a part is not
+  recognized: its result stays "not driver-verified".
 
 - **Chromium `<video>` play/pause**: pixel click is often rejected
   by HTML5's click-to-play handler on some builds. Use keyboard
@@ -1029,6 +1039,7 @@ and unbound embedded webviews remain native surfaces. Inspect them with
 | `AXUIElementPerformAction(...) returned -25200` (or -25205, -25206) | The app may have acted anyway: some AppKit controls return these after a press they performed                     | Re-read with `get_window_state` before retrying; a second press on a checkbox toggles it back. A radio button or checkbox whose AXValue settles on the pressed state is reported as performed, naming the error                     |
 | `permission_denied`, reason `automation_consent_required` | With `serve --no-automation-prompts`, Automation consent is not explicitly granted for the named app; no scripting action was sent | With the user's authorization, grant access in System Settings > Privacy & Security > Automation |
 | `set_value_unavailable`, reason `file_name_needs_rename`      | A file's name in Finder's Get Info window (AXIdentifier `Name`): an AXValue write changes only the field          | `set_value` the full new name on the file's name cell in a Finder window that lists it (renamed through Finder in the background and read back from disk) |
+| `operation_failed`, reason `target_focus_unconfirmed` | The keyboard focus is known to be on another control than the element, x,y or last click the text or key was meant for (a browser's address bar, another field), so nothing was sent | read the window again; write the field with `set_value`, or a page's field with the browser tools |
 | `background_unavailable`, reason `no_focused_text_input`     | Untargeted background `type_text` while the window's focused element is not a text input or an editing surface (spreadsheet grid, document canvas: `AXLayoutArea`, `AXScrollArea`, `AXTable`, `AXCell`, `AXGroup`; not in Finder/Dock); keys would drive the view (Finder type-to-select) | pass the field's `element_token`, or `x,y` to pixel-focus it first; to rename a Finder file, `set_value` its name cell |
 
 ## Example end-to-end task (macOS)

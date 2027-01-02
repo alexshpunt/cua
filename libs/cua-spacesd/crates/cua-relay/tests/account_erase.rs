@@ -851,6 +851,60 @@ async fn a_failed_write_answers_500_and_the_same_call_again_finishes() {
     env.stop.cancel();
 }
 
+/// An audit log an earlier relay let grow past the limit is set aside at
+/// start. An erasure is never called complete while that file still names
+/// the account, and does everything else without waiting for it.
+#[tokio::test]
+async fn an_erase_is_complete_only_once_the_audit_file_set_aside_is_clean() {
+    use std::io::{Seek as _, Write as _};
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("machines.devices.json.audit.jsonl");
+    let mut f = std::fs::File::create(&log).unwrap();
+    for sub in [ADA, BOB] {
+        writeln!(f, "{{\"account\":\"{sub}\",\"ts\":1,\"kind\":\"old\"}}").unwrap();
+    }
+    f.seek(std::io::SeekFrom::Start(33 << 20)).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let relay = Relay::new(config(&issuer, dir.path(), Some(INTERNAL)));
+    let base = serve(&relay).await;
+    let acct = enroll_on(&base, &issuer, ADA).await;
+    let aside = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(".oversized-"))
+        .expect("set aside");
+
+    let mut complete = false;
+    for _ in 0..300 {
+        let (status, body) = erase_on(&base, ADA, &[ADA_EMAIL], Some(INTERNAL)).await;
+        // Whatever the answer, the account is out.
+        let r = reqwest::Client::new()
+            .get(format!("{base}/v1/devices"))
+            .bearer_auth(&acct.token)
+            .header(SESSION, &acct.session)
+            .send()
+            .await
+            .unwrap();
+        assert!(!r.status().is_success());
+        if status == StatusCode::OK {
+            assert_eq!(body["complete"], true);
+            complete = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["complete"], false);
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.starts_with("audit_archive"), "{detail}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(complete);
+    let raw = std::fs::read(&aside).unwrap();
+    let has = |name: &str| raw.windows(name.len()).any(|w| w == name.as_bytes());
+    assert!(!has(ADA) && has(BOB));
+}
+
 #[tokio::test]
 async fn an_erase_finished_by_a_second_call_still_knows_the_accounts_email() {
     let env = Env::start().await;
@@ -868,7 +922,7 @@ async fn an_erase_finished_by_a_second_call_still_knows_the_accounts_email() {
     std::fs::write(devices.join("keep"), b"x").unwrap();
     let (s, v) = env.erase(ADA, &[]).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert!(v["detail"].as_str().unwrap().starts_with("devices"), "{v}");
+    assert_eq!(v["detail"], "devices: internal server error", "{v}");
 
     std::fs::remove_dir_all(&devices).unwrap();
     let (s, v) = env.erase(ADA, &[]).await;
@@ -879,6 +933,141 @@ async fn an_erase_finished_by_a_second_call_still_knows_the_accounts_email() {
     let leftovers = files_with(env.dir.path(), ADA_EMAIL);
     assert!(leftovers.is_empty(), "{leftovers:?}");
     env.stop.cancel();
+}
+
+/// The files of `dir` as a crash now would leave them, in a directory of
+/// their own: the relay that wrote them still runs.
+fn after_a_crash(dir: &std::path::Path) -> tempfile::TempDir {
+    let copy = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let from = entry.unwrap().path();
+        let name = from.file_name().unwrap().to_owned();
+        if from.is_file() && !name.to_string_lossy().ends_with(".tmp") {
+            std::fs::copy(&from, copy.path().join(name)).unwrap();
+        }
+    }
+    copy
+}
+
+/// The stores that held the address are erased, the one that failed and those
+/// after it are not, and nobody but the relay knew the address.
+#[tokio::test]
+async fn an_erase_finished_after_a_restart_still_knows_the_accounts_email() {
+    let env = Env::start().await;
+    let (ada, bob) = (env.enroll(ADA).await, env.enroll(BOB).await);
+    env.machine(&ada, &[]).await;
+    env.machine(&bob, &[ADA_EMAIL]).await;
+    let log = env.dir.path().join("machines.devices.json.audit.jsonl");
+    let mut named = false;
+    for _ in 0..200 {
+        named = std::fs::read_to_string(&log).is_ok_and(|raw| raw.contains(ADA_EMAIL));
+        if named {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(named, "bob's log names her");
+
+    // The devices file can no longer be replaced (a directory sits there).
+    let devices = env.dir.path().join("machines.devices.json");
+    let kept = std::fs::read(&devices).unwrap();
+    std::fs::remove_file(&devices).unwrap();
+    std::fs::create_dir(&devices).unwrap();
+    std::fs::write(devices.join("keep"), b"x").unwrap();
+    let (s, v) = env.erase(ADA, &[]).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["detail"], "devices: internal server error", "{v}");
+
+    let dir = after_a_crash(env.dir.path());
+    env.stop.cancel();
+    std::fs::write(dir.path().join("machines.devices.json"), kept).unwrap();
+    assert!(!files_with(dir.path(), ADA_EMAIL).is_empty());
+    let relay = Relay::new(config(&env.issuer, dir.path(), Some(INTERNAL)));
+    let base = serve(&relay).await;
+    let (s, v) = erase_on(&base, ADA, &[], Some(INTERNAL)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["complete"], true);
+    for name in [ADA, ADA_EMAIL] {
+        let leftovers = files_with(dir.path(), name);
+        assert!(leftovers.is_empty(), "{name}: {leftovers:?}");
+    }
+}
+
+/// An erasure that cannot be saved fails before it erases anything, so the
+/// same call after a restart still finds the address and takes it out of the
+/// audit file set aside.
+#[tokio::test]
+async fn an_erase_that_cannot_be_saved_erases_nothing_and_finishes_after_a_restart() {
+    use std::io::{Seek as _, Write as _};
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("machines.devices.json.audit.jsonl");
+    let mut f = std::fs::File::create(&log).unwrap();
+    writeln!(
+        f,
+        "{{\"account\":\"{BOB}\",\"ts\":1,\"kind\":\"old\",\"subject\":\"{ADA_EMAIL}\"}}"
+    )
+    .unwrap();
+    f.seek(std::io::SeekFrom::Start(33 << 20)).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let relay = Relay::new(config(&issuer, dir.path(), Some(INTERNAL)));
+    let base = serve(&relay).await;
+    let env = Env {
+        relay,
+        base,
+        issuer,
+        http: reqwest::Client::new(),
+        stop: CancellationToken::new(),
+        dir,
+    };
+    let ada = env.enroll(ADA).await;
+    // Only her own computer's record says what her address is.
+    env.machine(&ada, &[]).await;
+
+    // The erasure cannot be saved (a directory sits in the file's place).
+    let saved = env
+        .dir
+        .path()
+        .join("machines.devices.json.audit-erasures.json");
+    std::fs::create_dir(&saved).unwrap();
+    std::fs::write(saved.join("keep"), b"x").unwrap();
+    let (s, v) = env.erase(ADA, &[]).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["complete"], false);
+    assert_eq!(v["detail"], "erasure: internal server error", "{v}");
+    assert_eq!(ada.machines(&env.base).await.len(), 1);
+
+    let dir = after_a_crash(env.dir.path());
+    env.stop.cancel();
+    let aside = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(".oversized-"))
+        .expect("set aside");
+    let names_her = || {
+        let raw = std::fs::read(&aside).unwrap();
+        raw.windows(ADA_EMAIL.len())
+            .any(|w| w == ADA_EMAIL.as_bytes())
+    };
+    assert!(names_her());
+    let relay = Relay::new(config(&env.issuer, dir.path(), Some(INTERNAL)));
+    let base = serve(&relay).await;
+    let mut complete = false;
+    for _ in 0..300 {
+        let (s, v) = erase_on(&base, ADA, &[], Some(INTERNAL)).await;
+        if s == StatusCode::OK {
+            assert_eq!(v["complete"], true);
+            complete = true;
+            break;
+        }
+        assert_eq!(v["complete"], false, "{v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(complete);
+    assert!(!names_her());
+    let leftovers = files_with(dir.path(), ADA_EMAIL);
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[tokio::test]

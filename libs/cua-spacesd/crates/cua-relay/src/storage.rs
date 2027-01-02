@@ -4,7 +4,7 @@
 //! The health of the relay's state volume (CUA-1297).
 //!
 //! Every state store (devices, audit log, device sessions, machine
-//! directory, mesh registry, pool, usage, teams, pairing codes, grants, Space settings, pending deletions)
+//! directory, mesh registry, monthly traffic, pool, usage, teams, pairing codes, grants, Space settings, pending deletions)
 //! reports each write here. A failed write
 //! is counted, logged with a stable line (`state persist failed`, field
 //! `alert = "state_persist_failed"`) and remembered as the store's last
@@ -68,7 +68,7 @@ const LOG_EVERY: Duration = Duration::from_secs(1);
 pub mod store {
     /// `devices.json`: enrolled devices.
     pub const DEVICES: &str = "devices";
-    /// `devices.json.audit.jsonl`: the audit log.
+    /// `devices.json.audit.jsonl` (and `.1`, rotated out): the audit log.
     pub const AUDIT: &str = "audit";
     /// `devices.json.sessions.jsonl`: live device sessions.
     pub const SESSIONS: &str = "sessions";
@@ -76,6 +76,9 @@ pub mod store {
     pub const DIRECTORY: &str = "directory";
     /// The mesh registry.
     pub const MESH: &str = "mesh";
+    /// `<state>.egress.json` (or `CUA_RELAY_EGRESS_FILE`): the bytes this
+    /// relay forwarded this month.
+    pub const EGRESS: &str = "egress";
     /// The pools (lease, log, snapshot, terminal keys, keyring).
     pub const POOL: &str = "pool";
     /// `<state>.usage.json` (or `CUA_RELAY_USAGE_FILE`): this month's
@@ -93,13 +96,17 @@ pub mod store {
     /// `<state>.pending-deletions.json`: removed computers' Spaces still to
     /// delete on them.
     pub const PENDING_DELETIONS: &str = "pending_deletions";
+    /// `devices.json.audit-erasures.json`: accounts whose erasure has not
+    /// finished, and those still to take out of old audit files.
+    pub const AUDIT_ERASURES: &str = "audit_erasures";
     /// Every store, in report order.
-    pub const ALL: [&str; 12] = [
+    pub const ALL: [&str; 14] = [
         DEVICES,
         AUDIT,
         SESSIONS,
         DIRECTORY,
         MESH,
+        EGRESS,
         POOL,
         USAGE,
         TEAMS,
@@ -107,6 +114,7 @@ pub mod store {
         GRANTS,
         SPACES,
         PENDING_DELETIONS,
+        AUDIT_ERASURES,
     ];
 }
 

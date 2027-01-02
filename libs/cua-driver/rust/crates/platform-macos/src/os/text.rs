@@ -6,6 +6,7 @@
 //! so it gets keys at once, except kitty, which commits an `AXValue` write.
 
 use super::{
+    clicked_field::ClickedField,
     cursor::{position_desktop_keyboard_cursor, position_element_cursor, position_keyboard_cursor},
     event_transport,
     foreground::{Front, Guard},
@@ -17,7 +18,7 @@ use super::{
     },
     pixel_focus::focus_by_pixel,
     refuse::{input_failed, needs_window, refuse_if_disabled},
-    value::is_binding_target_role,
+    value::{is_binding_target_role, is_secure_field},
     Native,
 };
 use crate::{
@@ -39,6 +40,7 @@ use crate::{
         skylight::{self, ForegroundTarget, WindowKeyScope},
     },
     key_focus_guard::KEY_FOCUS,
+    security_prompt::read_string,
     windows::OnScreenWindows,
 };
 use cua_driver_contract::ActionCommit;
@@ -48,12 +50,14 @@ use cua_driver_core::{
     background_input::BackgroundAction,
     os::{notes, Aimed, Attempt, DeliveryOutcome, ElementName, Input, Refusal, RefusalCode, Text},
     typed_text::{
-        appends_prefix, await_typed_delivery, ax_insert_progress, normalize_newlines,
-        reported_delivery, retype_from, TypedProgress, DELIVERY_DRAIN_TIMEOUT,
+        appends_prefix, await_typed_delivery, ax_insert_progress, may_be_rewritten,
+        normalize_newlines, reported_delivery, retype_from, Delivery, Kept, TypedProgress,
+        DELIVERY_DRAIN_TIMEOUT,
     },
 };
 use std::{
     borrow::Cow,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -72,6 +76,8 @@ pub(crate) struct TextAim {
     under_lock: bool,
     /// A Chromium address bar takes an AX insert as display text only, and no background keys.
     browser_field: bool,
+    /// What the text is meant for when no element is named: the x,y, or else the last click.
+    clicked: Option<Arc<ClickedField>>,
     /// The exact window as its app's key window.
     scope: Option<WindowKeyScope>,
 }
@@ -86,10 +92,28 @@ impl Native {
         if input.desktop {
             return self.text_screen(input).await;
         }
+        let (_, window, element) = self.target(&input)?;
+        let (session, pid) = (input.call.session().map(str::to_owned), input.pid as i32);
+        let addressed = input.point.is_some() || element.is_some();
+        // Return and Tab can move the focus on.
+        let leaves = input.action.text.contains(['\n', '\t']);
+        let sent = self.send_window_text(input).await?;
+        let (clicked, session) = (&self.state.clicked, session.as_deref());
+        if leaves {
+            clicked.clicked(session, pid, window, None);
+        } else if addressed {
+            clicked.addressed(session, pid, window, element.as_ref());
+        }
+        Ok(sent)
+    }
+
+    async fn send_window_text(&self, input: Input<Self, Text>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::text_aim, Self::text_show).await?;
         // Renderers may need a click to establish keyboard focus.
         if let Some(click) = act.input.focus_click(act.aim.window.map(u64::from)) {
-            focus_by_pixel(self, click, act.input.call.delivery.is_foreground(), None).await?;
+            let foreground = act.input.call.delivery.is_foreground();
+            let (_, meant) = focus_by_pixel(self, click, foreground, None).await?;
+            act.aim.clicked = Some(meant);
         }
         if let Attempt::Done(sent) = self.control_insert_text(&mut act).await? {
             return Ok(sent);
@@ -134,8 +158,13 @@ impl Native {
             no_keys: None,
             under_lock: false,
             browser_field: false,
+            clicked: None,
             scope: None,
         };
+        if aim.element.is_none() && input.point.is_none() {
+            let session = input.call.session();
+            aim.clicked = self.state.clicked.get(session, pid, window);
+        }
         let element = aim.element_ptr();
         if let Some(wid) = window.filter(|_| !foreground) {
             let locked = input.action.locked;
@@ -159,9 +188,10 @@ impl Native {
         if foreground || input.point.is_some() {
             return Ok(aim);
         }
-        let native_surface = || {
-            classify_target_web_area(pid, element, window) == WebAreaClassification::NonWebContent
-        };
+        let clicked = aim.clicked.as_ref().and_then(|clicked| clicked.field());
+        let meant = element.or(clicked.map(RetainedElement::as_ptr));
+        let native_surface =
+            || classify_target_web_area(pid, meant, window) == WebAreaClassification::NonWebContent;
         let electron = window.is_some() && element.is_some() && crate::browser::is_electron(pid);
         if electron && !native_surface() {
             return Err(Refusal::new(
@@ -245,6 +275,7 @@ impl Native {
                     Some(wid) => key_scope_or_refusal(pid, wid)?,
                     None => None,
                 };
+                insert.settle_clicked()?;
                 let before = insert.read_value();
                 let target = ax_insert_target(&insert, explicit_target, scope.is_some())?;
                 let typed = match target {
@@ -309,7 +340,9 @@ impl Native {
                 // semantics.
                 let before = insert.read_value();
                 let read = type_keys_verified(&insert, text, before.as_deref(), None)?;
-                Ok(Typed::new(Via::Keys, read))
+                Ok(Typed::read_back(Via::Keys, read, |shown| {
+                    insert.may_quote(shown)
+                }))
             },
         )
         .await;
@@ -341,6 +374,7 @@ impl TextAim {
             element: self.element_ptr(),
             window_id: self.window,
             terminal: self.terminal,
+            clicked: self.clicked.clone(),
         }
     }
 
@@ -369,7 +403,10 @@ impl TextAim {
             .target(input.pid, input.window_id));
         }
         // On web content AXValue can show a value the page never saw.
-        let web_echo = typed.verified && target_in_web_area(pid, self.element_ptr(), self.window);
+        let insert = self.insert(input);
+        let web_echo = typed.verified && insert.in_web_area();
+        // What another field shows does not prove that the clicked one got the text.
+        let elsewhere = typed.verified && insert.is_elsewhere();
         let mut sent = match typed.via {
             Via::Ax(attribute) => {
                 DeliveryOutcome::sent(ActionTransport::MacosAxValue, mode).by(attribute)
@@ -378,14 +415,18 @@ impl TextAim {
         };
         sent.element = typed.element;
         sent.notes = typed.notes;
-        if typed.verified && !web_echo {
+        if typed.verified && !web_echo && !elsewhere {
             let shown = "the field shows the text";
             sent = sent.verified(EvidenceKind::AccessibilityReadback, shown);
         } else {
-            let doubt = if self.under_lock {
+            let doubt = if typed.rewritten {
+                Unconfirmed::Rewritten
+            } else if self.under_lock {
                 Unconfirmed::UnderLock
             } else if self.terminal {
                 Unconfirmed::Terminal
+            } else if elsewhere {
+                Unconfirmed::Elsewhere
             } else if web_echo {
                 Unconfirmed::WebEcho {
                     electron: crate::browser::is_electron(pid),
@@ -451,7 +492,10 @@ fn type_in_front(
     insert.focus()?;
     if aim.forwards_keys {
         let (prompt, delay) = (input.call.prompt, insert.delay_ms);
-        front.send(|| keyboard::type_text_physical_global(prompt, text, delay))?;
+        front.send(|| {
+            insert.focus()?;
+            keyboard::type_text_physical_global(prompt, text, delay)
+        })?;
         return Ok(Typed::new(Via::KeysInFront, (false, None)));
     }
     let before = insert.read_value();
@@ -463,7 +507,7 @@ fn type_in_front(
     } else {
         Via::Keys
     };
-    Ok(Typed::new(via, read))
+    Ok(Typed::read_back(via, read, |shown| insert.may_quote(shown)))
 }
 
 /// What carried the text.
@@ -523,22 +567,33 @@ fn is_binding_target(element: usize) -> bool {
 /// Why an insert is reported unverified, which decides what to try next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unconfirmed {
+    /// The field replaced typed quotes or dashes, and would again.
+    Rewritten,
     /// Sent while the screen is locked.
     UnderLock,
     /// A terminal may not echo what it reads (a password prompt).
     Terminal,
     /// Web content echoes `AXValue` whether or not the renderer took the input.
     WebEcho { electron: bool, pixel_focused: bool },
+    /// The focus is not known to be at the clicked field or point, so another field may have got
+    /// the text.
+    Elsewhere,
     /// Foreground keys that did not read back.
     Foreground,
     /// A background insert that did not read back.
     Background,
 }
 
+const REWRITTEN: &str = "The app replaced typed quotes or dashes with its own, so the field does \
+     not show the text as it was sent.";
+
 /// Accessibility shows a page's text whether or not the page took it.
 pub(super) const PAGE_MAY_NOT_KNOW: &str =
     "The page shows the text, but its scripts may not have been told; read the page before \
      submitting.";
+
+const FOCUS_UNPROVEN: &str = "The app does not show the focus where the text was meant to go, so \
+     another field may have it; read the window before typing again.";
 
 impl Unconfirmed {
     fn told(self, sent: DeliveryOutcome) -> DeliveryOutcome {
@@ -546,7 +601,8 @@ impl Unconfirmed {
             Self::UnderLock => sent.note(notes::SCREEN_LOCKED),
             Self::Terminal => sent.note(notes::TERMINAL),
             Self::WebEcho { .. } => sent.note(PAGE_MAY_NOT_KNOW),
-            Self::Foreground | Self::Background => sent,
+            Self::Elsewhere => sent.note(FOCUS_UNPROVEN),
+            Self::Rewritten | Self::Foreground | Self::Background => sent,
         };
         match self.next() {
             Some((way, why)) => sent.escalate(way, why),
@@ -575,7 +631,12 @@ impl Unconfirmed {
                 EscalationKind::RetryWithForegroundDelivery,
                 "the text did not read back",
             )),
-            Self::UnderLock | Self::Terminal | Self::Foreground | Self::WebEcho { .. } => None,
+            Self::Rewritten
+            | Self::UnderLock
+            | Self::Terminal
+            | Self::Elsewhere
+            | Self::Foreground
+            | Self::WebEcho { .. } => None,
         }
     }
 }
@@ -629,6 +690,8 @@ async fn keys_allowed(
 struct Typed {
     via: Via,
     verified: bool,
+    /// The field shows the text with its own quotes or dashes.
+    rewritten: bool,
     element: Option<ElementName>,
     notes: Vec<Cow<'static, str>>,
     /// Exact when AX exposed the target value. `None` means delivery could not
@@ -641,15 +704,42 @@ impl Typed {
         Self {
             via,
             verified,
+            rewritten: false,
             element: None,
             notes: Vec::new(),
             delivered_chars,
         }
     }
+
+    /// `may_quote` decides whether the result may hold what the field shows. It is asked only
+    /// about a rewritten text, so that other typing reads no more attributes.
+    fn read_back(via: Via, delivery: Delivery, may_quote: impl FnOnce(&str) -> bool) -> Self {
+        match delivery {
+            Delivery::Counted(read) => Self::new(via, read),
+            Delivery::Rewritten(shown) => {
+                let quote = may_quote(&shown).then(|| notes::reads_back(&shown).into());
+                Self {
+                    rewritten: true,
+                    notes: std::iter::once(REWRITTEN.into()).chain(quote).collect(),
+                    ..Self::new(via, (false, None))
+                }
+            }
+        }
+    }
+}
+
+/// Whether a field with this role and subrole is known not to be secure. Each is as
+/// [`read_string`] gives it: `None` when the read failed.
+fn known_not_secure(role: Option<Option<String>>, subrole: Option<Option<String>>) -> bool {
+    match (role.flatten(), subrole) {
+        (Some(role), Some(subrole)) => !is_secure_field(&role, subrole.as_deref().unwrap_or("")),
+        _ => false,
+    }
 }
 
 /// Maximum `AXParent` hops scanned when checking for an `AXWebArea` ancestor.
-const MAX_WEB_AREA_DEPTH: usize = 40;
+/// Pages nest far deeper than native windows, whose walk ends at the window.
+pub(super) const MAX_WEB_AREA_DEPTH: usize = 512;
 
 /// Whether the addressed or focused element sits in web content, where an AX read-back echoes the
 /// write and proves nothing. A browser's own chrome has no `AXWebArea` ancestor.
@@ -840,14 +930,14 @@ pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
 
 pub(super) const SELECTED_RANGE: &str = "AXSelectedTextRange";
 
-/// Type the text at the caret, then read it back: whether that confirmed it, and how much landed.
+/// Type the text at the caret, then read it back.
 /// With `exact_keys_window` no key is sent while another window of the app has the focus.
 fn type_keys_verified(
     insert: &Insert,
     text: &str,
     before: Option<&str>,
     exact_keys_window: Option<u32>,
-) -> anyhow::Result<(bool, Option<usize>)> {
+) -> anyhow::Result<Delivery> {
     let &Insert {
         pid,
         window_id,
@@ -871,7 +961,7 @@ fn type_keys_verified(
         // Chromium date and time segments ignore Unicode batches even in front. Their value is a
         // number, so a field that reads as text needs no check.
         let segment = || {
-            addressed_or_focused(pid, window_id, insert.element).is_some_and(|element| {
+            insert.target().is_some_and(|element| {
                 unsafe { copy_string_attr(*element, "AXRole") }.as_deref() == Some("AXIncrementor")
                     && is_date_or_time_segment(*element)
             })
@@ -890,16 +980,16 @@ fn type_keys_verified(
     insert.focus()?;
     // Focusing can move the selection, so it is read now. A terminal's screen has its own rule.
     let kept = before
-        .filter(|value| !terminal && value.contains(text))
+        .filter(|value| !terminal && (may_be_rewritten(text) || value.contains(text)))
         .and_then(|value| {
-            let element = addressed_or_focused(pid, window_id, insert.element)?;
+            let element = insert.target()?;
             kept_value(value, unsafe { selected_range(*element) }?, text)
         });
     // A long tail can still be queued after the posts, so poll until the whole text shows.
     let read_back = |web: &dyn Fn() -> bool| {
         await_typed_delivery(
             before,
-            kept.as_deref(),
+            kept.as_ref(),
             text,
             terminal,
             Instant::now() + DELIVERY_DRAIN_TIMEOUT,
@@ -912,22 +1002,25 @@ fn type_keys_verified(
     if let Some(error) = stopped(sent, insert.chars, sent > 0) {
         return Err(error.into());
     }
-    let outcome = read_back(&|| insert.in_web_area());
+    let outcome = match read_back(&|| insert.in_web_area()) {
+        Delivery::Counted(read) => read,
+        rewritten => return Ok(rewritten),
+    };
     // An app that reads one character per event took part of a batch: send the rest one by one.
     // Where the read-back proves nothing (web content, terminals) that could double the text.
     let retype = batched
         .then(|| retype_from(outcome, insert.chars, terminal, || insert.in_web_area()))
         .flatten();
     let Some(done) = retype else {
-        return Ok(reported_delivery(outcome, terminal));
+        return Ok(Delivery::Counted(reported_delivery(outcome, terminal)));
     };
     if !appends_prefix(before, insert.read_value().as_deref(), text, done) {
-        return Ok((false, None));
+        return Ok(Delivery::Counted((false, None)));
     }
     // The first batch already went out, so lost focus reports the partial
     // delivery instead of a refusal.
     if insert.focus().is_err() {
-        return Ok(outcome);
+        return Ok(Delivery::Counted(outcome));
     }
     let tail: String = text.chars().skip(done).collect();
     let (sent, _) = send(&tail, RETYPE_TAIL_DELAY_MS)?;
@@ -938,7 +1031,7 @@ fn type_keys_verified(
 }
 
 /// One text insert: what to type and where.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Insert {
     pid: i32,
     chars: usize,
@@ -948,22 +1041,64 @@ struct Insert {
     window_id: Option<u32>,
     /// `pid` is a terminal emulator, which drops AX inserts.
     terminal: bool,
+    /// What the text is meant for, when no element is addressed.
+    clicked: Option<Arc<ClickedField>>,
 }
 
 impl Insert {
+    /// The element that gets the text, or `None` while the focus is not where the last click
+    /// meant it to be.
+    fn target(&self) -> Option<Ax> {
+        match &self.clicked {
+            Some(clicked) => clicked.receiver(self.pid, self.window_id),
+            None => addressed_or_focused(self.pid, self.window_id, self.element),
+        }
+    }
+
+    /// Prove that text that names no element goes where it was meant to.
+    fn settle_clicked(&self) -> Result<(), Refusal> {
+        let Some(clicked) = &self.clicked else {
+            return Ok(());
+        };
+        clicked.settle(self.pid, self.window_id).map(drop)
+    }
+
+    /// Whether the focus is not known to be where the text was meant to go.
+    fn is_elsewhere(&self) -> bool {
+        self.clicked
+            .as_ref()
+            .is_some_and(|clicked| !clicked.is_met_by(clicked.focus(self.pid, self.window_id)))
+    }
+
     /// The target field's `AXValue`; without an element the focused one's, when it is the window's.
     fn read_value(&self) -> Option<String> {
-        let element = addressed_or_focused(self.pid, self.window_id, self.element)?;
+        let element = self.target()?;
         unsafe { copy_string_attr(*element, "AXValue") }
     }
 
+    /// Whether a result may quote `shown`, read from the target field. The focus can have moved
+    /// since, so the field that is checked must still show it.
+    fn may_quote(&self, shown: &str) -> bool {
+        let Some(element) = self.target() else {
+            return false;
+        };
+        let read = |name| unsafe { read_string(*element, name) };
+        known_not_secure(read("AXRole"), read("AXSubrole"))
+            && read("AXValue")
+                .flatten()
+                .is_some_and(|value| value.contains(shown))
+    }
+
     fn in_web_area(&self) -> bool {
-        target_in_web_area(self.pid, self.element, self.window_id)
+        let clicked = self.clicked.as_ref().and_then(|_| self.target());
+        let element = clicked.as_ref().map(|element| **element as usize);
+        target_in_web_area(self.pid, element.or(self.element), self.window_id)
     }
 
     /// Focus the element and confirm it: keys go to whatever has the focus. The write is repeated
     /// for up to 200 ms, since AppKit can put the remembered first responder over it.
     fn focus(&self) -> anyhow::Result<()> {
+        self.settle_clicked()?;
         ax_actions::with_confirmed_key_focus(
             self.pid,
             self.element,
@@ -985,7 +1120,7 @@ fn ax_insert_target(
     key_window_confirmed: bool,
 ) -> Result<Option<Ax>, Refusal> {
     let &Insert { pid, window_id, .. } = insert;
-    let target = addressed_or_focused(pid, window_id, insert.element);
+    let target = insert.target();
     if let Some(wid) = window_id.filter(|_| !explicit_target) {
         let unfocused = |focused| no_text_input((pid, wid), focused);
         // A sheet the Open and Save Panel Service draws has its field in that
@@ -1289,9 +1424,12 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
 
 /// What stays of `value` when `text` replaces the UTF-16 selection `(location, length)`. `None`
 /// when that leaves the value as it is, so a read-back can't tell, or the range is not in `value`.
-fn kept_value(value: &str, (location, length): (usize, usize), text: &str) -> Option<String> {
-    let typed = replace_utf16_range(value, location, length, text)?;
-    (typed != value).then(|| replace_utf16_range(value, location, length, ""))?
+fn kept_value(value: &str, (location, length): (usize, usize), text: &str) -> Option<Kept> {
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let side = |range| String::from_utf16(units.get(range)?).ok();
+    let head = side(0..location)?;
+    let tail = side(location.checked_add(length)?..units.len())?;
+    (format!("{head}{text}{tail}") != value).then_some(Kept { head, tail })
 }
 
 pub(crate) fn is_text_input_role(role: &str) -> bool {
@@ -1483,6 +1621,7 @@ mod tests {
             element: None,
             window_id: Some(7),
             terminal: false,
+            clicked: None,
         };
         let refused = ax_insert_target(&insert, false, false).unwrap_err();
         let fault = refused.fault().unwrap();
@@ -1546,17 +1685,22 @@ mod tests {
     #[test]
     fn typing_keeps_the_value_around_the_selection() {
         for (value, selection, text, kept) in [
-            ("say hello", (9, 0), "hello", Some("say hello")),
-            ("say hello", (0, 3), "hello", Some(" hello")),
-            ("say hello", (0, 9), "hello", Some("")),
+            ("say hello", (9, 0), "hello", Some(("say hello", ""))),
+            ("say hello", (2, 0), "hello", Some(("sa", "y hello"))),
+            ("say hello", (0, 3), "hello", Some(("", " hello"))),
+            ("say hello", (0, 9), "hello", Some(("", ""))),
             ("say hello", (4, 5), "hello", None),
             ("hello", (0, 5), "hello", None),
-            ("\u{1F600}hello", (0, 2), "hello", Some("hello")),
+            ("\u{1F600}hello", (0, 2), "hello", Some(("", "hello"))),
+            ("\u{1F600}hello", (1, 0), "hello", None),
             ("hello", (9, 0), "hello", None),
         ] {
             assert_eq!(
-                kept_value(value, selection, text).as_deref(),
-                kept,
+                kept_value(value, selection, text),
+                kept.map(|(head, tail)| Kept {
+                    head: head.to_owned(),
+                    tail: tail.to_owned(),
+                }),
                 "{text:?} over {selection:?} of {value:?}"
             );
         }
@@ -1575,6 +1719,42 @@ mod tests {
             ("AXTextArea", "line\n", None),
         ] {
             assert_eq!(single_line_submit_body(role, text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn rewritten_punctuation_is_reported_unverified_with_what_the_field_shows() {
+        let shown = "git log \u{2014}oneline";
+        let typed = Typed::read_back(Via::Keys, Delivery::Rewritten(shown.to_owned()), |_| true);
+        assert!(typed.rewritten && !typed.verified);
+        assert_eq!(typed.delivered_chars, None);
+        assert_eq!(typed.notes, [REWRITTEN, &notes::reads_back(shown)]);
+
+        let typed = Typed::read_back(Via::Keys, Delivery::Counted((true, Some(3))), |_| {
+            unreachable!("only a rewritten text reads the field's role")
+        });
+        assert!(typed.verified && !typed.rewritten && typed.notes.is_empty());
+    }
+
+    #[test]
+    fn rewritten_text_is_quoted_only_from_a_field_known_not_to_be_secure() {
+        let is = |name: &str| Some(Some(name.to_owned()));
+        let (none, failed) = (Some(None), None);
+        for (role, subrole, quoted) in [
+            (is("AXTextArea"), none.clone(), true),
+            (is("AXTextField"), is("AXSearchField"), true),
+            (is("AXTextField"), is("AXSecureTextField"), false),
+            (is("AXSecureTextField"), none.clone(), false),
+            (is("AXTextField"), failed.clone(), false),
+            (none.clone(), none.clone(), false),
+            (failed, none, false),
+        ] {
+            let field = format!("{role:?} {subrole:?}");
+            let delivery = Delivery::Rewritten("it\u{2019}s".to_owned());
+            let typed = Typed::read_back(Via::Keys, delivery, |_| known_not_secure(role, subrole));
+            let mut notes = vec![Cow::from(REWRITTEN)];
+            notes.extend(quoted.then(|| notes::reads_back("it\u{2019}s").into()));
+            assert_eq!(typed.notes, notes, "{field}");
         }
     }
 
@@ -1599,6 +1779,9 @@ mod tests {
             ),
             (Unconfirmed::Foreground, None),
             (Unconfirmed::Terminal, None),
+            (Unconfirmed::Elsewhere, None),
+            // Typing it again would only double the text.
+            (Unconfirmed::Rewritten, None),
         ] {
             assert_eq!(doubt.next().map(|(kind, _)| kind), next, "{doubt:?}");
         }

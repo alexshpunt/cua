@@ -201,6 +201,8 @@ export class AppModel {
   reconnect: (() => Promise<boolean>) | null = null;
   reconnecting = false;
   reconnects = 0;
+  /** Told when the live services are in, and again when a reconnect replaced them: a call on the old connection may never answer. */
+  readonly onAttached: (() => void)[] = [];
   /** How long the daemon may take to take a create (s). */
   createAcceptTimeout = 30;
   readonly maxCpus: number;
@@ -292,6 +294,7 @@ export class AppModel {
       this.recompose();
       this.changed("machines");
     };
+    this.host.onSession = (signedIn) => this.followSession(signedIn);
     // "Set up for access" signs in inline when relay setup has no account.
     this.host.signIn = async () => {
       await this.beginSignIn();
@@ -420,6 +423,7 @@ export class AppModel {
 
   /** The live services are in: read the account again and show what the backend has. */
   attachLive(): void {
+    for (const f of this.onAttached) f();
     const who = this.account?.identity() ?? null;
     if (who !== this.identity) this.setIdentity(who);
     this.listWatchedSince = Date.now();
@@ -1231,6 +1235,26 @@ export class AppModel {
     await this.host.reconcileAccount();
     await this.devices.refresh();
     this.changed("machines");
+  }
+
+  /**
+   * The session is shared with the daemon and the CLI, and can end or change
+   * without this app: it expired, or `cua auth logout` or `cua auth login`
+   * ran. The app then shows who is signed in now, never the last account over
+   * another one's Spaces. A sign-in or sign-out in progress here tells its own
+   * end.
+   */
+  private followSession(signedIn: boolean): void {
+    if (this.signingOut || this.signInPhase() === "Starting" || this.signInPhase() === "Waiting") return;
+    const who = this.account?.identity() ?? null;
+    // The two reads disagree: the store could not be read, or the session changed between them. The next check tells.
+    if (signedIn !== (who !== null) || who === this.identity) return;
+    this.setIdentity(who);
+    this.rereadList();
+    this.signInUrl = null;
+    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    // Tells the page (`machines`) when it is read.
+    void this.devices.refresh().catch((error) => console.warn(`[cua-spaces] the devices after an account change: ${words(error)}`));
   }
 
   private signingOut = false;

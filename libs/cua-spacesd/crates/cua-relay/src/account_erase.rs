@@ -28,7 +28,15 @@
 //! idempotent (a second call, or an unknown account, answers 200 with zero
 //! counts) and resumable (a failed write answers 500 with
 //! `"complete": false`, and the same call again finishes the job: every
-//! store is rewritten on each call). The answer holds counts only, plus
+//! store is rewritten on each call). The account's addresses come from the
+//! stores that are erased, so they are saved before the first one is
+//! ([`crate::devices::DeviceStore::begin_erase`]) and until the last one is:
+//! the same call finishes the job after a restart too, whether or not it
+//! names them. If they cannot be saved nothing is erased. An erasure is
+//! also incomplete while old audit files set aside for their size are read
+//! for the account (`audit_archive`, [`crate::archive_erasure`]): everything
+//! else is done by then, and that goes on without the caller. The answer
+//! holds counts only, plus
 //! the PostHog distinct id the relay used for the account, so the caller
 //! can delete that person in PostHog. Logs name the account by a short
 //! keyed tag only ([`crate::ident`]).
@@ -49,11 +57,16 @@ const MAX_EMAILS: usize = 32;
 
 use crate::ident::tag;
 
+struct EraseFailure {
+    step: &'static str,
+    detail: String,
+}
+
 /// Runs `work`, which waits on the disk, off the async workers.
 async fn blocking<T, E>(
     step: &'static str,
     work: impl FnOnce() -> Result<T, E> + Send + 'static,
-) -> Result<T, String>
+) -> Result<T, EraseFailure>
 where
     T: Send + 'static,
     E: std::fmt::Display + Send + 'static,
@@ -64,8 +77,11 @@ where
         .map_err(|e| failed(step, e))
 }
 
-fn failed(step: &str, error: impl std::fmt::Display) -> String {
-    format!("{step}: {error}")
+fn failed(step: &'static str, error: impl std::fmt::Display) -> EraseFailure {
+    EraseFailure {
+        step,
+        detail: error.to_string(),
+    }
 }
 
 /// `DELETE /internal/v1/accounts/{sub}?email=<email>` (email optional and
@@ -98,12 +114,17 @@ pub(crate) async fn erase(
             axum::Json(counts).into_response()
         }
         Err(e) => {
-            tracing::warn!(account = %tag, error = %e, "account erase incomplete; retry");
+            tracing::warn!(
+                account = %tag,
+                step = e.step,
+                error = %e.detail,
+                "account erase incomplete; retry"
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(serde_json::json!({
                     "error": "erase_incomplete",
-                    "detail": e,
+                    "detail": format!("{}: internal server error", e.step),
                     "complete": false,
                 })),
             )
@@ -112,25 +133,26 @@ pub(crate) async fn erase(
     }
 }
 
-async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::Value, String> {
+async fn run(
+    relay: &Relay,
+    sub: &str,
+    given: &[String],
+) -> Result<serde_json::Value, EraseFailure> {
     // Until this returns, nobody of the account is let in, and no request
     // that was is still running. By then `grants` refuses the account's
     // credentials from before (6. below).
     let erasing = relay.begin_erase(sub);
     erasing.requests_done().await;
     // The addresses the caller named plus every one the relay itself holds
-    // for the account, found before anything is erased (by an earlier call
-    // that failed, too).
+    // for the account, found before anything is erased.
     let mut emails: Vec<String> = given.to_vec();
-    let mut held: Vec<String> = relay.erasures.remembered_emails(sub);
-    held.extend(
-        relay
-            .directory
-            .all()
-            .into_iter()
-            .filter(|r| r.owner.id == sub)
-            .filter_map(|r| r.owner.email),
-    );
+    let mut held: Vec<String> = relay
+        .directory
+        .all()
+        .into_iter()
+        .filter(|r| r.owner.id == sub)
+        .filter_map(|r| r.owner.email)
+        .collect();
     held.extend(
         relay
             .meter
@@ -149,7 +171,13 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
             emails.push(e);
         }
     }
-    relay.erasures.remember_emails(sub, &emails);
+    // On disk before anything is erased, with those an earlier call that did
+    // not finish had found: the stores may no longer hold them.
+    let emails = relay
+        .devices
+        .begin_erase(sub, &emails)
+        .await
+        .map_err(|e| failed("erasure", e))?;
     let emails = &emails[..];
     let mut people = vec![sub.to_owned()];
     people.extend(emails.iter().cloned());
@@ -316,7 +344,26 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         .erase_account(sub)
         .await
         .map_err(|e| failed("pending_deletions", e))?;
-    relay.erasures.forget_emails(sub);
+    // Last, and only asked: audit files set aside are read by a thread of
+    // their own, queued with the devices above. Everything that lets the
+    // account in or acts for it is gone by now. Until that is done too the
+    // erasure is not complete, and the same call again asks anew.
+    match relay.devices.archives_erased(sub, emails).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(failed(
+                "audit_archive",
+                "the audit files set aside are still being read",
+            ))
+        }
+        Err(e) => return Err(failed("audit_archive", e)),
+    }
+    // Nothing names the account any more but the record of its erasure.
+    relay
+        .devices
+        .end_erase(sub)
+        .await
+        .map_err(|e| failed("erasure", e))?;
 
     Ok(serde_json::json!({
         "machines": machine_ids.len(),

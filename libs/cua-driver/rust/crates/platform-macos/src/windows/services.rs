@@ -8,7 +8,7 @@ use super::*;
 use crate::event_cache::{jittered_observer_ttl, Bounded, GaveUp};
 type ProcessStartStamp = (u64, u64);
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, Once, OnceLock,
@@ -499,30 +499,33 @@ fn open_save_panel_service_instances_for_pid(target_pid: i32) -> Option<PanelSer
 }
 
 /// Short safety TTL for cached [`panel_service_windows`] snapshots (measured
-/// from when the WindowServer lookup started, not when it finished). Invalidated
-/// immediately by [`invalidate_panel_service_windows_cache`] on window, sheet,
-/// menu, workspace, Space, display, and screen-lock changes, on any
-/// `windows_epoch` bump, and whenever the live `(pid, start stamp)` set of
-/// running panel services changes.
+/// from when the WindowServer lookup started, not when it finished). When
+/// [`ensure_panel_service_observers`] succeeds, invalidation is driven by
+/// [`invalidate_panel_service_windows_cache`] (on window, sheet, menu,
+/// workspace, Space, display, and screen-lock changes) and whenever the live
+/// `(pid, start stamp)` set of running panel services changes, rather than
+/// unrelated global `windows_epoch` bumps. When observers are not yet
+/// installed, lookups fall back to keying on `windows_epoch`.
 const PANEL_SERVICE_WINDOWS_CACHE_TTL: Duration = Duration::from_millis(250);
 
 /// Fallback bound on a single [`panel_service_windows`] lookup when the caller
 /// passes no explicit `deadline`.
 const PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long an orphaned single-flight [`panel_service_windows`] probe may run
+/// How long an orphaned foreground [`panel_service_windows`] probe may run
 /// after earlier waiters time out before subsequent callers fail fast instead
 /// of coalescing onto it. Matches [`PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT`] so
 /// one tight-deadline caller timing out cannot starve follow-up callers during
-/// a slow cold lookup, while genuinely wedged probes still fail fast past 5 s.
+/// a slow cold lookup, while genuinely wedged foreground probes still fail fast
+/// past 5 s.
 const PANEL_SERVICE_STALL_PATIENCE: Duration = PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT;
 
-/// Shorter stall patience for speculative background prewarm flights that have
-/// no active foreground waiter. Keeps different-service and newer-fence callers
-/// (and post-timeout follow-up callers) from waiting up to 5 s behind an
-/// unjoined prewarm, while still letting matching same-fence callers arriving
-/// within 1 s coalesce onto the in-flight probe (and once joined, wait up to
-/// their own deadline capped by [`PANEL_SERVICE_STALL_PATIENCE`]).
+/// Coalescing window for an unjoined speculative background prewarm flight.
+/// Matching same-fence foreground callers arriving within 1 s coalesce onto the
+/// in-flight prewarm (and wait up to their own full deadline, never capped to
+/// this window). Once 1 s elapses without an active foreground waiter, a later
+/// foreground caller treats the prewarm as slow and starts its own foreground
+/// probe in the separate foreground slot instead of joining or failing fast.
 const PANEL_SERVICE_PREWARM_STALL_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Observer-backed safety TTL for per-window negative Open/Save panel
@@ -530,6 +533,7 @@ const PANEL_SERVICE_PREWARM_STALL_PATIENCE: Duration = Duration::from_secs(1);
 /// [`crate::capture::parent`]'s observer-scoped caching contract.
 const PANEL_NEGATIVE_CACHE_CONNECTED_TTL: Duration = Duration::from_secs(300);
 const MAX_PANEL_NEGATIVE_CACHE_ENTRIES: usize = 64;
+const MAX_PANEL_REQUEST_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelWindowScope {
@@ -756,7 +760,7 @@ pub(crate) fn seed_panel_service_windows_for_test() {
     guard.store(
         generation,
         vec![(999, (1, 1))],
-        1,
+        PanelServiceWindowsScope::Observed,
         Instant::now(),
         Vec::new(),
     );
@@ -771,9 +775,14 @@ pub(crate) fn has_cached_panel_service_windows_for_test() -> bool {
         .is_some()
 }
 
+static PANEL_SERVICE_OBSERVERS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn panel_service_observers_installed() -> bool {
+    PANEL_SERVICE_OBSERVERS_INSTALLED.load(Ordering::Acquire)
+}
+
 fn ensure_panel_service_observers() -> bool {
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED.load(Ordering::Acquire) {
+    if panel_service_observers_installed() {
         return true;
     }
     let display_ok = crate::os::screen::watch_displays();
@@ -782,7 +791,7 @@ fn ensure_panel_service_observers() -> bool {
     let lock_ok = crate::session::install_screen_lock_observer();
     if display_ok && workspace_ok && space_ok && lock_ok {
         invalidate_panel_negative_cache();
-        INSTALLED.store(true, Ordering::Release);
+        PANEL_SERVICE_OBSERVERS_INSTALLED.store(true, Ordering::Release);
         true
     } else {
         false
@@ -820,15 +829,159 @@ fn current_panel_window_scope(pid: i32) -> (PanelWindowScope, Duration) {
     (scope, panel_negative_cache_ttl(scope.is_observed()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PanelServiceWindowsScope {
+    /// System display, workspace, Space, and screen-lock invalidators are
+    /// installed via [`ensure_panel_service_observers`]. Unrelated global
+    /// `windows_epoch` bumps do not invalidate or split in-flight panel checks.
+    Observed,
+    /// System invalidators are not yet installed; fall back to keying on the
+    /// global `windows_epoch`.
+    Unobserved { windows_epoch: u64 },
+}
+
+fn panel_service_windows_scope_with(
+    observers_ready: impl FnOnce() -> bool,
+    current_windows_epoch: impl FnOnce() -> u64,
+) -> PanelServiceWindowsScope {
+    if observers_ready() {
+        PanelServiceWindowsScope::Observed
+    } else {
+        PanelServiceWindowsScope::Unobserved {
+            windows_epoch: current_windows_epoch(),
+        }
+    }
+}
+
+/// Read-only scope lookup: entry points (`is_open_save_panel_within` and
+/// `warm_panel_services_snapshot`) call [`ensure_panel_service_observers`]
+/// before entering the gate so probe/worker lookups never run observer setup or
+/// `SessionGetInfo` as a side effect.
+fn current_panel_service_windows_scope() -> PanelServiceWindowsScope {
+    panel_service_windows_scope_with(panel_service_observers_installed, || {
+        cua_driver_core::desktop_state::desktop()
+            .snapshot()
+            .windows_epoch
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PanelServiceWindowsFence {
     generation: u64,
-    windows_epoch: u64,
+    scope: PanelServiceWindowsScope,
+}
+
+/// Which source answered (or timed out during) a request-scoped Open/Save panel check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelCheckSource {
+    /// Answered by the observer-backed negative cache (or no running panel service).
+    Neg,
+    /// Answered by a per-request classification or a cached snapshot started at or
+    /// after the caller's `seen_at` under the same fence.
+    Request,
+    /// Coalesced onto an already-running foreground or prewarm lookup on the gate.
+    Joined,
+    /// Started a fresh live WindowServer probe (or failed fast / timed out before joining).
+    Probe,
+}
+
+impl PanelCheckSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Neg => "neg",
+            Self::Request => "request",
+            Self::Joined => "joined",
+            Self::Probe => "probe",
+        }
+    }
+}
+
+/// Diagnostic metadata recorded for one request-scoped Open/Save panel check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelCheckMeta {
+    pub(crate) source: PanelCheckSource,
+    pub(crate) services: usize,
+    pub(crate) fence_miss: bool,
+    pub(crate) probe_ms: u64,
+}
+
+/// Result of a request-scoped Open/Save panel check together with its source metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelCheckOutcome {
+    pub(crate) is_panel: Bounded<Result<bool, GaveUp>>,
+    pub(crate) meta: PanelCheckMeta,
+}
+
+/// Outcome of attempting to prewarm a single window's panel classification.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelPrewarmOutcome {
+    Skipped,
+    ClassifiedCached,
+    RegisteredInterest,
+    Started,
+}
+
+fn canonical_bounds_bits(bounds: &WindowBounds) -> Option<[u64; 4]> {
+    if !bounds_finite(bounds) {
+        return None;
+    }
+    let norm = |v: f64| {
+        if v == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
+    Some([
+        norm(bounds.x),
+        norm(bounds.y),
+        norm(bounds.width),
+        norm(bounds.height),
+    ])
+}
+
+fn is_request_cacheable_window(window: &WindowDescription) -> bool {
+    window.window_id != 0
+        && window.pid > 0
+        && window.is_on_screen
+        && window.layer == 0
+        && bounds_finite(&window.bounds)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PanelRequestKey {
+    window_id: u32,
+    pid: i32,
+    bounds_bits: [u64; 4],
+    services: PanelServiceKey,
+}
+
+impl PanelRequestKey {
+    fn new(window: &WindowDescription, services: PanelServiceKey) -> Option<Self> {
+        Some(Self {
+            window_id: window.window_id,
+            pid: window.pid,
+            bounds_bits: canonical_bounds_bits(&window.bounds)?,
+            services,
+        })
+    }
+}
+
+struct CachedRequestNegative {
+    scope: PanelServiceWindowsScope,
+    started_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestCacheLookup {
+    Hit,
+    Miss { fence_miss: bool },
 }
 
 struct CachedPanelServiceWindows {
     services: PanelServiceKey,
-    windows_epoch: u64,
+    scope: PanelServiceWindowsScope,
     fetched_at: Instant,
     windows: Vec<WindowDescription>,
 }
@@ -837,41 +990,201 @@ struct CachedPanelServiceWindows {
 struct PanelServiceWindowsCache {
     generation: u64,
     entry: Option<CachedPanelServiceWindows>,
+    /// Per-window negative ("not a panel") classifications retained under the
+    /// current generation fence so a request whose warm-up started at or after
+    /// `seen_at` can reuse its own answer even past `PANEL_SERVICE_WINDOWS_CACHE_TTL`
+    /// or after another service set overwrites `entry`.
+    request_negatives: HashMap<PanelRequestKey, CachedRequestNegative>,
+    /// Latest `started_at` per `window_id` for a request classification dropped
+    /// because the fence changed, used strictly to report `fence_miss=1`.
+    invalidated_requests: HashMap<u32, Instant>,
+    /// Latest `(services, fetched_at)` evicted from `entry` on invalidation,
+    /// used strictly to report `fence_miss=1` when no per-window record existed.
+    invalidated_snapshot: Option<(PanelServiceKey, Instant)>,
 }
 
 impl PanelServiceWindowsCache {
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.entry = None;
+        if let Some(entry) = self.entry.take() {
+            let keep_new = self
+                .invalidated_snapshot
+                .as_ref()
+                .is_none_or(|(_, ts)| entry.fetched_at >= *ts);
+            if keep_new {
+                self.invalidated_snapshot = Some((entry.services, entry.fetched_at));
+            }
+        }
+        let drained = std::mem::take(&mut self.request_negatives);
+        for (key, entry) in drained {
+            self.note_invalidated_request(key.window_id, entry.started_at);
+        }
     }
 
-    fn lookup_stamped(
+    fn note_invalidated_request(&mut self, window_id: u32, started_at: Instant) {
+        if window_id == 0 {
+            return;
+        }
+        if let Some(existing) = self.invalidated_requests.get_mut(&window_id) {
+            if started_at > *existing {
+                *existing = started_at;
+            }
+            return;
+        }
+        if self.invalidated_requests.len() >= MAX_PANEL_REQUEST_CACHE_ENTRIES {
+            if let Some(&oldest) = self
+                .invalidated_requests
+                .iter()
+                .min_by_key(|(_, &ts)| ts)
+                .map(|(k, _)| k)
+            {
+                self.invalidated_requests.remove(&oldest);
+            }
+        }
+        self.invalidated_requests.insert(window_id, started_at);
+    }
+
+    fn lookup_request_negative(
+        &self,
+        window: &WindowDescription,
+        services: &[(i32, ProcessStartStamp)],
+        scope: PanelServiceWindowsScope,
+        seen_at: Instant,
+    ) -> RequestCacheLookup {
+        if !is_request_cacheable_window(window) {
+            return RequestCacheLookup::Miss { fence_miss: false };
+        }
+        if !self.request_negatives.is_empty() {
+            if let Some(key) = PanelRequestKey::new(window, services.to_vec()) {
+                if let Some(entry) = self.request_negatives.get(&key) {
+                    if entry.started_at >= seen_at {
+                        return if entry.scope == scope {
+                            RequestCacheLookup::Hit
+                        } else {
+                            RequestCacheLookup::Miss { fence_miss: true }
+                        };
+                    }
+                }
+            }
+        }
+        let fence_miss = self
+            .invalidated_requests
+            .get(&window.window_id)
+            .is_some_and(|&ts| ts >= seen_at);
+        RequestCacheLookup::Miss { fence_miss }
+    }
+
+    fn store_request_negative(
+        &mut self,
+        window: &WindowDescription,
+        services: PanelServiceKey,
+        fence: PanelServiceWindowsFence,
+        started_at: Instant,
+    ) -> bool {
+        if !is_request_cacheable_window(window) {
+            return false;
+        }
+        if self.generation != fence.generation {
+            self.note_invalidated_request(window.window_id, started_at);
+            return false;
+        }
+        let Some(key) = PanelRequestKey::new(window, services) else {
+            return false;
+        };
+        if let Some(existing) = self.request_negatives.get(&key) {
+            if existing.scope == fence.scope && existing.started_at >= started_at {
+                return false;
+            }
+        } else if self.request_negatives.len() >= MAX_PANEL_REQUEST_CACHE_ENTRIES {
+            if let Some(oldest) = self
+                .request_negatives
+                .iter()
+                .min_by_key(|(_, entry)| entry.started_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.request_negatives.remove(&oldest);
+            }
+        }
+        self.request_negatives.insert(
+            key,
+            CachedRequestNegative {
+                scope: fence.scope,
+                started_at,
+            },
+        );
+        self.invalidated_requests.remove(&window.window_id);
+        true
+    }
+
+    fn lookup_stamped_detailed(
         &self,
         services: &[(i32, ProcessStartStamp)],
-        windows_epoch: u64,
+        scope: PanelServiceWindowsScope,
         ttl: Duration,
+        min_started_at: Option<Instant>,
         now: Instant,
-    ) -> Option<(Vec<WindowDescription>, Instant)> {
-        let entry = self.entry.as_ref()?;
-        if entry.services.as_slice() != services || entry.windows_epoch != windows_epoch {
-            return None;
+    ) -> Result<(StampedPanelWindows, PanelServiceWindowsFence), (PanelServiceWindowsFence, bool)>
+    {
+        let current_fence = PanelServiceWindowsFence {
+            generation: self.generation,
+            scope,
+        };
+        if let Some(entry) = self.entry.as_ref() {
+            if entry.services.as_slice() == services {
+                if entry.scope != scope {
+                    let fence_miss = min_started_at.is_some_and(|min| entry.fetched_at >= min);
+                    return Err((current_fence, fence_miss));
+                }
+                let fresh = match min_started_at {
+                    Some(min) => entry.fetched_at >= min,
+                    None => now
+                        .checked_duration_since(entry.fetched_at)
+                        .is_some_and(|age| age < ttl),
+                };
+                if fresh {
+                    return Ok(((entry.windows.clone(), entry.fetched_at), current_fence));
+                }
+            }
         }
-        let age = now.checked_duration_since(entry.fetched_at)?;
-        (age < ttl).then(|| (entry.windows.clone(), entry.fetched_at))
+        let fence_miss = min_started_at.is_some_and(|min| {
+            self.invalidated_snapshot
+                .as_ref()
+                .is_some_and(|(prev_services, ts)| {
+                    prev_services.as_slice() == services && *ts >= min
+                })
+        });
+        Err((current_fence, fence_miss))
     }
 
     fn store(
         &mut self,
         expected_generation: u64,
         services: PanelServiceKey,
-        windows_epoch: u64,
+        scope: PanelServiceWindowsScope,
         fetched_at: Instant,
         windows: Vec<WindowDescription>,
     ) {
         if self.generation == expected_generation {
+            // Never let an older concurrent flight (such as a slow background
+            // prewarm finishing after a fresh foreground probe) overwrite a
+            // newer snapshot under the same generation.
+            if self
+                .entry
+                .as_ref()
+                .is_some_and(|existing| existing.fetched_at > fetched_at)
+            {
+                return;
+            }
+            if self
+                .invalidated_snapshot
+                .as_ref()
+                .is_some_and(|(prev_services, ts)| *prev_services == services && *ts <= fetched_at)
+            {
+                self.invalidated_snapshot = None;
+            }
             self.entry = Some(CachedPanelServiceWindows {
                 services,
-                windows_epoch,
+                scope,
                 fetched_at,
                 windows,
             });
@@ -895,6 +1208,33 @@ pub(super) fn invalidate_panel_service_windows_cache() {
 
 type StampedPanelWindows = (Vec<WindowDescription>, Instant);
 
+type PanelInterestCallback = Box<
+    dyn FnOnce(&Option<StampedPanelWindows>, PanelServiceWindowsFence, &PanelServiceKey) + Send,
+>;
+
+struct PanelWindowInterest {
+    record: PanelInterestCallback,
+}
+
+type ProbeCacheDetailedResult = Result<
+    (StampedPanelWindows, PanelServiceWindowsFence),
+    (PanelServiceWindowsFence, Instant, bool),
+>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateFetchSource {
+    CacheHit,
+    Joined,
+    Probe,
+}
+
+struct GateFetchResult {
+    value: Bounded<Option<StampedPanelWindows>>,
+    source: GateFetchSource,
+    fence: Option<PanelServiceWindowsFence>,
+    fence_miss: bool,
+}
+
 struct PanelServiceFlightState {
     /// `None` while the worker runs, `Some(Some((windows, fetched_at)))` on
     /// normal return, and `Some(None)` if the lookup returned `None` or the
@@ -902,16 +1242,27 @@ struct PanelServiceFlightState {
     result: Option<Option<StampedPanelWindows>>,
     /// Active callers still waiting on this flight.
     waiters: usize,
-    /// Set once the last active waiter times out. Follow-up callers observing
-    /// the same `(services, fence)` while the flight is younger than
-    /// `stall_patience` re-join it; once `stall_patience` elapses with no
-    /// active waiters, later cold callers fail fast until the worker exits.
+    /// Set once the last active waiter times out (and initialized to `true` for
+    /// speculative prewarms before any foreground caller joins). For foreground
+    /// flights, follow-up callers observing the same `(services, fence)` within
+    /// `stall_patience` re-join it and later callers fail fast past
+    /// `stall_patience`. For prewarm flights, an unjoined flight past
+    /// `prewarm_stall_patience` is simply skipped so foreground callers run
+    /// their own probe in the separate foreground slot.
     stalled: bool,
+    /// Passive request-classification subscribers that will be classified once
+    /// the flight finishes, before its slot clears or waiters wake.
+    interested: Vec<PanelWindowInterest>,
+    /// Total subscribers accepted by this flight across all drain batches,
+    /// bounding completion work to [`MAX_PANEL_REQUEST_CACHE_ENTRIES`].
+    total_interested: usize,
 }
 
 struct PanelServiceFlight {
     services: PanelServiceKey,
     fence: PanelServiceWindowsFence,
+    /// Logical pre-probe timestamp used for `seen_at` freshness checks.
+    started_at: Instant,
     wall_started_at: Instant,
     is_prewarm: bool,
     state: Mutex<PanelServiceFlightState>,
@@ -924,24 +1275,40 @@ enum SlotAction {
     Wait(Instant),
 }
 
-/// Single-slot, generation-fenced worker gate for bounded
+#[derive(Default)]
+struct PanelServiceSlots {
+    foreground: Option<Arc<PanelServiceFlight>>,
+    prewarm: Option<Arc<PanelServiceFlight>>,
+}
+
+/// Two-slot, generation-fenced worker gate for bounded
 /// [`panel_service_windows`] lookups.
 ///
-/// Concurrent callers sharing the same `(services, fence)` coalesce onto one
-/// worker thread up to their own `effective_deadline`. Once every waiter has
-/// timed out, the flight is marked `stalled`: a follow-up caller with the same
-/// `(services, fence)` arriving before `stall_patience` elapses re-joins the
-/// in-flight probe (capped to remaining patience) instead of immediately
-/// dropping the warm-up work. Once `stall_patience` elapses with no active
-/// waiters, later callers return [`Bounded::TimedOut`] immediately (capping
-/// abandoned WindowServer worker threads to one). A completed valid probe still
-/// warms [`PanelServiceWindowsCache`] (stamped with pre-probe `started_at`) as
-/// long as its generation and `windows_epoch` fence remain unchanged.
+/// Background prewarms and foreground lookups each own at most one bounded
+/// slot (capping abandoned WindowServer workers to one per class). A stalled or
+/// mismatched background prewarm can never cause a foreground caller to fail
+/// fast or shorten its wait to `prewarm_stall_patience`:
+/// - When a foreground flight is already active, matching `(services, fence)`
+///   callers coalesce onto it (re-admitting an orphaned flight within
+///   `stall_patience`, failing fast once `stall_patience` elapses). Mismatched
+///   callers wait for the foreground slot (unless an eligible matching prewarm
+///   is already running) up to `effective_deadline` or the orphaned foreground
+///   flight's `stall_patience`.
+/// - When the foreground slot is empty, a foreground caller coalesces onto an
+///   in-flight prewarm with the same `(services, fence)` while the prewarm is
+///   already joined by an active waiter or still younger than
+///   `prewarm_stall_patience`, waiting up to its own full `effective_deadline`.
+///   Otherwise it immediately starts its own foreground probe under its own
+///   full `effective_deadline`.
+/// - A completed valid probe still warms [`PanelServiceWindowsCache`] (stamped
+///   with pre-probe `started_at`) as long as its generation and scope fence
+///   remain unchanged and no newer snapshot was stored in the meantime.
 ///
-/// Lock order is strictly `current` -> `flight.state` (never reversed, and the
-/// cache mutex is never held while acquiring either lock).
+/// Lock order is strictly `slots` -> `flight.state` (never reversed, never
+/// holding two `flight.state` locks at once, and the cache mutex is never held
+/// while acquiring either lock).
 struct PanelServiceWindowsGate {
-    current: Mutex<Option<Arc<PanelServiceFlight>>>,
+    slots: Mutex<PanelServiceSlots>,
     slot_changed: Condvar,
     stall_patience: Duration,
     prewarm_stall_patience: Duration,
@@ -965,7 +1332,7 @@ impl PanelServiceWindowsGate {
 
     fn with_stall_patiences(stall_patience: Duration, prewarm_stall_patience: Duration) -> Self {
         Self {
-            current: Mutex::new(None),
+            slots: Mutex::new(PanelServiceSlots::default()),
             slot_changed: Condvar::new(),
             stall_patience,
             prewarm_stall_patience: prewarm_stall_patience.min(stall_patience),
@@ -974,21 +1341,22 @@ impl PanelServiceWindowsGate {
 
     #[cfg(test)]
     fn active_waiters(&self) -> usize {
-        let slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().map_or(0, |flight| {
-            flight
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .waiters
-        })
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let count = |slot: &Option<Arc<PanelServiceFlight>>| {
+            slot.as_ref().map_or(0, |flight| {
+                flight
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .waiters
+            })
+        };
+        count(&slots.foreground) + count(&slots.prewarm)
     }
 
     fn has_active_flight(&self) -> bool {
-        self.current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.foreground.is_some() || slots.prewarm.is_some()
     }
 
     fn spawn_flight<F>(
@@ -997,6 +1365,7 @@ impl PanelServiceWindowsGate {
         fence: PanelServiceWindowsFence,
         started_at: Instant,
         is_prewarm: bool,
+        initial_interest: Option<PanelWindowInterest>,
         run_probe: F,
     ) -> Option<Arc<PanelServiceFlight>>
     where
@@ -1004,15 +1373,23 @@ impl PanelServiceWindowsGate {
             + Send
             + 'static,
     {
+        let mut interested = Vec::new();
+        if let Some(interest) = initial_interest {
+            interested.push(interest);
+        }
+        let total_interested = interested.len();
         let flight = Arc::new(PanelServiceFlight {
             services: services.clone(),
             fence,
+            started_at,
             wall_started_at: Instant::now(),
             is_prewarm,
             state: Mutex::new(PanelServiceFlightState {
                 result: None,
                 waiters: usize::from(!is_prewarm),
                 stalled: is_prewarm,
+                interested,
+                total_interested,
             }),
             done: Condvar::new(),
         });
@@ -1026,25 +1403,43 @@ impl PanelServiceWindowsGate {
                 }))
                 .ok()
                 .flatten();
-                // Publish and clear under `current` -> `flight.state` so no
-                // caller can join a finished flight and nothing is retained.
-                let mut slot = worker_gate
-                    .current
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if slot
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &worker_flight))
-                {
-                    *slot = None;
+                // Drain passive request-classification subscribers outside the
+                // gate locks (so callbacks may read `current_scope` and lock
+                // the cache without inverting lock order), then clear the slot
+                // and publish under `slots` -> `flight.state` once no
+                // subscribers remain. Total subscribers are capped per flight
+                // so this loop always terminates.
+                loop {
+                    let batch = {
+                        let mut slots = worker_gate.slots.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = worker_flight
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !st.interested.is_empty() {
+                            std::mem::take(&mut st.interested)
+                        } else {
+                            let target_slot = if worker_flight.is_prewarm {
+                                &mut slots.prewarm
+                            } else {
+                                &mut slots.foreground
+                            };
+                            if target_slot
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &worker_flight))
+                            {
+                                *target_slot = None;
+                            }
+                            st.result = Some(answer);
+                            break;
+                        }
+                    };
+                    for interest in batch {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            (interest.record)(&answer, fence, &worker_flight.services);
+                        }));
+                    }
                 }
-                let mut st = worker_flight
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                st.result = Some(answer);
-                drop(st);
-                drop(slot);
                 worker_flight.done.notify_all();
                 worker_gate.slot_changed.notify_all();
             })
@@ -1052,17 +1447,97 @@ impl PanelServiceWindowsGate {
         Some(flight)
     }
 
-    /// Opportunistically start a single background prewarm flight when the
-    /// cache is cold and no flight is currently active.
+    fn try_register_interest(
+        slot: &Option<Arc<PanelServiceFlight>>,
+        services: &PanelServiceKey,
+        fence: PanelServiceWindowsFence,
+        min_started_at: Option<Instant>,
+        interest: PanelWindowInterest,
+    ) -> Result<(), PanelWindowInterest> {
+        let Some(existing) = slot.as_ref() else {
+            return Err(interest);
+        };
+        if existing.services != *services
+            || existing.fence != fence
+            || min_started_at.is_some_and(|min| existing.started_at < min)
+        {
+            return Err(interest);
+        }
+        let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.result.is_some() || st.total_interested >= MAX_PANEL_REQUEST_CACHE_ENTRIES {
+            return Err(interest);
+        }
+        st.interested.push(interest);
+        st.total_interested = st.total_interested.saturating_add(1);
+        Ok(())
+    }
+
+    /// Opportunistically start a single background prewarm flight in the
+    /// dedicated prewarm slot when the cache is cold and neither slot is busy,
+    /// or register passive interest on an already-running matching `(services, fence)`
+    /// flight whose `started_at` satisfies `min_started_at`.
     ///
     /// Returns immediately without queueing behind foreground work or holding a
-    /// waiter slot (`waiters = 0, stalled = true`, `is_prewarm = true`). While
-    /// unjoined, the flight uses `prewarm_stall_patience` (1 s in production)
-    /// rather than `stall_patience` (5 s): different-service and newer-fence
-    /// callers wait at most `prewarm_stall_patience`, and callers arriving once
-    /// it elapses fail fast immediately. Matching same-fence callers arriving
-    /// within `prewarm_stall_patience` still coalesce onto the flight and wait
-    /// up to their own `effective_deadline` capped by `stall_patience`.
+    /// waiter slot (`waiters = 0, stalled = true`, `is_prewarm = true`).
+    /// Registering passive interest leaves `waiters` and `stalled` untouched so
+    /// foreground stall-patience behavior is unchanged.
+    fn try_start_prewarm_with_interest<T, F>(
+        self: &Arc<Self>,
+        services: &PanelServiceKey,
+        min_started_at: Option<Instant>,
+        mut probe_cache: T,
+        mut interest: Option<PanelWindowInterest>,
+        probe: F,
+    ) -> PanelPrewarmOutcome
+    where
+        T: FnMut() -> ProbeCacheDetailedResult,
+        F: FnOnce(PanelServiceWindowsFence, Instant) -> Option<StampedPanelWindows>
+            + Send
+            + 'static,
+    {
+        let (fence, started_at, _) = match probe_cache() {
+            Ok((stamped, fence)) => {
+                if let Some(interest) = interest {
+                    (interest.record)(&Some(stamped), fence, services);
+                    return PanelPrewarmOutcome::ClassifiedCached;
+                }
+                return PanelPrewarmOutcome::Skipped;
+            }
+            Err(miss) => miss,
+        };
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.prewarm.is_some() || slots.foreground.is_some() {
+            if let Some(pending) = interest.take() {
+                match Self::try_register_interest(
+                    &slots.foreground,
+                    services,
+                    fence,
+                    min_started_at,
+                    pending,
+                )
+                .or_else(|pending| {
+                    Self::try_register_interest(
+                        &slots.prewarm,
+                        services,
+                        fence,
+                        min_started_at,
+                        pending,
+                    )
+                }) {
+                    Ok(()) => return PanelPrewarmOutcome::RegisteredInterest,
+                    Err(_) => return PanelPrewarmOutcome::Skipped,
+                }
+            }
+            return PanelPrewarmOutcome::Skipped;
+        }
+        let Some(flight) = self.spawn_flight(services, fence, started_at, true, interest, probe)
+        else {
+            return PanelPrewarmOutcome::Skipped;
+        };
+        slots.prewarm = Some(flight);
+        PanelPrewarmOutcome::Started
+    }
+
     fn try_start_prewarm<T, F>(
         self: &Arc<Self>,
         services: &PanelServiceKey,
@@ -1070,29 +1545,52 @@ impl PanelServiceWindowsGate {
         probe: F,
     ) -> bool
     where
-        T: FnMut() -> Result<StampedPanelWindows, (PanelServiceWindowsFence, Instant)>,
+        T: FnMut() -> ProbeCacheDetailedResult,
         F: FnOnce(PanelServiceWindowsFence, Instant) -> Option<StampedPanelWindows>
             + Send
             + 'static,
     {
-        let Err((fence, started_at)) = probe_cache() else {
-            return false;
-        };
-        let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return false;
+        matches!(
+            self.try_start_prewarm_with_interest(services, None, &mut probe_cache, None, probe),
+            PanelPrewarmOutcome::Started
+        )
+    }
+
+    fn try_join_matching_prewarm(
+        &self,
+        prewarm: &Option<Arc<PanelServiceFlight>>,
+        services: &PanelServiceKey,
+        fence: PanelServiceWindowsFence,
+        min_started_at: Option<Instant>,
+        now: Instant,
+        saw_fence_miss: &mut bool,
+    ) -> Option<Arc<PanelServiceFlight>> {
+        let existing = prewarm.as_ref()?;
+        if existing.services != *services
+            || min_started_at.is_some_and(|min| existing.started_at < min)
+        {
+            return None;
         }
-        let Some(flight) = self.spawn_flight(services, fence, started_at, true, probe) else {
-            return false;
-        };
-        *slot = Some(flight);
-        true
+        if existing.fence != fence {
+            *saw_fence_miss = true;
+            return None;
+        }
+        let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stalled {
+            if now >= existing.wall_started_at + self.prewarm_stall_patience {
+                return None;
+            }
+            st.stalled = false;
+        }
+        st.waiters = st.waiters.saturating_add(1);
+        Some(Arc::clone(existing))
     }
 
     #[cfg(test)]
     fn is_stalled(&self) -> bool {
-        let slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().is_some_and(|flight| {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let flight = slots.foreground.as_ref().or(slots.prewarm.as_ref());
+        flight.is_some_and(|flight| {
             flight
                 .state
                 .lock()
@@ -1101,54 +1599,88 @@ impl PanelServiceWindowsGate {
         })
     }
 
-    fn fetch<T, F>(
+    fn fetch_detailed<T, F>(
         self: &Arc<Self>,
         services: &PanelServiceKey,
         effective_deadline: Instant,
+        min_started_at: Option<Instant>,
         mut probe_cache: T,
         probe: F,
-    ) -> Bounded<Option<StampedPanelWindows>>
+    ) -> GateFetchResult
     where
-        T: FnMut() -> Result<StampedPanelWindows, (PanelServiceWindowsFence, Instant)>,
+        T: FnMut() -> ProbeCacheDetailedResult,
         F: FnOnce(PanelServiceWindowsFence, Instant) -> Option<StampedPanelWindows>
             + Send
             + 'static,
     {
         let mut probe = Some(probe);
-        let (flight, wait_deadline) = loop {
-            let (fence, started_at) = match probe_cache() {
-                Ok(cached) => return Bounded::Ready(Some(cached)),
+        let mut saw_fence_miss = false;
+        let (flight, wait_deadline, joined) = loop {
+            let (fence, started_at, cache_fence_miss) = match probe_cache() {
+                Ok((cached, fence)) => {
+                    return GateFetchResult {
+                        value: Bounded::Ready(Some(cached)),
+                        source: GateFetchSource::CacheHit,
+                        fence: Some(fence),
+                        fence_miss: false,
+                    };
+                }
                 Err(miss) => miss,
             };
+            saw_fence_miss |= cache_fence_miss;
             if Instant::now() >= effective_deadline {
-                return Bounded::TimedOut;
-            }
-            let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = slot.as_ref() {
-                let flight_patience = if existing.is_prewarm {
-                    self.prewarm_stall_patience
-                } else {
-                    self.stall_patience
+                return GateFetchResult {
+                    value: Bounded::TimedOut,
+                    source: GateFetchSource::Probe,
+                    fence: Some(fence),
+                    fence_miss: saw_fence_miss,
                 };
-                let patience_deadline = existing.wall_started_at + flight_patience;
-                let join_patience_deadline = existing.wall_started_at + self.stall_patience;
+            }
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now >= effective_deadline {
+                return GateFetchResult {
+                    value: Bounded::TimedOut,
+                    source: GateFetchSource::Probe,
+                    fence: Some(fence),
+                    fence_miss: saw_fence_miss,
+                };
+            }
+            if let Some(existing) = slots.foreground.as_ref() {
+                let same_services_and_fresh = existing.services == *services
+                    && min_started_at.is_none_or(|min| existing.started_at >= min);
+                if same_services_and_fresh && existing.fence != fence {
+                    saw_fence_miss = true;
+                }
+                let matches = same_services_and_fresh && existing.fence == fence;
+                if !matches {
+                    if let Some(prewarm) = self.try_join_matching_prewarm(
+                        &slots.prewarm,
+                        services,
+                        fence,
+                        min_started_at,
+                        now,
+                        &mut saw_fence_miss,
+                    ) {
+                        break (prewarm, effective_deadline, true);
+                    }
+                }
+                let patience_deadline = existing.wall_started_at + self.stall_patience;
                 let action = {
                     let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if existing.services == *services && existing.fence == fence {
+                    if matches {
                         if st.stalled {
-                            if Instant::now() >= patience_deadline {
+                            if now >= patience_deadline {
                                 SlotAction::FailFast
                             } else {
-                                // Re-admit caller while orphaned probe is still
-                                // within its stall patience so a tight-deadline
-                                // caller cannot starve follow-up cold lookups;
-                                // once joined on a matching fence, cap the wait
-                                // by `stall_patience` (not `prewarm_stall_patience`).
+                                // Re-admit caller while orphaned foreground probe
+                                // is still within `stall_patience` so a tight-deadline
+                                // caller cannot starve follow-up cold lookups.
                                 st.stalled = false;
                                 st.waiters = st.waiters.saturating_add(1);
                                 SlotAction::Join(
                                     Arc::clone(existing),
-                                    effective_deadline.min(join_patience_deadline),
+                                    effective_deadline.min(patience_deadline),
                                 )
                             }
                         } else {
@@ -1156,7 +1688,7 @@ impl PanelServiceWindowsGate {
                             SlotAction::Join(Arc::clone(existing), effective_deadline)
                         }
                     } else if st.stalled {
-                        if Instant::now() >= patience_deadline {
+                        if now >= patience_deadline {
                             SlotAction::FailFast
                         } else {
                             SlotAction::Wait(effective_deadline.min(patience_deadline))
@@ -1166,36 +1698,80 @@ impl PanelServiceWindowsGate {
                     }
                 };
                 match action {
-                    SlotAction::FailFast => return Bounded::TimedOut,
-                    SlotAction::Join(flight, deadline) => break (flight, deadline),
+                    SlotAction::FailFast => {
+                        return GateFetchResult {
+                            value: Bounded::TimedOut,
+                            source: GateFetchSource::Probe,
+                            fence: Some(fence),
+                            fence_miss: saw_fence_miss,
+                        };
+                    }
+                    SlotAction::Join(flight, deadline) => break (flight, deadline, true),
                     SlotAction::Wait(wait_until) => {
                         let Some(remaining) = wait_until.checked_duration_since(Instant::now())
                         else {
-                            return Bounded::TimedOut;
+                            return GateFetchResult {
+                                value: Bounded::TimedOut,
+                                source: GateFetchSource::Probe,
+                                fence: Some(fence),
+                                fence_miss: saw_fence_miss,
+                            };
                         };
                         if remaining.is_zero() {
-                            return Bounded::TimedOut;
+                            return GateFetchResult {
+                                value: Bounded::TimedOut,
+                                source: GateFetchSource::Probe,
+                                fence: Some(fence),
+                                fence_miss: saw_fence_miss,
+                            };
                         }
                         let (_guard, timeout) = self
                             .slot_changed
-                            .wait_timeout(slot, remaining)
+                            .wait_timeout(slots, remaining)
                             .unwrap_or_else(|e| e.into_inner());
                         if timeout.timed_out() {
-                            return Bounded::TimedOut;
+                            return GateFetchResult {
+                                value: Bounded::TimedOut,
+                                source: GateFetchSource::Probe,
+                                fence: Some(fence),
+                                fence_miss: saw_fence_miss,
+                            };
                         }
                         continue;
                     }
                 }
             }
+            if let Some(prewarm) = self.try_join_matching_prewarm(
+                &slots.prewarm,
+                services,
+                fence,
+                min_started_at,
+                now,
+                &mut saw_fence_miss,
+            ) {
+                break (prewarm, effective_deadline, true);
+            }
             let run_probe = probe.take().expect("gate spawns probe at most once");
-            let Some(flight) = self.spawn_flight(services, fence, started_at, false, run_probe)
+            let Some(flight) =
+                self.spawn_flight(services, fence, started_at, false, None, run_probe)
             else {
-                return Bounded::Ready(None);
+                return GateFetchResult {
+                    value: Bounded::Ready(None),
+                    source: GateFetchSource::Probe,
+                    fence: Some(fence),
+                    fence_miss: saw_fence_miss,
+                };
             };
-            *slot = Some(Arc::clone(&flight));
-            break (flight, effective_deadline);
+            slots.foreground = Some(Arc::clone(&flight));
+            break (flight, effective_deadline, false);
         };
 
+        let source = if joined {
+            GateFetchSource::Joined
+        } else {
+            GateFetchSource::Probe
+        };
+        let flight_fence = flight.fence;
         let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.result.is_none() {
             let Some(remaining) = wait_deadline.checked_duration_since(Instant::now()) else {
@@ -1215,7 +1791,12 @@ impl PanelServiceWindowsGate {
         }
         st.waiters = st.waiters.saturating_sub(1);
         if let Some(answer) = st.result.clone() {
-            return Bounded::Ready(answer);
+            return GateFetchResult {
+                value: Bounded::Ready(answer),
+                source,
+                fence: Some(flight_fence),
+                fence_miss: saw_fence_miss,
+            };
         }
         let became_stalled = if st.waiters == 0 {
             st.stalled = true;
@@ -1225,13 +1806,18 @@ impl PanelServiceWindowsGate {
         };
         drop(st);
         if became_stalled {
-            // Serialize briefly with `current` so a caller inspecting
+            // Serialize briefly with `slots` so a caller inspecting
             // `st.stalled` cannot miss the `slot_changed` notification.
-            let _slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            drop(_slot);
+            let _slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            drop(_slots);
             self.slot_changed.notify_all();
         }
-        Bounded::TimedOut
+        GateFetchResult {
+            value: Bounded::TimedOut,
+            source,
+            fence: Some(flight_fence),
+            fence_miss: saw_fence_miss,
+        }
     }
 }
 
@@ -1240,57 +1826,78 @@ fn panel_service_windows_gate() -> &'static Arc<PanelServiceWindowsGate> {
     GATE.get_or_init(|| Arc::new(PanelServiceWindowsGate::new()))
 }
 
-#[allow(clippy::type_complexity)]
-fn make_panel_probe_cache<N, E>(
+fn make_panel_probe_cache_detailed<N, S>(
     cache: &Arc<Mutex<PanelServiceWindowsCache>>,
     services: PanelServiceKey,
     ttl: Duration,
+    min_started_at: Option<Instant>,
     now: Arc<N>,
-    current_windows_epoch: Arc<E>,
-) -> impl FnMut() -> Result<StampedPanelWindows, (PanelServiceWindowsFence, Instant)>
+    current_scope: Arc<S>,
+) -> impl FnMut() -> ProbeCacheDetailedResult
 where
     N: Fn() -> Instant + Send + Sync + 'static,
-    E: Fn() -> u64 + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
 {
     let cache = Arc::clone(cache);
     move || {
+        // Compute scope before locking `cache` so `current_scope` can never
+        // re-enter the mutex (for example via observer-install invalidation) or
+        // hold it across external queries such as `SessionGetInfo`.
+        let scope = current_scope();
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let windows_epoch = current_windows_epoch();
         let current_now = now();
-        if let Some(cached) = guard.lookup_stamped(&services, windows_epoch, ttl, current_now) {
-            Ok(cached)
-        } else {
-            Err((
-                PanelServiceWindowsFence {
-                    generation: guard.generation,
-                    windows_epoch,
-                },
-                current_now,
-            ))
-        }
+        guard
+            .lookup_stamped_detailed(&services, scope, ttl, min_started_at, current_now)
+            .map_err(|(fence, fence_miss)| (fence, current_now, fence_miss))
     }
 }
 
-fn make_panel_worker_probe<N, E, F>(
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+fn make_panel_probe_cache<N, S>(
     cache: &Arc<Mutex<PanelServiceWindowsCache>>,
     services: PanelServiceKey,
     ttl: Duration,
     now: Arc<N>,
-    current_windows_epoch: Arc<E>,
+    current_scope: Arc<S>,
+) -> impl FnMut() -> Result<StampedPanelWindows, (PanelServiceWindowsFence, Instant)>
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
+{
+    let mut detailed =
+        make_panel_probe_cache_detailed(cache, services, ttl, None, now, current_scope);
+    move || match detailed() {
+        Ok((stamped, _)) => Ok(stamped),
+        Err((fence, current_now, _)) => Err((fence, current_now)),
+    }
+}
+
+fn make_panel_worker_probe_with_min<N, S, F>(
+    cache: &Arc<Mutex<PanelServiceWindowsCache>>,
+    services: PanelServiceKey,
+    ttl: Duration,
+    min_started_at: Option<Instant>,
+    now: Arc<N>,
+    current_scope: Arc<S>,
     fetch: F,
 ) -> impl FnOnce(PanelServiceWindowsFence, Instant) -> Option<StampedPanelWindows> + Send + 'static
 where
     N: Fn() -> Instant + Send + Sync + 'static,
-    E: Fn() -> u64 + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
     F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
 {
     let cache = Arc::clone(cache);
     let worker_pids: Vec<i32> = services.iter().map(|&(pid, _)| pid).collect();
     move |fence, started_at| {
+        // Read scope outside `cache` (both before probing and before storing)
+        // so `current_scope` cannot deadlock on cache invalidation or run
+        // external queries under the mutex.
+        let scope = current_scope();
         {
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) =
-                guard.lookup_stamped(&services, current_windows_epoch(), ttl, now())
+            if let Ok((cached, _)) =
+                guard.lookup_stamped_detailed(&services, scope, ttl, min_started_at, now())
             {
                 return Some(cached);
             }
@@ -1299,19 +1906,20 @@ where
         if let Some(windows) = answer {
             // Allow a completed valid probe to seed the cache even after an
             // earlier tight-deadline caller timed out, fenced strictly by
-            // cache generation and `windows_epoch` and stamped with
-            // pre-probe `started_at`.
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation == fence.generation
-                && current_windows_epoch() == fence.windows_epoch
-            {
-                guard.store(
-                    fence.generation,
-                    services,
-                    fence.windows_epoch,
-                    started_at,
-                    windows.clone(),
-                );
+            // cache generation and scope and stamped with pre-probe
+            // `started_at`.
+            let scope = current_scope();
+            if scope == fence.scope {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation == fence.generation {
+                    guard.store(
+                        fence.generation,
+                        services,
+                        fence.scope,
+                        started_at,
+                        windows.clone(),
+                    );
+                }
             }
             return Some((windows, started_at));
         }
@@ -1319,11 +1927,81 @@ where
     }
 }
 
-/// [`Bounded::TimedOut`] here also covers `default_timeout` and the gate's
-/// stall patience, so a caller that may pass no `deadline` tells them apart
-/// with [`Bounded::or_gave_up`].
+#[cfg(test)]
+fn make_panel_worker_probe<N, S, F>(
+    cache: &Arc<Mutex<PanelServiceWindowsCache>>,
+    services: PanelServiceKey,
+    ttl: Duration,
+    now: Arc<N>,
+    current_scope: Arc<S>,
+    fetch: F,
+) -> impl FnOnce(PanelServiceWindowsFence, Instant) -> Option<StampedPanelWindows> + Send + 'static
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
+    F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+{
+    make_panel_worker_probe_with_min(cache, services, ttl, None, now, current_scope, fetch)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn cached_panel_service_windows_stamped_with<N, E, F>(
+fn cached_panel_service_windows_detailed_with<N, S, F>(
+    cache: &Arc<Mutex<PanelServiceWindowsCache>>,
+    gate: &Arc<PanelServiceWindowsGate>,
+    services: PanelServiceKey,
+    ttl: Duration,
+    default_timeout: Duration,
+    deadline: Option<Instant>,
+    min_started_at: Option<Instant>,
+    now: Arc<N>,
+    current_scope: Arc<S>,
+    fetch: F,
+) -> GateFetchResult
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
+    F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+{
+    if services.is_empty() {
+        return GateFetchResult {
+            value: Bounded::Ready(Some((Vec::new(), now()))),
+            source: GateFetchSource::CacheHit,
+            fence: None,
+            fence_miss: false,
+        };
+    }
+    let effective_deadline = deadline.unwrap_or_else(|| Instant::now() + default_timeout);
+    let probe_cache = make_panel_probe_cache_detailed(
+        cache,
+        services.clone(),
+        ttl,
+        min_started_at,
+        Arc::clone(&now),
+        Arc::clone(&current_scope),
+    );
+    let worker_probe = make_panel_worker_probe_with_min(
+        cache,
+        services.clone(),
+        ttl,
+        min_started_at,
+        now,
+        current_scope,
+        fetch,
+    );
+    gate.fetch_detailed(
+        &services,
+        effective_deadline,
+        min_started_at,
+        probe_cache,
+        worker_probe,
+    )
+}
+
+/// [`Bounded::TimedOut`] here also covers `default_timeout` and the foreground
+/// slot's stall patience, so a caller that may pass no `deadline` tells them
+/// apart with [`Bounded::or_gave_up`].
+#[allow(clippy::too_many_arguments)]
+fn cached_panel_service_windows_stamped_with<N, S, F>(
     cache: &Arc<Mutex<PanelServiceWindowsCache>>,
     gate: &Arc<PanelServiceWindowsGate>,
     services: Option<PanelServiceKey>,
@@ -1331,81 +2009,167 @@ fn cached_panel_service_windows_stamped_with<N, E, F>(
     default_timeout: Duration,
     deadline: Option<Instant>,
     now: N,
-    current_windows_epoch: E,
+    current_scope: S,
     fetch: F,
 ) -> Bounded<Option<StampedPanelWindows>>
 where
     N: Fn() -> Instant + Send + Sync + 'static,
-    E: Fn() -> u64 + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
     F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
 {
     let Some(services) = services else {
         return Bounded::Ready(None);
     };
-    if services.is_empty() {
-        return Bounded::Ready(Some((Vec::new(), now())));
-    }
-    let effective_deadline = deadline.unwrap_or_else(|| Instant::now() + default_timeout);
-    let now = Arc::new(now);
-    let current_windows_epoch = Arc::new(current_windows_epoch);
-    let probe_cache = make_panel_probe_cache(
+    cached_panel_service_windows_detailed_with(
         cache,
-        services.clone(),
+        gate,
+        services,
         ttl,
-        Arc::clone(&now),
-        Arc::clone(&current_windows_epoch),
-    );
-    let worker_probe = make_panel_worker_probe(
-        cache,
-        services.clone(),
-        ttl,
-        now,
-        current_windows_epoch,
+        default_timeout,
+        deadline,
+        None,
+        Arc::new(now),
+        Arc::new(current_scope),
         fetch,
-    );
-    gate.fetch(&services, effective_deadline, probe_cache, worker_probe)
+    )
+    .value
 }
 
-fn prewarm_panel_service_windows_with<N, E, F>(
+fn prewarm_panel_service_windows_with<N, S, F>(
     cache: &Arc<Mutex<PanelServiceWindowsCache>>,
     gate: &Arc<PanelServiceWindowsGate>,
     services: PanelServiceKey,
     ttl: Duration,
     now: N,
-    current_windows_epoch: E,
+    current_scope: S,
     fetch: F,
 ) -> bool
 where
     N: Fn() -> Instant + Send + Sync + 'static,
-    E: Fn() -> u64 + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
     F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
 {
     if services.is_empty() {
         return false;
     }
     let now = Arc::new(now);
-    let current_windows_epoch = Arc::new(current_windows_epoch);
-    let probe_cache = make_panel_probe_cache(
+    let current_scope = Arc::new(current_scope);
+    let probe_cache = make_panel_probe_cache_detailed(
         cache,
         services.clone(),
         ttl,
+        None,
         Arc::clone(&now),
-        Arc::clone(&current_windows_epoch),
+        Arc::clone(&current_scope),
     );
-    let worker_probe = make_panel_worker_probe(
+    let worker_probe = make_panel_worker_probe_with_min(
         cache,
         services.clone(),
         ttl,
+        None,
         now,
-        current_windows_epoch,
+        current_scope,
         fetch,
     );
     gate.try_start_prewarm(&services, probe_cache, worker_probe)
 }
 
+fn make_panel_window_interest<S, P>(
+    cache: &Arc<Mutex<PanelServiceWindowsCache>>,
+    window: &WindowDescription,
+    seen_at: Instant,
+    current_scope: Arc<S>,
+    is_panel_service: P,
+) -> Option<PanelWindowInterest>
+where
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
+    P: Fn(i32) -> bool + Send + 'static,
+{
+    if !is_request_cacheable_window(window) {
+        return None;
+    }
+    let cache = Arc::clone(cache);
+    let window = window.clone();
+    Some(PanelWindowInterest {
+        record: Box::new(move |answer, fence, services| {
+            let Some((windows, fetched_at)) = answer.as_ref() else {
+                return;
+            };
+            if *fetched_at < seen_at {
+                return;
+            }
+            if is_open_save_panel_in(windows, &window, &is_panel_service) {
+                return;
+            }
+            let scope_now = current_scope();
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if scope_now == fence.scope && guard.generation == fence.generation {
+                guard.store_request_negative(&window, services.clone(), fence, *fetched_at);
+            } else {
+                guard.note_invalidated_request(window.window_id, *fetched_at);
+            }
+        }),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prewarm_panel_classification_with<N, S, P, F>(
+    cache: &Arc<Mutex<PanelServiceWindowsCache>>,
+    gate: &Arc<PanelServiceWindowsGate>,
+    window: &WindowDescription,
+    seen_at: Instant,
+    services: PanelServiceKey,
+    ttl: Duration,
+    now: Arc<N>,
+    current_scope: Arc<S>,
+    is_panel_service: P,
+    fetch: F,
+) -> PanelPrewarmOutcome
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
+    P: Fn(i32) -> bool + Send + 'static,
+    F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+{
+    if services.is_empty() || window.pid <= 0 || is_panel_service(window.pid) {
+        return PanelPrewarmOutcome::Skipped;
+    }
+    let probe_cache = make_panel_probe_cache_detailed(
+        cache,
+        services.clone(),
+        ttl,
+        Some(seen_at),
+        Arc::clone(&now),
+        Arc::clone(&current_scope),
+    );
+    let interest = make_panel_window_interest(
+        cache,
+        window,
+        seen_at,
+        Arc::clone(&current_scope),
+        is_panel_service,
+    );
+    let worker_probe = make_panel_worker_probe_with_min(
+        cache,
+        services.clone(),
+        ttl,
+        Some(seen_at),
+        now,
+        current_scope,
+        fetch,
+    );
+    gate.try_start_prewarm_with_interest(
+        &services,
+        Some(seen_at),
+        probe_cache,
+        interest,
+        worker_probe,
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn cached_panel_service_windows_with<N, E, F>(
+fn cached_panel_service_windows_with<N, S, F>(
     cache: &Arc<Mutex<PanelServiceWindowsCache>>,
     gate: &Arc<PanelServiceWindowsGate>,
     services: Option<PanelServiceKey>,
@@ -1413,12 +2177,12 @@ fn cached_panel_service_windows_with<N, E, F>(
     default_timeout: Duration,
     deadline: Option<Instant>,
     now: N,
-    current_windows_epoch: E,
+    current_scope: S,
     fetch: F,
 ) -> Bounded<Option<Vec<WindowDescription>>>
 where
     N: Fn() -> Instant + Send + Sync + 'static,
-    E: Fn() -> u64 + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
     F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
 {
     match cached_panel_service_windows_stamped_with(
@@ -1429,12 +2193,188 @@ where
         default_timeout,
         deadline,
         now,
-        current_windows_epoch,
+        current_scope,
         fetch,
     ) {
         Bounded::Ready(Some((windows, _))) => Bounded::Ready(Some(windows)),
         Bounded::Ready(None) => Bounded::Ready(None),
         Bounded::TimedOut => Bounded::TimedOut,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestPanelServiceGate {
+    cache: Arc<Mutex<PanelServiceWindowsCache>>,
+    negative_cache: Mutex<PanelNegativeCache>,
+    gate: Arc<PanelServiceWindowsGate>,
+    clock: Option<Arc<Mutex<Instant>>>,
+    scope: Arc<Mutex<PanelServiceWindowsScope>>,
+}
+
+#[cfg(test)]
+impl TestPanelServiceGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(PanelServiceWindowsCache::default())),
+            negative_cache: Mutex::new(PanelNegativeCache::default()),
+            gate: Arc::new(PanelServiceWindowsGate::new()),
+            clock: None,
+            scope: Arc::new(Mutex::new(PanelServiceWindowsScope::Observed)),
+        }
+    }
+
+    pub(crate) fn with_clock(clock: Arc<Mutex<Instant>>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::new()
+        }
+    }
+
+    fn now_fn(&self) -> Arc<impl Fn() -> Instant + Send + Sync + 'static> {
+        let clock = self.clock.clone();
+        Arc::new(move || match clock.as_ref() {
+            Some(c) => *c.lock().unwrap_or_else(|e| e.into_inner()),
+            None => Instant::now(),
+        })
+    }
+
+    fn scope_fn(&self) -> Arc<impl Fn() -> PanelServiceWindowsScope + Send + Sync + 'static> {
+        let scope = Arc::clone(&self.scope);
+        Arc::new(move || *scope.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate();
+    }
+
+    pub(crate) fn try_start_prewarm(
+        &self,
+        service_pid: i32,
+        fetch: impl FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+    ) -> bool {
+        let now = self.now_fn();
+        let scope = self.scope_fn();
+        prewarm_panel_service_windows_with(
+            &self.cache,
+            &self.gate,
+            vec![(service_pid, (1, 1))],
+            PANEL_SERVICE_WINDOWS_CACHE_TTL,
+            move || now(),
+            move || scope(),
+            fetch,
+        )
+    }
+
+    pub(crate) fn prewarm_classification(
+        &self,
+        window: &WindowDescription,
+        seen_at: Instant,
+        service_pid: i32,
+        fetch: impl FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+    ) -> PanelPrewarmOutcome {
+        prewarm_panel_classification_with(
+            &self.cache,
+            &self.gate,
+            window,
+            seen_at,
+            vec![(service_pid, (1, 1))],
+            PANEL_SERVICE_WINDOWS_CACHE_TTL,
+            self.now_fn(),
+            self.scope_fn(),
+            move |pid| pid == service_pid,
+            fetch,
+        )
+    }
+
+    pub(crate) fn is_open_save_panel(
+        &self,
+        window: &WindowDescription,
+        service_pid: i32,
+        deadline: Option<Instant>,
+        fetch: impl FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+    ) -> Bounded<Result<bool, GaveUp>> {
+        let now_neg = self.now_fn();
+        let now_gate = self.now_fn();
+        let scope = self.scope_fn();
+        is_open_save_panel_cached_with(
+            &Mutex::new(PanelNegativeCache::default()),
+            window,
+            Some(vec![(service_pid, (1, 1))]),
+            PanelWindowScope::Observed {
+                observer_generation: 1,
+            },
+            Duration::from_secs(300),
+            move || now_neg(),
+            |pid| pid == service_pid,
+            |services| {
+                cached_panel_service_windows_stamped_with(
+                    &self.cache,
+                    &self.gate,
+                    Some(services),
+                    PANEL_SERVICE_WINDOWS_CACHE_TTL,
+                    PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
+                    deadline,
+                    move || now_gate(),
+                    move || scope(),
+                    fetch,
+                )
+            },
+        )
+        .or_gave_up(deadline)
+    }
+
+    pub(crate) fn is_open_save_panel_for_request(
+        &self,
+        window: &WindowDescription,
+        seen_at: Instant,
+        service_pid: i32,
+        deadline: Option<Instant>,
+        fetch: impl FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+    ) -> PanelCheckOutcome {
+        let (is_panel, meta) = is_open_save_panel_for_request_with(
+            &self.negative_cache,
+            &self.cache,
+            &self.gate,
+            window,
+            seen_at,
+            Some(vec![(service_pid, (1, 1))]),
+            PanelWindowScope::Unobserved { windows_epoch: 0 },
+            PANEL_SERVICE_WINDOWS_CACHE_TTL,
+            PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
+            deadline,
+            self.now_fn(),
+            self.scope_fn(),
+            move |pid| pid == service_pid,
+            fetch,
+        );
+        PanelCheckOutcome {
+            is_panel: is_panel.or_gave_up(deadline),
+            meta,
+        }
+    }
+
+    fn has_request_negative(&self, window_id: u32) -> bool {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .request_negatives
+            .keys()
+            .any(|key| key.window_id == window_id)
+    }
+
+    fn has_negative_cache_entry(&self, window_id: u32) -> bool {
+        self.negative_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&window_id)
+    }
+
+    pub(crate) fn has_active_flight(&self) -> bool {
+        self.gate.has_active_flight()
     }
 }
 
@@ -1458,11 +2398,7 @@ fn warm_panel_services_snapshot(services: PanelServiceKey) {
         services,
         PANEL_SERVICE_WINDOWS_CACHE_TTL,
         Instant::now,
-        || {
-            cua_driver_core::desktop_state::desktop()
-                .snapshot()
-                .windows_epoch
-        },
+        current_panel_service_windows_scope,
         panel_service_window_geometries,
     );
 }
@@ -1480,8 +2416,8 @@ fn startup_prewarm_panel_services_with(
 /// warm the one-time `GetProcessForPID` LaunchServices check-in, populate
 /// [`panel_service_cache`] from local kernel metadata, and—when exactly one
 /// panel service is already running—start a non-blocking snapshot prewarm.
-/// Multi-service sets are left to per-PID prewarm so startup never occupies the
-/// single-slot [`PanelServiceWindowsGate`] with an unscoped key that per-PID
+/// Multi-service sets are left to per-PID prewarm so startup never populates the
+/// prewarm slot of [`PanelServiceWindowsGate`] with an unscoped key that per-PID
 /// callers cannot coalesce onto. No-op without graphic access.
 pub(crate) fn prewarm_panel_service_cache() {
     static STARTED: Once = Once::new();
@@ -1525,6 +2461,145 @@ fn spawn_panel_service_prewarm(resolve: impl FnOnce() -> Option<PanelServiceKey>
         .is_err()
     {
         IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+struct PanelClassificationPrewarmQueue {
+    running: bool,
+    pending: VecDeque<(WindowDescription, Instant)>,
+}
+
+fn panel_classification_prewarm_queue() -> &'static Mutex<PanelClassificationPrewarmQueue> {
+    static QUEUE: OnceLock<Mutex<PanelClassificationPrewarmQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        Mutex::new(PanelClassificationPrewarmQueue {
+            running: false,
+            pending: VecDeque::new(),
+        })
+    })
+}
+
+fn warm_panel_classification_for_window(window: &WindowDescription, seen_at: Instant) {
+    if is_open_save_panel_service(window.pid) {
+        return;
+    }
+    let Some(services) = open_save_panel_service_instances_for_pid(window.pid) else {
+        return;
+    };
+    if services.is_empty() {
+        return;
+    }
+    let _ = super::cache::ensure_window_description_observers();
+    let _ = ensure_panel_service_observers();
+    let (window_scope, negative_ttl) = current_panel_window_scope(window.pid);
+    if window_scope.is_observed() {
+        let guard = panel_negative_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.lookup(
+            window,
+            &services,
+            window_scope,
+            negative_ttl,
+            Instant::now(),
+        ) {
+            return;
+        }
+    }
+    let _ = prewarm_panel_classification_with(
+        panel_service_windows_cache(),
+        panel_service_windows_gate(),
+        window,
+        seen_at,
+        services,
+        PANEL_SERVICE_WINDOWS_CACHE_TTL,
+        Arc::new(Instant::now),
+        Arc::new(current_panel_service_windows_scope),
+        is_open_save_panel_service,
+        panel_service_window_geometries,
+    );
+}
+
+/// Non-blocking off-critical-path prewarm for a single verified `window` read
+/// at `seen_at`.
+///
+/// Unlike [`prewarm_panel_service_for_pid`], this does not silently drop work
+/// when another lookup with the same `(services, fence)` is already running on
+/// the gate: instead it registers passive interest so the window is classified
+/// as soon as that lookup finishes, while keeping background lookups bounded
+/// to at most one per gate slot.
+pub(crate) fn prewarm_panel_classification(window: &WindowDescription, seen_at: Instant) {
+    if window.window_id == 0 || window.pid <= 0 || !crate::session::has_graphic_access() {
+        return;
+    }
+    let window = window.clone();
+    let should_spawn = {
+        let mut queue = panel_classification_prewarm_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = queue
+            .pending
+            .iter_mut()
+            .find(|(queued, _)| queued.window_id == window.window_id)
+        {
+            *existing = (window, seen_at);
+        } else {
+            if queue.pending.len() >= MAX_PANEL_REQUEST_CACHE_ENTRIES {
+                queue.pending.pop_front();
+            }
+            queue.pending.push_back((window, seen_at));
+        }
+        if queue.running {
+            false
+        } else {
+            queue.running = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    struct ResetQueueRunning {
+        completed: bool,
+    }
+    impl Drop for ResetQueueRunning {
+        fn drop(&mut self) {
+            if !self.completed {
+                let mut queue = panel_classification_prewarm_queue()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                queue.running = false;
+            }
+        }
+    }
+    if std::thread::Builder::new()
+        .name("cua-panel-pid-prewarm".into())
+        .spawn(move || {
+            let mut reset = ResetQueueRunning { completed: false };
+            loop {
+                let next = {
+                    let mut queue = panel_classification_prewarm_queue()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match queue.pending.pop_front() {
+                        Some(item) => item,
+                        None => {
+                            queue.running = false;
+                            reset.completed = true;
+                            return;
+                        }
+                    }
+                };
+                let (window, seen_at) = next;
+                warm_panel_classification_for_window(&window, seen_at);
+            }
+        })
+        .is_err()
+    {
+        let mut queue = panel_classification_prewarm_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        queue.running = false;
     }
 }
 
@@ -1704,16 +2779,236 @@ pub(crate) fn is_open_save_panel_within(
                 PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
                 deadline,
                 Instant::now,
-                || {
-                    cua_driver_core::desktop_state::desktop()
-                        .snapshot()
-                        .windows_epoch
-                },
+                current_panel_service_windows_scope,
                 panel_service_window_geometries,
             )
         },
     )
     .or_gave_up(deadline)
+}
+
+/// Request-scoped variant of [`is_open_save_panel_within`] for a window read
+/// at `seen_at`.
+///
+/// An answer from the per-request classification cache or from the cached
+/// panel-service snapshot is valid when its lookup started at or after
+/// `seen_at` and the generation + scope fence has not changed, so a warm-up
+/// started in `verify()` is not discarded if earlier steps (such as occlusion
+/// or `visibleFrame` lookup) take longer than [`PANEL_SERVICE_WINDOWS_CACHE_TTL`].
+/// Positive ("is a panel") and unreadable (`None`) answers are never stored as
+/// negative, and the 300 s [`PanelNegativeCache`] remains strictly limited to
+/// windows backed by an attached accessibility observer.
+pub(crate) fn is_open_save_panel_for_request_within(
+    window: &WindowDescription,
+    seen_at: Instant,
+    deadline: Option<Instant>,
+) -> PanelCheckOutcome {
+    if is_open_save_panel_service(window.pid) {
+        return PanelCheckOutcome {
+            is_panel: Bounded::Ready(Ok(true)),
+            meta: PanelCheckMeta {
+                source: PanelCheckSource::Probe,
+                services: 0,
+                fence_miss: false,
+                probe_ms: 0,
+            },
+        };
+    }
+    let Some(services) = open_save_panel_service_instances_for_pid(window.pid) else {
+        return PanelCheckOutcome {
+            is_panel: Bounded::Ready(Ok(true)),
+            meta: PanelCheckMeta {
+                source: PanelCheckSource::Probe,
+                services: 0,
+                fence_miss: false,
+                probe_ms: 0,
+            },
+        };
+    };
+    if services.is_empty() {
+        return PanelCheckOutcome {
+            is_panel: Bounded::Ready(Ok(false)),
+            meta: PanelCheckMeta {
+                source: PanelCheckSource::Neg,
+                services: 0,
+                fence_miss: false,
+                probe_ms: 0,
+            },
+        };
+    }
+    let _ = super::cache::ensure_window_description_observers();
+    let (window_scope, negative_ttl) = current_panel_window_scope(window.pid);
+    let (is_panel, meta) = is_open_save_panel_for_request_with(
+        panel_negative_cache(),
+        panel_service_windows_cache(),
+        panel_service_windows_gate(),
+        window,
+        seen_at,
+        Some(services),
+        window_scope,
+        negative_ttl,
+        PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
+        deadline,
+        Arc::new(Instant::now),
+        Arc::new(current_panel_service_windows_scope),
+        is_open_save_panel_service,
+        panel_service_window_geometries,
+    );
+    PanelCheckOutcome {
+        is_panel: is_panel.or_gave_up(deadline),
+        meta,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_open_save_panel_for_request_with<N, S, P, F>(
+    negative_cache: &Mutex<PanelNegativeCache>,
+    service_cache: &Arc<Mutex<PanelServiceWindowsCache>>,
+    gate: &Arc<PanelServiceWindowsGate>,
+    window: &WindowDescription,
+    seen_at: Instant,
+    services: Option<PanelServiceKey>,
+    window_scope: PanelWindowScope,
+    negative_ttl: Duration,
+    default_timeout: Duration,
+    deadline: Option<Instant>,
+    now: Arc<N>,
+    current_scope: Arc<S>,
+    is_panel_service: P,
+    fetch: F,
+) -> (Bounded<bool>, PanelCheckMeta)
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    S: Fn() -> PanelServiceWindowsScope + Send + Sync + 'static,
+    P: Fn(i32) -> bool + Send + 'static,
+    F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+{
+    if is_panel_service(window.pid) {
+        return (
+            Bounded::Ready(true),
+            PanelCheckMeta {
+                source: PanelCheckSource::Probe,
+                services: 0,
+                fence_miss: false,
+                probe_ms: 0,
+            },
+        );
+    }
+    let Some(services) = services else {
+        return (
+            Bounded::Ready(true),
+            PanelCheckMeta {
+                source: PanelCheckSource::Probe,
+                services: 0,
+                fence_miss: false,
+                probe_ms: 0,
+            },
+        );
+    };
+    if services.is_empty() {
+        return (
+            Bounded::Ready(false),
+            PanelCheckMeta {
+                source: PanelCheckSource::Neg,
+                services: 0,
+                fence_miss: false,
+                probe_ms: 0,
+            },
+        );
+    }
+    let service_count = services.len();
+    let neg_generation = {
+        let guard = negative_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.lookup(window, &services, window_scope, negative_ttl, now()) {
+            return (
+                Bounded::Ready(false),
+                PanelCheckMeta {
+                    source: PanelCheckSource::Neg,
+                    services: service_count,
+                    fence_miss: false,
+                    probe_ms: 0,
+                },
+            );
+        }
+        guard.generation
+    };
+    let request_fence_miss = {
+        let scope = current_scope();
+        let guard = service_cache.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.lookup_request_negative(window, &services, scope, seen_at) {
+            RequestCacheLookup::Hit => {
+                return (
+                    Bounded::Ready(false),
+                    PanelCheckMeta {
+                        source: PanelCheckSource::Request,
+                        services: service_count,
+                        fence_miss: false,
+                        probe_ms: 0,
+                    },
+                );
+            }
+            RequestCacheLookup::Miss { fence_miss } => fence_miss,
+        }
+    };
+    let probe_started = now();
+    let fetched = cached_panel_service_windows_detailed_with(
+        service_cache,
+        gate,
+        services.clone(),
+        PANEL_SERVICE_WINDOWS_CACHE_TTL,
+        default_timeout,
+        deadline,
+        Some(seen_at),
+        Arc::clone(&now),
+        Arc::clone(&current_scope),
+        fetch,
+    );
+    let probe_ms = if fetched.source == GateFetchSource::CacheHit {
+        0
+    } else {
+        u64::try_from(now().saturating_duration_since(probe_started).as_millis())
+            .unwrap_or(u64::MAX)
+    };
+    let source = match fetched.source {
+        GateFetchSource::CacheHit => PanelCheckSource::Request,
+        GateFetchSource::Joined => PanelCheckSource::Joined,
+        GateFetchSource::Probe => PanelCheckSource::Probe,
+    };
+    let meta = PanelCheckMeta {
+        source,
+        services: service_count,
+        fence_miss: request_fence_miss || fetched.fence_miss,
+        probe_ms,
+    };
+    match fetched.value {
+        Bounded::Ready(Some((windows, fetched_at))) => {
+            let is_panel = is_open_save_panel_in(&windows, window, &is_panel_service);
+            if !is_panel {
+                negative_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .store(
+                        neg_generation,
+                        window,
+                        services.clone(),
+                        window_scope,
+                        fetched_at,
+                    );
+                if fetched_at >= seen_at {
+                    if let Some(fence) = fetched.fence {
+                        let scope_now = current_scope();
+                        let mut guard = service_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if scope_now == fence.scope && guard.generation == fence.generation {
+                            guard.store_request_negative(window, services, fence, fetched_at);
+                        }
+                    }
+                }
+            }
+            (Bounded::Ready(is_panel), meta)
+        }
+        Bounded::Ready(None) => (Bounded::Ready(true), meta),
+        Bounded::TimedOut => (Bounded::TimedOut, meta),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2253,7 +3548,7 @@ mod tests {
                     default_timeout,
                     deadline,
                     Instant::now,
-                    || 1,
+                    || PanelServiceWindowsScope::Observed,
                     fetch,
                 )
             },
@@ -2590,7 +3885,9 @@ mod tests {
                 default_timeout,
                 deadline,
                 move || *clock_r.lock().unwrap(),
-                move || epoch_r.load(Ordering::SeqCst),
+                move || PanelServiceWindowsScope::Unobserved {
+                    windows_epoch: epoch_r.load(Ordering::SeqCst),
+                },
                 move |_| {
                     fetches_f.fetch_add(1, Ordering::SeqCst);
                     if advance_ms > 0 {
@@ -2669,7 +3966,7 @@ mod tests {
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 5);
 
-        // `windows_epoch` change misses immediately.
+        // Unobserved `windows_epoch` change misses immediately.
         epoch.store(2, Ordering::SeqCst);
         assert_eq!(
             call(
@@ -2737,7 +4034,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 move |_| {
                     f1.fetch_add(1, Ordering::SeqCst);
                     let _ = entered_tx.send(());
@@ -2756,7 +4053,7 @@ mod tests {
             Duration::from_secs(2),
             Some(Instant::now() + Duration::from_millis(15)),
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             |_| panic!("tight caller must coalesce onto active flight"),
         );
         assert_eq!(tight, Bounded::TimedOut);
@@ -2774,7 +4071,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("second follower must coalesce onto active flight"),
             )
         });
@@ -2800,7 +4097,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("must hit cache populated by coalesced flight"),
             ),
             Bounded::Ready(Some(roster.clone()))
@@ -2829,7 +4126,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_millis(20)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 move |_| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
@@ -2853,7 +4150,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("follow-up within stall_patience must coalesce onto orphaned flight"),
             )
         });
@@ -2886,7 +4183,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_millis(20)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 move |_| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
@@ -2911,7 +4208,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("probe past stall_patience must fail fast without fetching"),
             ),
             Bounded::TimedOut
@@ -2925,7 +4222,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("empty services must bypass stalled gate"),
             ),
             Bounded::Ready(Some(vec![]))
@@ -2957,7 +4254,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 move |_| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
@@ -2982,7 +4279,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 move |_| {
                     let _ = fresh_entered_tx.send(());
                     Some(fresh_roster)
@@ -3023,7 +4320,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_millis(20)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 move |_| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
@@ -3046,7 +4343,7 @@ mod tests {
                 Duration::from_secs(5),
                 Some(Instant::now() + Duration::from_secs(5)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("must not start while older flight stalled"),
             )
         });
@@ -3074,7 +4371,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("panel lookup boom"),
             ),
             Bounded::Ready(None)
@@ -3088,7 +4385,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 {
                     let expected = roster.clone();
                     move |_| Some(expected)
@@ -3111,7 +4408,7 @@ mod tests {
             guard.store(
                 generation,
                 vec![(20, (1, 1))],
-                1,
+                PanelServiceWindowsScope::Observed,
                 Instant::now(),
                 roster.clone(),
             );
@@ -3630,7 +4927,13 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let gen = guard.generation;
-                guard.store(gen, services.clone(), 1, t0, Vec::new());
+                guard.store(
+                    gen,
+                    services.clone(),
+                    PanelServiceWindowsScope::Observed,
+                    t0,
+                    Vec::new(),
+                );
                 gen
             };
             let neg_gen_before = {
@@ -3695,7 +4998,7 @@ mod tests {
                         PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
                         None,
                         move || after_event,
-                        || 1,
+                        || PanelServiceWindowsScope::Observed,
                         move |_| {
                             probes_for_fetch.fetch_add(1, Ordering::AcqRel);
                             Some(vec![shadow])
@@ -3722,7 +5025,13 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let gen = guard.generation;
-            guard.store(gen, services, 1, t0, Vec::new());
+            guard.store(
+                gen,
+                services,
+                PanelServiceWindowsScope::Observed,
+                t0,
+                Vec::new(),
+            );
         }
         invalidate_panel_negative_window(0);
         invalidate_panel_negative_for_pid(0);
@@ -3767,7 +5076,7 @@ mod tests {
             Vec::new(),
             ttl,
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             |_| panic!("empty services must not fetch"),
         ));
 
@@ -3783,7 +5092,7 @@ mod tests {
             services.clone(),
             ttl,
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             move |_| {
                 f1.fetch_add(1, Ordering::SeqCst);
                 let _ = entered_tx.send(());
@@ -3802,7 +5111,7 @@ mod tests {
             vec![(21, (2, 1))],
             ttl,
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             |_| panic!("prewarm must skip while gate is busy"),
         ));
 
@@ -3819,7 +5128,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("matching caller must coalesce onto active prewarm"),
             )
         });
@@ -3839,15 +5148,16 @@ mod tests {
             services.clone(),
             ttl,
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             |_| panic!("warm cache must skip prewarm"),
         ));
 
-        // Prewarm uses `prewarm_stall_patience` (shorter than the 5 s
-        // `stall_patience`) while unjoined: different-service and newer-fence
-        // callers exit at `prewarm_stall_patience`, post-expiry matching
-        // callers fail fast immediately, and a stale-fence prewarm never writes
-        // back to the cache.
+        // Prewarm owns its own slot separate from foreground lookups: a
+        // different-service caller runs its own foreground probe immediately
+        // instead of blocking or failing fast, and once `prewarm_stall_patience`
+        // elapses both a same-service matching caller and a newer-fence caller
+        // start their own foreground probes and succeed. A stale prewarm
+        // finishing later never overwrites a newer snapshot or invalidated cache.
         let split_gate = Arc::new(PanelServiceWindowsGate::with_stall_patiences(
             Duration::from_secs(5),
             Duration::from_millis(60),
@@ -3855,14 +5165,15 @@ mod tests {
         cache.lock().unwrap().invalidate();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let stale_roster = roster.clone();
+        let stale_roster = vec![roster[0].clone()];
+        let prewarm_started = Instant::now();
         assert!(prewarm_panel_service_windows_with(
             &cache,
             &split_gate,
             services.clone(),
             ttl,
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             move |_| {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
@@ -3870,7 +5181,8 @@ mod tests {
             },
         ));
         entered_rx.recv().unwrap();
-        let waited_start = Instant::now();
+        let other_roster = vec![sized(901, 21, 0., 0., (400., 300.))];
+        let other_expected = other_roster.clone();
         let result = cached_panel_service_windows_with(
             &cache,
             &split_gate,
@@ -3879,17 +5191,15 @@ mod tests {
             Duration::from_secs(5),
             Some(Instant::now() + Duration::from_secs(5)),
             Instant::now,
-            || 1,
-            |_| panic!("must not spawn while stalled prewarm occupies gate"),
+            || PanelServiceWindowsScope::Observed,
+            move |_| Some(other_roster),
         );
-        assert_eq!(result, Bounded::TimedOut);
-        assert!(
-            waited_start.elapsed() < Duration::from_secs(2),
-            "different-service caller must stop at prewarm_stall_patience, not 5 s stall_patience"
-        );
-        // Once `prewarm_stall_patience` elapsed, both a same-service matching
-        // caller and a same-service newer-fence caller fail fast immediately.
-        let fast_start = Instant::now();
+        assert_eq!(result, Bounded::Ready(Some(other_expected)));
+        if let Some(remaining) = Duration::from_millis(80).checked_sub(prewarm_started.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+        let fresh_roster = roster.clone();
+        let fresh_expected = fresh_roster.clone();
         assert_eq!(
             cached_panel_service_windows_with(
                 &cache,
@@ -3899,12 +5209,14 @@ mod tests {
                 Duration::from_secs(5),
                 Some(Instant::now() + Duration::from_secs(5)),
                 Instant::now,
-                || 1,
-                |_| panic!("must fail fast past prewarm_stall_patience"),
+                || PanelServiceWindowsScope::Observed,
+                move |_| Some(fresh_roster),
             ),
-            Bounded::TimedOut
+            Bounded::Ready(Some(fresh_expected))
         );
         cache.lock().unwrap().invalidate();
+        let newer_roster = vec![sized(902, 20, 10., 10., (500., 400.))];
+        let newer_expected = newer_roster.clone();
         assert_eq!(
             cached_panel_service_windows_with(
                 &cache,
@@ -3914,12 +5226,12 @@ mod tests {
                 Duration::from_secs(5),
                 Some(Instant::now() + Duration::from_secs(5)),
                 Instant::now,
-                || 1,
-                |_| panic!("newer-fence caller must fail fast past prewarm_stall_patience"),
+                || PanelServiceWindowsScope::Observed,
+                move |_| Some(newer_roster),
             ),
-            Bounded::TimedOut
+            Bounded::Ready(Some(newer_expected))
         );
-        assert!(fast_start.elapsed() < Duration::from_secs(1));
+        cache.lock().unwrap().invalidate();
         drop(release_tx);
         wait_until(|| !split_gate.has_active_flight());
         assert!(
@@ -3943,7 +5255,7 @@ mod tests {
             services.clone(),
             ttl,
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             move |_| {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
@@ -3963,7 +5275,7 @@ mod tests {
                 Duration::from_secs(5),
                 Some(Instant::now() + Duration::from_secs(5)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 |_| panic!("must coalesce onto prewarm"),
             )
         });
@@ -3989,7 +5301,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
-                || 1,
+                || PanelServiceWindowsScope::Observed,
                 move |_| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
@@ -4004,12 +5316,527 @@ mod tests {
             services,
             ttl,
             Instant::now,
-            || 1,
+            || PanelServiceWindowsScope::Observed,
             |_| panic!("prewarm must skip while foreground flight is active"),
         ));
         drop(release_tx);
         assert_eq!(fg.join().unwrap(), Bounded::Ready(Some(Vec::new())));
         wait_until(|| !gate.has_active_flight());
+    }
+
+    #[test]
+    fn foreground_fetch_not_failed_by_unjoined_prewarm_with_newer_fence() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+
+        let (_, roster) = save_panel_roster();
+        let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+        let gate = Arc::new(PanelServiceWindowsGate::with_stall_patiences(
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+        ));
+        let services = vec![(20, (1, 1))];
+        let ttl = Duration::from_secs(10);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let stale = vec![roster[0].clone()];
+        let prewarm_started = Instant::now();
+        assert!(prewarm_panel_service_windows_with(
+            &cache,
+            &gate,
+            services.clone(),
+            ttl,
+            Instant::now,
+            || PanelServiceWindowsScope::Observed,
+            move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Some(stale)
+            },
+        ));
+        entered_rx.recv().unwrap();
+
+        // Advance the cache generation fence while the prewarm is unjoined.
+        cache.lock().unwrap().invalidate();
+        let fg_probes = Arc::new(AtomicUsize::new(0));
+        let fg_probes_1 = Arc::clone(&fg_probes);
+        let fresh_1 = roster.clone();
+        let start = Instant::now();
+        let first = cached_panel_service_windows_with(
+            &cache,
+            &gate,
+            Some(services.clone()),
+            ttl,
+            Duration::from_secs(5),
+            Some(Instant::now() + Duration::from_secs(5)),
+            Instant::now,
+            || PanelServiceWindowsScope::Observed,
+            move |_| {
+                fg_probes_1.fetch_add(1, Ordering::SeqCst);
+                Some(fresh_1)
+            },
+        );
+        assert_eq!(first, Bounded::Ready(Some(roster.clone())));
+        assert_eq!(fg_probes.load(Ordering::SeqCst), 1);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "newer-fence foreground fetch must not block behind an unjoined prewarm"
+        );
+
+        // Even after `prewarm_stall_patience` elapses, another newer-fence
+        // foreground fetch still runs its own probe and succeeds.
+        if let Some(remaining) = Duration::from_millis(60).checked_sub(prewarm_started.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+        cache.lock().unwrap().invalidate();
+        let fg_probes_2 = Arc::clone(&fg_probes);
+        let fresh_2 = roster.clone();
+        let second = cached_panel_service_windows_with(
+            &cache,
+            &gate,
+            Some(services.clone()),
+            ttl,
+            Duration::from_secs(5),
+            Some(Instant::now() + Duration::from_secs(5)),
+            Instant::now,
+            || PanelServiceWindowsScope::Observed,
+            move |_| {
+                fg_probes_2.fetch_add(1, Ordering::SeqCst);
+                Some(fresh_2)
+            },
+        );
+        assert_eq!(second, Bounded::Ready(Some(roster.clone())));
+        assert_eq!(fg_probes.load(Ordering::SeqCst), 2);
+
+        // A second speculative prewarm stays rejected while the first occupies
+        // the prewarm slot.
+        cache.lock().unwrap().invalidate();
+        assert!(!prewarm_panel_service_windows_with(
+            &cache,
+            &gate,
+            services,
+            ttl,
+            Instant::now,
+            || PanelServiceWindowsScope::Observed,
+            |_| panic!("prewarm slot must stay bounded to 1 in-flight prewarm"),
+        ));
+
+        drop(release_tx);
+        wait_until(|| !gate.has_active_flight());
+        assert!(
+            cache.lock().unwrap().entry.is_none(),
+            "stale prewarm must not write back after fence advanced"
+        );
+    }
+
+    #[test]
+    fn foreground_fetch_after_prewarm_patience_starts_own_probe() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+
+        let (_, roster) = save_panel_roster();
+        let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+        let gate = Arc::new(PanelServiceWindowsGate::with_stall_patiences(
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+        ));
+        let services = vec![(20, (1, 1))];
+        let ttl = Duration::from_secs(10);
+
+        let (pw_entered_tx, pw_entered_rx) = mpsc::channel();
+        let (pw_release_tx, pw_release_rx) = mpsc::channel::<()>();
+        let stale = vec![roster[0].clone()];
+        let prewarm_started = Instant::now();
+        assert!(prewarm_panel_service_windows_with(
+            &cache,
+            &gate,
+            services.clone(),
+            ttl,
+            Instant::now,
+            || PanelServiceWindowsScope::Observed,
+            move |_| {
+                let _ = pw_entered_tx.send(());
+                let _ = pw_release_rx.recv();
+                Some(stale)
+            },
+        ));
+        pw_entered_rx.recv().unwrap();
+
+        // Wait past `prewarm_stall_patience` without changing the fence.
+        if let Some(remaining) = Duration::from_millis(60).checked_sub(prewarm_started.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+
+        // First foreground caller starts its own probe in the foreground slot.
+        let (fg_entered_tx, fg_entered_rx) = mpsc::channel();
+        let (fg_release_tx, fg_release_rx) = mpsc::channel::<()>();
+        let fg_probes = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&cache);
+        let g1 = Arc::clone(&gate);
+        let s1 = services.clone();
+        let p1 = Arc::clone(&fg_probes);
+        let r1 = roster.clone();
+        let leader = std::thread::spawn(move || {
+            cached_panel_service_windows_with(
+                &c1,
+                &g1,
+                Some(s1),
+                ttl,
+                Duration::from_secs(5),
+                Some(Instant::now() + Duration::from_secs(5)),
+                Instant::now,
+                || PanelServiceWindowsScope::Observed,
+                move |_| {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    let _ = fg_entered_tx.send(());
+                    let _ = fg_release_rx.recv();
+                    Some(r1)
+                },
+            )
+        });
+        fg_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("foreground caller must start its own probe past prewarm_stall_patience");
+
+        // A second concurrent foreground caller with the same fence coalesces
+        // onto the foreground probe (bounded to at most 1 prewarm + 1 foreground).
+        let c2 = Arc::clone(&cache);
+        let g2 = Arc::clone(&gate);
+        let s2 = services.clone();
+        let follower = std::thread::spawn(move || {
+            cached_panel_service_windows_with(
+                &c2,
+                &g2,
+                Some(s2),
+                ttl,
+                Duration::from_secs(5),
+                Some(Instant::now() + Duration::from_secs(5)),
+                Instant::now,
+                || PanelServiceWindowsScope::Observed,
+                |_| panic!("second foreground caller must coalesce onto foreground slot"),
+            )
+        });
+        wait_until(|| gate.active_waiters() == 2);
+
+        drop(fg_release_tx);
+        assert_eq!(leader.join().unwrap(), Bounded::Ready(Some(roster.clone())));
+        assert_eq!(
+            follower.join().unwrap(),
+            Bounded::Ready(Some(roster.clone()))
+        );
+        assert_eq!(fg_probes.load(Ordering::SeqCst), 1);
+
+        // Releasing the older prewarm later must not overwrite the fresher
+        // foreground snapshot even though generation stayed identical.
+        drop(pw_release_tx);
+        wait_until(|| !gate.has_active_flight());
+        assert_eq!(
+            cache.lock().unwrap().entry.as_ref().map(|e| &e.windows),
+            Some(&roster),
+            "late prewarm must not overwrite a newer foreground snapshot"
+        );
+    }
+
+    #[test]
+    fn panel_service_windows_scope_ignores_windows_epoch_when_observers_ready() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+
+        let (_, roster) = save_panel_roster();
+        let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+        let gate = Arc::new(PanelServiceWindowsGate::new());
+        let services = vec![(20, (1, 1))];
+        let ttl = Duration::from_secs(10);
+        let observers_ready = Arc::new(AtomicBool::new(true));
+        let windows_epoch = Arc::new(AtomicU64::new(9));
+        let fetches = Arc::new(AtomicUsize::new(0));
+
+        let call = |expected: Vec<WindowDescription>| {
+            let obs = Arc::clone(&observers_ready);
+            let ep = Arc::clone(&windows_epoch);
+            let f = Arc::clone(&fetches);
+            cached_panel_service_windows_with(
+                &cache,
+                &gate,
+                Some(services.clone()),
+                ttl,
+                Duration::from_secs(2),
+                Some(Instant::now() + Duration::from_secs(2)),
+                Instant::now,
+                move || {
+                    panel_service_windows_scope_with(
+                        || obs.load(Ordering::SeqCst),
+                        || ep.load(Ordering::SeqCst),
+                    )
+                },
+                move |_| {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    Some(expected)
+                },
+            )
+        };
+
+        assert_eq!(call(roster.clone()), Bounded::Ready(Some(roster.clone())));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Unrelated global windows_epoch bump (9 -> 10) reuses the fresh
+        // observed panel-service snapshot without re-fetching.
+        windows_epoch.store(10, Ordering::SeqCst);
+        assert_eq!(call(Vec::new()), Bounded::Ready(Some(roster.clone())));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Explicit panel-service invalidation misses immediately.
+        cache.lock().unwrap().invalidate();
+        assert_eq!(call(roster.clone()), Bounded::Ready(Some(roster.clone())));
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+        // Without observers installed, windows_epoch bumps still invalidate.
+        observers_ready.store(false, Ordering::SeqCst);
+        assert_eq!(call(roster.clone()), Bounded::Ready(Some(roster.clone())));
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        windows_epoch.store(11, Ordering::SeqCst);
+        assert_eq!(call(roster.clone()), Bounded::Ready(Some(roster)));
+        assert_eq!(fetches.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn panel_service_probe_and_worker_do_not_call_scope_under_cache_lock() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+
+        fn run_bounded<T: Send + 'static>(
+            label: &str,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+                panic!("{label} deadlocked acquiring PanelServiceWindowsCache")
+            });
+            handle.join().expect("test worker must not panic");
+            result
+        }
+
+        let (_, roster) = save_panel_roster();
+        let services = vec![(20, (1, 1))];
+        let ttl = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let now = Arc::new(move || t0);
+
+        // 1. `make_panel_probe_cache` miss: `current_scope` locks and invalidates
+        //    the cache (simulating first-install `ensure_panel_service_observers`
+        //    calling `invalidate_panel_service_windows_cache`).
+        {
+            let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+            let cache_scope = Arc::clone(&cache);
+            let probe = make_panel_probe_cache(
+                &cache,
+                services.clone(),
+                ttl,
+                Arc::clone(&now),
+                Arc::new(move || {
+                    cache_scope.lock().unwrap().invalidate();
+                    PanelServiceWindowsScope::Observed
+                }),
+            );
+            let miss = run_bounded("probe_cache miss", probe);
+            assert_eq!(
+                miss,
+                Err((
+                    PanelServiceWindowsFence {
+                        generation: 1,
+                        scope: PanelServiceWindowsScope::Observed,
+                    },
+                    t0,
+                ))
+            );
+        }
+
+        // 2. `make_panel_probe_cache` hit: `current_scope` locks `cache` without
+        //    invalidating and still returns the cached entry.
+        {
+            let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+            cache.lock().unwrap().store(
+                0,
+                services.clone(),
+                PanelServiceWindowsScope::Observed,
+                t0,
+                roster.clone(),
+            );
+            let cache_scope = Arc::clone(&cache);
+            let probe = make_panel_probe_cache(
+                &cache,
+                services.clone(),
+                ttl,
+                Arc::clone(&now),
+                Arc::new(move || {
+                    let _guard = cache_scope.lock().unwrap();
+                    PanelServiceWindowsScope::Observed
+                }),
+            );
+            let hit = run_bounded("probe_cache hit", probe);
+            assert_eq!(hit, Ok((roster.clone(), t0)));
+        }
+
+        // 3. `make_panel_worker_probe` pre-fetch hit: `current_scope` locks
+        //    `cache` and returns the cached entry without invoking `fetch`.
+        {
+            let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+            cache.lock().unwrap().store(
+                0,
+                services.clone(),
+                PanelServiceWindowsScope::Observed,
+                t0,
+                roster.clone(),
+            );
+            let cache_scope = Arc::clone(&cache);
+            let worker = make_panel_worker_probe(
+                &cache,
+                services.clone(),
+                ttl,
+                Arc::clone(&now),
+                Arc::new(move || {
+                    let _guard = cache_scope.lock().unwrap();
+                    PanelServiceWindowsScope::Observed
+                }),
+                |_| panic!("worker must not fetch on pre-fetch cache hit"),
+            );
+            let fence = PanelServiceWindowsFence {
+                generation: 0,
+                scope: PanelServiceWindowsScope::Observed,
+            };
+            let hit = run_bounded("worker_probe pre-fetch hit", move || worker(fence, t0));
+            assert_eq!(hit, Some((roster.clone(), t0)));
+        }
+
+        // 4. `make_panel_worker_probe` miss + store: `current_scope` locks `cache`
+        //    on both the pre-fetch lookup and the post-fetch store check.
+        {
+            let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+            let cache_scope = Arc::clone(&cache);
+            let scope_calls = Arc::new(AtomicUsize::new(0));
+            let scope_calls_c = Arc::clone(&scope_calls);
+            let fetches = Arc::new(AtomicUsize::new(0));
+            let fetches_c = Arc::clone(&fetches);
+            let expected = roster.clone();
+            let worker = make_panel_worker_probe(
+                &cache,
+                services.clone(),
+                ttl,
+                Arc::clone(&now),
+                Arc::new(move || {
+                    let _guard = cache_scope.lock().unwrap();
+                    scope_calls_c.fetch_add(1, Ordering::SeqCst);
+                    PanelServiceWindowsScope::Observed
+                }),
+                move |_| {
+                    fetches_c.fetch_add(1, Ordering::SeqCst);
+                    Some(expected)
+                },
+            );
+            let fence = PanelServiceWindowsFence {
+                generation: 0,
+                scope: PanelServiceWindowsScope::Observed,
+            };
+            let result = run_bounded("worker_probe miss and store", move || worker(fence, t0));
+            assert_eq!(result, Some((roster.clone(), t0)));
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(scope_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                cache.lock().unwrap().entry.as_ref().map(|e| &e.windows),
+                Some(&roster)
+            );
+        }
+
+        // 5. `make_panel_worker_probe` post-fetch invalidation (scope transition
+        //    `Unobserved` -> `Observed` while `fetch` is in flight): completes
+        //    without deadlocking and does not store the stale snapshot.
+        {
+            let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+            let cache_scope = Arc::clone(&cache);
+            let scope_calls = Arc::new(AtomicUsize::new(0));
+            let scope_calls_c = Arc::clone(&scope_calls);
+            let expected = roster.clone();
+            let worker = make_panel_worker_probe(
+                &cache,
+                services.clone(),
+                ttl,
+                Arc::clone(&now),
+                Arc::new(move || {
+                    let call = scope_calls_c.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = cache_scope.lock().unwrap();
+                    if call == 0 {
+                        PanelServiceWindowsScope::Unobserved { windows_epoch: 1 }
+                    } else {
+                        guard.invalidate();
+                        PanelServiceWindowsScope::Observed
+                    }
+                }),
+                move |_| Some(expected),
+            );
+            let fence = PanelServiceWindowsFence {
+                generation: 0,
+                scope: PanelServiceWindowsScope::Unobserved { windows_epoch: 1 },
+            };
+            let result = run_bounded("worker_probe post-fetch scope change", move || {
+                worker(fence, t0)
+            });
+            assert_eq!(result, Some((roster.clone(), t0)));
+            assert_eq!(scope_calls.load(Ordering::SeqCst), 2);
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.generation, 1);
+            assert!(guard.entry.is_none());
+        }
+
+        // 6. `make_panel_worker_probe` post-fetch invalidation (same scope, bumped
+        //    generation) and pre-fetch invalidation: neither deadlocks nor stores
+        //    a snapshot under the stale generation.
+        for invalidate_on_call in [0usize, 1usize] {
+            let cache = Arc::new(Mutex::new(PanelServiceWindowsCache::default()));
+            if invalidate_on_call == 0 {
+                cache.lock().unwrap().store(
+                    0,
+                    services.clone(),
+                    PanelServiceWindowsScope::Observed,
+                    t0,
+                    Vec::new(),
+                );
+            }
+            let cache_scope = Arc::clone(&cache);
+            let scope_calls = Arc::new(AtomicUsize::new(0));
+            let scope_calls_c = Arc::clone(&scope_calls);
+            let fetches = Arc::new(AtomicUsize::new(0));
+            let fetches_c = Arc::clone(&fetches);
+            let expected = roster.clone();
+            let worker = make_panel_worker_probe(
+                &cache,
+                services.clone(),
+                ttl,
+                Arc::clone(&now),
+                Arc::new(move || {
+                    let call = scope_calls_c.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = cache_scope.lock().unwrap();
+                    if call == invalidate_on_call {
+                        guard.invalidate();
+                    }
+                    PanelServiceWindowsScope::Observed
+                }),
+                move |_| {
+                    fetches_c.fetch_add(1, Ordering::SeqCst);
+                    Some(expected)
+                },
+            );
+            let fence = PanelServiceWindowsFence {
+                generation: 0,
+                scope: PanelServiceWindowsScope::Observed,
+            };
+            let result = run_bounded("worker_probe invalidation", move || worker(fence, t0));
+            assert_eq!(result, Some((roster.clone(), t0)));
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(scope_calls.load(Ordering::SeqCst), 2);
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.generation, 1);
+            assert!(guard.entry.is_none());
+        }
     }
 
     #[test]
@@ -4085,5 +5912,469 @@ mod tests {
         );
         assert!(fell_back);
         assert_eq!(res, Some(fallback_desc));
+    }
+
+    #[test]
+    fn request_classification_survives_250ms_ttl() {
+        use std::sync::mpsc;
+
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0 + Duration::from_millis(1)));
+        let gate = TestPanelServiceGate::with_clock(Arc::clone(&clock));
+        let window = sized(501, APP, 100.0, 100.0, (800.0, 600.0));
+
+        // Warm-up starts after `seen_at` (t0) and finishes at t0 + 300 ms.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let clock_worker = Arc::clone(&clock);
+        assert_eq!(
+            gate.prewarm_classification(&window, t0, SERVICE, move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                *clock_worker.lock().unwrap() = t0 + Duration::from_millis(300);
+                Some(Vec::new())
+            }),
+            PanelPrewarmOutcome::Started
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = release_tx.send(());
+        wait_until(|| !gate.has_active_flight());
+        assert!(gate.has_request_negative(window.window_id));
+
+        // At t0 + 430 ms (past the 250 ms TTL), the request-scoped check reuses
+        // the classification without invoking a second lookup.
+        *clock.lock().unwrap() = t0 + Duration::from_millis(430);
+        let outcome = gate.is_open_save_panel_for_request(
+            &window,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| panic!("request-scoped check must reuse prewarmed classification past 250 ms TTL"),
+        );
+        assert_eq!(outcome.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(outcome.meta.source, PanelCheckSource::Request);
+        assert_eq!(outcome.meta.services, 1);
+        assert!(!outcome.meta.fence_miss);
+        assert_eq!(outcome.meta.probe_ms, 0);
+        // The 300 s observer-backed negative cache must stay untouched for unobserved windows.
+        assert!(!gate.has_negative_cache_entry(window.window_id));
+
+        // Even after another service set overwrites the single shared snapshot
+        // entry (without bumping the generation fence), the per-window record survives.
+        let other = gate.is_open_save_panel(
+            &sized(502, 11, 0.0, 0.0, (400.0, 300.0)),
+            21,
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| Some(Vec::new()),
+        );
+        assert_eq!(other, Bounded::Ready(Ok(false)));
+        let after_overwrite = gate.is_open_save_panel_for_request(
+            &window,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| panic!("per-window request record must survive unrelated snapshot overwrite"),
+        );
+        assert_eq!(after_overwrite.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(after_overwrite.meta.source, PanelCheckSource::Request);
+
+        // Callers without `seen_at` still obey the 250 ms TTL and re-probe.
+        let legacy_clock = Arc::new(Mutex::new(t0));
+        let legacy_gate = TestPanelServiceGate::with_clock(Arc::clone(&legacy_clock));
+        assert_eq!(
+            legacy_gate.is_open_save_panel(
+                &window,
+                SERVICE,
+                Some(Instant::now() + Duration::from_secs(5)),
+                |_| Some(Vec::new()),
+            ),
+            Bounded::Ready(Ok(false))
+        );
+        *legacy_clock.lock().unwrap() =
+            t0 + PANEL_SERVICE_WINDOWS_CACHE_TTL + Duration::from_millis(1);
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(
+            legacy_gate.is_open_save_panel(
+                &window,
+                SERVICE,
+                Some(Instant::now() + Duration::from_secs(5)),
+                move |_| {
+                    let _ = tx.send(true);
+                    Some(Vec::new())
+                },
+            ),
+            Bounded::Ready(Ok(false))
+        );
+        let probed = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+        assert!(probed, "callers without seen_at must keep the 250 ms TTL");
+    }
+
+    #[test]
+    fn snapshot_started_before_seen_is_not_reused() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0));
+        let gate = TestPanelServiceGate::with_clock(Arc::clone(&clock));
+        let window = sized(601, APP, 50.0, 50.0, (640.0, 480.0));
+
+        // 1. Completed lookup started at t0 (before seen_at = t0 + 10 ms),
+        //    even still inside the 250 ms TTL, forces a new lookup.
+        assert_eq!(
+            gate.prewarm_classification(&window, t0, SERVICE, |_| Some(Vec::new())),
+            PanelPrewarmOutcome::Started
+        );
+        wait_until(|| !gate.has_active_flight());
+
+        let seen_at = t0 + Duration::from_millis(10);
+        *clock.lock().unwrap() = t0 + Duration::from_millis(20);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_c = Arc::clone(&probes);
+        let outcome = gate.is_open_save_panel_for_request(
+            &window,
+            seen_at,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            move |_| {
+                probes_c.fetch_add(1, Ordering::SeqCst);
+                Some(Vec::new())
+            },
+        );
+        assert_eq!(outcome.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(outcome.meta.source, PanelCheckSource::Probe);
+        assert!(!outcome.meta.fence_miss);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // 2. An in-flight prewarm started before seen_at is neither joined nor
+        //    subscribed to; a fresh probe runs instead.
+        gate.invalidate();
+        *clock.lock().unwrap() = t0 + Duration::from_millis(100);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        assert!(gate.try_start_prewarm(SERVICE, move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Some(Vec::new())
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let later_seen = t0 + Duration::from_millis(150);
+        *clock.lock().unwrap() = t0 + Duration::from_millis(160);
+        assert_eq!(
+            gate.prewarm_classification(&window, later_seen, SERVICE, |_| {
+                panic!("prewarm must not spawn while prewarm slot is occupied")
+            }),
+            PanelPrewarmOutcome::Skipped
+        );
+        let fresh_probes = Arc::new(AtomicUsize::new(0));
+        let fresh_probes_c = Arc::clone(&fresh_probes);
+        let outcome = gate.is_open_save_panel_for_request(
+            &window,
+            later_seen,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            move |_| {
+                fresh_probes_c.fetch_add(1, Ordering::SeqCst);
+                Some(Vec::new())
+            },
+        );
+        assert_eq!(outcome.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(outcome.meta.source, PanelCheckSource::Probe);
+        assert_eq!(fresh_probes.load(Ordering::SeqCst), 1);
+        drop(release_tx);
+        wait_until(|| !gate.has_active_flight());
+    }
+
+    #[test]
+    fn fence_bump_between_snapshot_and_use_forces_reprobe() {
+        use std::sync::atomic::AtomicUsize;
+
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0 + Duration::from_millis(1)));
+        let gate = TestPanelServiceGate::with_clock(Arc::clone(&clock));
+        let window = sized(701, APP, 20.0, 20.0, (500.0, 400.0));
+
+        // 1. Generation bump via `invalidate()` invalidates the classification
+        //    and sets `fence_miss=true` on the forced reprobe.
+        assert_eq!(
+            gate.prewarm_classification(&window, t0, SERVICE, |_| Some(Vec::new())),
+            PanelPrewarmOutcome::Started
+        );
+        wait_until(|| !gate.has_active_flight());
+        assert!(gate.has_request_negative(window.window_id));
+
+        gate.invalidate();
+        assert!(!gate.has_request_negative(window.window_id));
+        *clock.lock().unwrap() = t0 + Duration::from_millis(430);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_c = Arc::clone(&probes);
+        let outcome = gate.is_open_save_panel_for_request(
+            &window,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            move |_| {
+                probes_c.fetch_add(1, Ordering::SeqCst);
+                Some(Vec::new())
+            },
+        );
+        assert_eq!(outcome.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(outcome.meta.source, PanelCheckSource::Probe);
+        assert!(outcome.meta.fence_miss);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // 2. Scope change (Unobserved windows_epoch bump) without generation bump
+        //    also invalidates the classification and reports `fence_miss=true`.
+        let scoped_clock = Arc::new(Mutex::new(t0 + Duration::from_millis(1)));
+        let scoped_gate = TestPanelServiceGate::with_clock(Arc::clone(&scoped_clock));
+        *scoped_gate.scope.lock().unwrap() =
+            PanelServiceWindowsScope::Unobserved { windows_epoch: 1 };
+        assert_eq!(
+            scoped_gate.prewarm_classification(&window, t0, SERVICE, |_| Some(Vec::new())),
+            PanelPrewarmOutcome::Started
+        );
+        wait_until(|| !scoped_gate.has_active_flight());
+        *scoped_gate.scope.lock().unwrap() =
+            PanelServiceWindowsScope::Unobserved { windows_epoch: 2 };
+        *scoped_clock.lock().unwrap() = t0 + Duration::from_millis(430);
+        let scope_probes = Arc::new(AtomicUsize::new(0));
+        let scope_probes_c = Arc::clone(&scope_probes);
+        let outcome = scoped_gate.is_open_save_panel_for_request(
+            &window,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            move |_| {
+                scope_probes_c.fetch_add(1, Ordering::SeqCst);
+                Some(Vec::new())
+            },
+        );
+        assert_eq!(outcome.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(outcome.meta.source, PanelCheckSource::Probe);
+        assert!(outcome.meta.fence_miss);
+        assert_eq!(scope_probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn busy_gate_still_classifies_interested_window() {
+        use std::sync::mpsc;
+
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0 + Duration::from_millis(1)));
+        let gate = Arc::new(TestPanelServiceGate::with_clock(Arc::clone(&clock)));
+        let win_a = sized(801, APP, 0.0, 0.0, (600.0, 400.0));
+        let win_b = sized(802, APP, 100.0, 100.0, (600.0, 400.0));
+
+        // 1. Busy prewarm slot with matching (services, fence) and started_at >= seen_at:
+        //    registers passive interest without spawning a second lookup or holding a waiter.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let clock_pw = Arc::clone(&clock);
+        assert!(gate.try_start_prewarm(SERVICE, move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            *clock_pw.lock().unwrap() = t0 + Duration::from_millis(300);
+            Some(Vec::new())
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        *clock.lock().unwrap() = t0 + Duration::from_millis(2);
+        assert_eq!(
+            gate.prewarm_classification(&win_a, t0, SERVICE, |_| {
+                panic!("busy matching prewarm must register interest, not spawn a second lookup")
+            }),
+            PanelPrewarmOutcome::RegisteredInterest
+        );
+        // Passive interest must not inflate active waiters or clear stalled on a prewarm.
+        assert_eq!(gate.gate.active_waiters(), 0);
+        assert!(gate.gate.is_stalled());
+        assert!(!gate.has_request_negative(win_a.window_id));
+
+        // A different service set cannot reuse the busy slot and stays bounded to 1 per slot.
+        assert_eq!(
+            gate.prewarm_classification(&win_b, t0, 21, |_| {
+                panic!("mismatched service set must stay bounded to 1 prewarm slot")
+            }),
+            PanelPrewarmOutcome::Skipped
+        );
+
+        drop(release_tx);
+        wait_until(|| !gate.has_active_flight());
+        assert!(gate.has_request_negative(win_a.window_id));
+
+        *clock.lock().unwrap() = t0 + Duration::from_millis(430);
+        let outcome = gate.is_open_save_panel_for_request(
+            &win_a,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| panic!("interested window classified by busy prewarm must not reprobe"),
+        );
+        assert_eq!(outcome.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(outcome.meta.source, PanelCheckSource::Request);
+
+        // 2. Busy foreground slot with matching (services, fence) also classifies
+        //    the interested window when it finishes.
+        gate.invalidate();
+        *clock.lock().unwrap() = t0 + Duration::from_millis(501);
+        let seen_b = t0 + Duration::from_millis(500);
+        let (fg_entered_tx, fg_entered_rx) = mpsc::channel();
+        let (fg_release_tx, fg_release_rx) = mpsc::channel::<()>();
+        let gate_fg = Arc::clone(&gate);
+        let win_a_fg = win_a.clone();
+        let clock_fg = Arc::clone(&clock);
+        let fg = std::thread::spawn(move || {
+            gate_fg.is_open_save_panel(
+                &win_a_fg,
+                SERVICE,
+                Some(Instant::now() + Duration::from_secs(5)),
+                move |_| {
+                    let _ = fg_entered_tx.send(());
+                    let _ = fg_release_rx.recv();
+                    *clock_fg.lock().unwrap() = t0 + Duration::from_millis(800);
+                    Some(Vec::new())
+                },
+            )
+        });
+        fg_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        *clock.lock().unwrap() = t0 + Duration::from_millis(502);
+        assert_eq!(
+            gate.prewarm_classification(&win_b, seen_b, SERVICE, |_| {
+                panic!("busy matching foreground lookup must register interest")
+            }),
+            PanelPrewarmOutcome::RegisteredInterest
+        );
+        drop(fg_release_tx);
+        assert_eq!(fg.join().unwrap(), Bounded::Ready(Ok(false)));
+        wait_until(|| !gate.has_active_flight());
+
+        *clock.lock().unwrap() = t0 + Duration::from_millis(930);
+        let outcome_b = gate.is_open_save_panel_for_request(
+            &win_b,
+            seen_b,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| panic!("interested window classified by busy foreground lookup must not reprobe"),
+        );
+        assert_eq!(outcome_b.is_panel, Bounded::Ready(Ok(false)));
+        assert_eq!(outcome_b.meta.source, PanelCheckSource::Request);
+    }
+
+    #[test]
+    fn matching_panel_bounds_still_refused_with_request_record() {
+        use std::sync::atomic::AtomicUsize;
+
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0 + Duration::from_millis(1)));
+        let gate = TestPanelServiceGate::with_clock(Arc::clone(&clock));
+
+        let doc = sized(901, APP, 100.0, 100.0, (800.0, 600.0));
+        let panel_frame = sized(902, APP, 300.0, 200.0, (400.0, 300.0));
+        let panel_shadow = WindowDescription {
+            is_on_screen: false,
+            ..sized(903, SERVICE, 300.0, 200.0, (400.0, 300.0))
+        };
+
+        // 1. Prewarm with a matching panel shadow: "yes, it's a panel" is NEVER
+        //    stored as a negative record, and the panel frame is still refused.
+        let shadow_1 = panel_shadow.clone();
+        assert_eq!(
+            gate.prewarm_classification(&panel_frame, t0, SERVICE, move |_| {
+                Some(vec![shadow_1])
+            }),
+            PanelPrewarmOutcome::Started
+        );
+        wait_until(|| !gate.has_active_flight());
+        assert!(!gate.has_request_negative(panel_frame.window_id));
+
+        *clock.lock().unwrap() = t0 + Duration::from_millis(430);
+        let shadow_2 = panel_shadow.clone();
+        let refused = gate.is_open_save_panel_for_request(
+            &panel_frame,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            move |_| Some(vec![shadow_2]),
+        );
+        assert_eq!(refused.is_panel, Bounded::Ready(Ok(true)));
+        assert!(!gate.has_request_negative(panel_frame.window_id));
+
+        // 2. Even when `doc` has a valid negative request record at its own bounds,
+        //    checking the same window_id with bounds matching the panel shadow
+        //    misses the record and refuses it.
+        assert_eq!(
+            gate.prewarm_classification(&doc, t0, SERVICE, |_| {
+                panic!("cached snapshot should classify doc without another lookup")
+            }),
+            PanelPrewarmOutcome::ClassifiedCached
+        );
+        assert!(gate.has_request_negative(doc.window_id));
+        let doc_at_panel_bounds = WindowDescription {
+            bounds: panel_shadow.bounds.clone(),
+            ..doc.clone()
+        };
+        let shadow_3 = panel_shadow.clone();
+        let moved_refused = gate.is_open_save_panel_for_request(
+            &doc_at_panel_bounds,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            move |_| Some(vec![shadow_3]),
+        );
+        assert_eq!(moved_refused.is_panel, Bounded::Ready(Ok(true)));
+
+        // 3. A window owned by the panel service is caught immediately even if a
+        //    request record exists for the same window_id under another pid.
+        let service_owned = WindowDescription {
+            pid: SERVICE,
+            ..doc.clone()
+        };
+        let owned_refused = gate.is_open_save_panel_for_request(
+            &service_owned,
+            t0,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| panic!("service-owned window must be refused immediately"),
+        );
+        assert_eq!(owned_refused.is_panel, Bounded::Ready(Ok(true)));
+
+        // 4. "Couldn't read" (`None`) is NEVER cached as "not a panel" and fails closed.
+        gate.invalidate();
+        *clock.lock().unwrap() = t0 + Duration::from_millis(501);
+        let seen_none = t0 + Duration::from_millis(500);
+        assert_eq!(
+            gate.prewarm_classification(&doc, seen_none, SERVICE, |_| None),
+            PanelPrewarmOutcome::Started
+        );
+        wait_until(|| !gate.has_active_flight());
+        assert!(!gate.has_request_negative(doc.window_id));
+
+        *clock.lock().unwrap() = t0 + Duration::from_millis(930);
+        let reprobes = Arc::new(AtomicUsize::new(0));
+        let reprobes_c = Arc::clone(&reprobes);
+        let unreadable = gate.is_open_save_panel_for_request(
+            &doc,
+            seen_none,
+            SERVICE,
+            Some(Instant::now() + Duration::from_secs(5)),
+            move |_| {
+                reprobes_c.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(unreadable.is_panel, Bounded::Ready(Ok(true)));
+        assert_eq!(reprobes.load(Ordering::SeqCst), 1);
+        assert!(!gate.has_request_negative(doc.window_id));
     }
 }

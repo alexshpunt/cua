@@ -48,6 +48,8 @@ export class HostModel {
   accountToken: ((force: boolean) => Promise<string | null>) | null = null;
   /** The signed-in account's id, email and name, read without the network. */
   currentAccount: (() => AppHostAccount | null) | null = null;
+  /** Told at each account check whether a session is stored (never when that is unknown, as offline). */
+  onSession: ((signedIn: boolean) => void) | null = null;
   /** The account the page was last checked against. */
   account: AppHostAccount | null = null;
   /** Signs in to Cua (opens the browser and waits): true once signed in. */
@@ -68,6 +70,9 @@ export class HostModel {
   private accountCheckedAt: number | null = null;
   private reconciling = false;
   private reconcileAgain = false;
+  /** Status reads overlap the changes made here (the app's poll, one after a change): one asked before the newest answer is dropped. */
+  private readsAsked = 0;
+  private readShown = 0;
 
   static readonly signInProgress = "Sign in to Cua in your browser to continue. Setup finishes on its own after that.";
 
@@ -84,7 +89,13 @@ export class HostModel {
     return this.state ? this.native.appHostSummaryInput(this.state) : undefined;
   }
 
+  /** Takes a change's own answer: newer than every read asked until now, which may have looked before the change. */
   apply(status: HostStatus): void {
+    this.readShown = ++this.readsAsked;
+    this.show(status);
+  }
+
+  private show(status: HostStatus): void {
     const next = this.native.appHostState(status);
     next.account = this.account ?? undefined;
     this.state = next;
@@ -105,10 +116,14 @@ export class HostModel {
 
   async refresh(): Promise<void> {
     if (!this.host) return;
+    const read = ++this.readsAsked;
     try {
-      this.apply(await this.host.status());
+      const status = await this.host.status();
+      if (read < this.readShown) return;
+      this.readShown = read;
+      this.show(status);
     } catch (error) {
-      this.error = words(error);
+      if (read >= this.readShown) this.error = words(error);
     }
   }
 
@@ -369,12 +384,14 @@ export class HostModel {
   }
 
   private async followAccount(host: HostLike): Promise<void> {
-    let signedIn: AppHostAccount | null;
+    let stored: boolean;
     try {
-      signedIn = (await this.readToken(false)) === null ? null : (this.currentAccount?.() ?? { display: this.identity ?? undefined });
+      stored = (await this.readToken(false)) !== null;
     } catch {
       return;
     }
+    this.onSession?.(stored);
+    const signedIn: AppHostAccount | null = stored ? (this.currentAccount?.() ?? { display: this.identity ?? undefined }) : null;
     this.accountCheckedAt = Date.now();
     this.account = signedIn;
     if (!this.state) await this.refresh();

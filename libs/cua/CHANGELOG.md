@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.36.39](https://github.com/trycua/cua/compare/cua-sdk-v0.36.38...cua-sdk-v0.36.39) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** keep standard JWT claims when extra claims collide ([#11949](https://github.com/trycua/cua/issues/11949)) ([23d1c11](https://github.com/trycua/cua/commit/23d1c11d1030dd06b994f31e5441fc808e682988))
+* **cua-spaces:** refuse a bad send_file subdirectory before reading files ([#11950](https://github.com/trycua/cua/issues/11950)) ([6e652ac](https://github.com/trycua/cua/commit/6e652ac0cf2288a192b1980a1083b99d8e08d99d))
+
+## [0.36.38](https://github.com/trycua/cua/compare/cua-sdk-v0.36.37...cua-sdk-v0.36.38) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** match Basic auth scheme case-insensitively in E2B envd requests ([#11944](https://github.com/trycua/cua/issues/11944)) ([9622f81](https://github.com/trycua/cua/commit/9622f81560dc48de25fba30bce5ea843871a2ee9))
+* **cua-compat:** resolve numeric USER uids from /etc/passwd before su ([#11939](https://github.com/trycua/cua/issues/11939)) ([e8237bc](https://github.com/trycua/cua/commit/e8237bcac2cfee1cb52ea117192e39a5ea7ac2d5))
+* **cua-spacesd-client:** wait on the flood signal, not a racing send-counter stall ([#11933](https://github.com/trycua/cua/issues/11933)) ([bb1abd9](https://github.com/trycua/cua/commit/bb1abd9838b38337fdfbc00e3f94c4061e1a37fb))
+* **cua-spaces:** keep rootfs symlinks on ADD and setuid bits on COPY --chown ([#11932](https://github.com/trycua/cua/issues/11932)) ([86b07f7](https://github.com/trycua/cua/commit/86b07f7348fb30929967716b114eda93719da6a1))
+
+## [0.36.37](https://github.com/trycua/cua/compare/cua-sdk-v0.36.36...cua-sdk-v0.36.37) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-ext:** start a new agent home from a phone without a deleted home's access ([#11913](https://github.com/trycua/cua/issues/11913)) ([b0b0da4](https://github.com/trycua/cua/commit/b0b0da408d3d148bab2067a867ee0c5cacad5b90))
+* **cua:** hide the link of a Share when it is printed ([#11904](https://github.com/trycua/cua/issues/11904)) ([1148d39](https://github.com/trycua/cua/commit/1148d39037b2164585c5e801b002168899a8bd98))
+
+## [0.36.36](https://github.com/trycua/cua/compare/cua-sdk-v0.36.35...cua-sdk-v0.36.36) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** keep a stopped gateway from writing over the next one's state ([#11894](https://github.com/trycua/cua/issues/11894)) ([5cbca82](https://github.com/trycua/cua/commit/5cbca82ad721b820995599086e1a6300d4b34623))
+* **cua-compat:** keep PATH and give WORKDIR its owner in Daytona builds ([#11899](https://github.com/trycua/cua/issues/11899)) ([7ac8eb2](https://github.com/trycua/cua/commit/7ac8eb213173ebc030730dd72b288a0822ac8780))
+
+## [0.36.35](https://github.com/trycua/cua/compare/cua-sdk-v0.36.34...cua-sdk-v0.36.35) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** create no Space that the gateway could not journal ([#11853](https://github.com/trycua/cua/issues/11853)) ([a074726](https://github.com/trycua/cua/commit/a0747266f5a4076637396ebe0fc1ee27c22fecc8))
+* **cua-compat:** give WORKDIR and the copied uv their owner in Modal image builds ([#11860](https://github.com/trycua/cua/issues/11860)) ([3a4f8e3](https://github.com/trycua/cua/commit/3a4f8e3248ec57c95860ac078af3d8f9abe81005))
+* **cua-compat:** keep dollar signs in quoted values of Daytona builds ([#11826](https://github.com/trycua/cua/issues/11826)) ([e4b56cf](https://github.com/trycua/cua/commit/e4b56cfecff05fda59b64c1bb82ada73c2f345e8))
+* **cua-compat:** keep the owner of an existing WORKDIR in E2B template builds ([#11834](https://github.com/trycua/cua/issues/11834)) ([33196e5](https://github.com/trycua/cua/commit/33196e5773c702c18421205caa9c0662273195c6))
+* **cua-compat:** run Daytona build commands in the Dockerfile's SHELL ([#11873](https://github.com/trycua/cua/issues/11873)) ([743de58](https://github.com/trycua/cua/commit/743de5881a0baac1bdfb68ca3b21ac6bff42f3b6))
+* **cua-compat:** set COPY owner and mode on the copied files only in Modal image builds ([#11816](https://github.com/trycua/cua/issues/11816)) ([49a42a3](https://github.com/trycua/cua/commit/49a42a3a04fa979202561dd3ade2bc45a2f70a39))
+* **cua-image:** find Docker Hub logins kept in a credential helper ([#11837](https://github.com/trycua/cua/issues/11837)) ([5389676](https://github.com/trycua/cua/commit/5389676f629744924a84fb15388bb4fd44d0174c))
+* **cua-python:** hide the credentials in a URL when a record is printed ([#11884](https://github.com/trycua/cua/issues/11884)) ([a2c143a](https://github.com/trycua/cua/commit/a2c143ab969b62ae5bd87f1f192f1c6066646e9a))
+* **cua-python:** keep the downloaded CLI in one place when its path starts with ~ ([#11872](https://github.com/trycua/cua/issues/11872)) ([dc61128](https://github.com/trycua/cua/commit/dc61128169dc5b3e21a1f13adbd9ab7876ceb1b8))
+* **cua-python:** name a CUA_CLI_BINARY that points at no file ([#11867](https://github.com/trycua/cua/issues/11867)) ([bd00a1b](https://github.com/trycua/cua/commit/bd00a1b4a201477ea71d40220e1d16650d6c6729))
+* **cua-spaces:** give WORKDIR directories and unpacked ADD archives their owner ([#11887](https://github.com/trycua/cua/issues/11887)) ([7f88042](https://github.com/trycua/cua/commit/7f8804286e0e6694563c9ae89f5dd1efefe70d32))
+* **cua-spaces:** keep the image's own directories as they are on COPY ([#11812](https://github.com/trycua/cua/issues/11812)) ([42829b1](https://github.com/trycua/cua/commit/42829b1efed4e655249cd35dd68b2d81fe6ca758))
+
 ## [0.36.34](https://github.com/trycua/cua/compare/cua-sdk-v0.36.33...cua-sdk-v0.36.34) (2027-01-01)
 
 

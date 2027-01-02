@@ -74,6 +74,10 @@ impl Native {
             return self.value_screen(input).await;
         }
         let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
+        let (_, window, element) = self.target(&act.input)?;
+        let (session, pid) = (act.input.call.session(), act.input.pid as i32);
+        let clicked = &self.state.clicked;
+        clicked.addressed(session, pid, window, element.as_ref());
         let written = self.control_set_value(&mut act).await?;
         let (act, sent) = act
             .confirm(self, written, Self::control_read_value, Self::watch_value)
@@ -474,8 +478,13 @@ pub(crate) fn is_binding_target_role(role: &str, subrole: &str) -> bool {
     role == "AXTextField" && !matches!(subrole, "AXSearchField" | "AXSecureTextField")
 }
 
+/// Whether a field hides what is typed into it. Its value never goes into a result.
+pub(super) fn is_secure_field(role: &str, subrole: &str) -> bool {
+    role == "AXSecureTextField" || subrole == "AXSecureTextField"
+}
+
 fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> WritePlan {
-    if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+    if is_secure_field(role, subrole) {
         return WritePlan::ValueOnly;
     }
     let confirms = advertised.iter().any(|action| action == "AXConfirm");

@@ -24,7 +24,9 @@ from e2b import (
     FileNotFoundException,
     FileType,
     InvalidArgumentException,
+    Sandbox,
     SandboxException,
+    TimeoutException,
 )
 from e2b._backend import CuaMachine, FileStat, set_backend
 from e2b.exceptions import AuthenticationException
@@ -834,6 +836,140 @@ def agent(request, backend):
     return request.param
 
 
+def test_read_metadata_script_tolerates_a_getxattr_that_fails_after_listxattr():
+    """The fallback script that reads `user.e2b.*` xattrs must not abort when
+    one `getxattr` fails after `listxattr` named it: an xattr can be removed
+    between the two calls (a concurrent writer), or a value can outgrow its
+    buffer (ERANGE), and e2b's server-side reader reports what it could read
+    rather than failing the whole lookup. The sibling script in `_metadata_of`
+    already skips a path whose xattrs fail; before this fix a single failed
+    xattr of a single path crashed the whole `get_info` / `rename` call with a
+    SandboxException carrying the python3 exit code."""
+    from unittest import mock
+
+    from e2b.sandbox_async.filesystem.filesystem import _READ_METADATA_SCRIPT
+
+    names = ["user.e2b.kind", "user.e2b.owner", "user.other", "trusted.x"]
+    values = {"user.e2b.kind": b"in", "user.e2b.owner": b"me"}
+
+    def _run(fail):
+        def listxattr(path):
+            assert path == "/d/a"
+            return list(names)
+
+        def getxattr(path, name):
+            if name in fail:
+                raise OSError(61, f"attribute {name} not found")
+            return values[name]
+
+        buf = io.StringIO()
+        argv = sys.argv
+        stdout = sys.stdout
+        sys.argv = ["script", "/d/a"]
+        sys.stdout = buf
+        try:
+            with (
+                mock.patch.object(os, "listxattr", listxattr, create=True),
+                mock.patch.object(os, "getxattr", getxattr, create=True),
+            ):
+                exec(  # noqa: S102
+                    compile(_READ_METADATA_SCRIPT, "<read_metadata>", "exec"),
+                    {"__name__": "__main__"},
+                )
+        finally:
+            sys.argv = argv
+            sys.stdout = stdout
+        return json.loads(buf.getvalue())
+
+    assert _run(set()) == {"kind": "in", "owner": "me"}
+    # A single racy getxattr does not crash the script; the other xattrs come
+    # through (and the attribute outside `user.e2b.*` is still filtered out).
+    assert _run({"user.e2b.owner"}) == {"kind": "in"}
+    # Even when every `user.e2b.*` getxattr fails, the script produces valid
+    # JSON so `_metadata` can decode it and return `None`.
+    assert _run({"user.e2b.kind", "user.e2b.owner"}) == {}
+
+
+def test_list_metadata_script_keeps_paths_when_one_getxattr_races_out():
+    """The fallback script that reads `user.e2b.*` xattrs for every entry of
+    a directory listing must not drop a whole path's metadata when one of its
+    `getxattr` calls fails after `listxattr` named it. The sibling single-file
+    script already reports what could be read; before this fix, a racy xattr
+    on one file of a `list()` result wiped out every `user.e2b.*` attribute of
+    that file from the returned metadata, leaving `get_info()` and `list()`
+    inconsistent on the same path."""
+    from unittest import mock
+
+    from e2b.sandbox_async.filesystem.filesystem import _LIST_METADATA_SCRIPT
+
+    names_by_path = {
+        "/d/a": ["user.e2b.kind", "user.e2b.owner", "trusted.x"],
+        "/d/b": ["user.e2b.kind", "user.other"],
+        "/d/c": ["user.e2b.kind"],
+    }
+    values = {
+        ("/d/a", "user.e2b.kind"): b"in",
+        ("/d/a", "user.e2b.owner"): b"me",
+        ("/d/b", "user.e2b.kind"): b"out",
+        ("/d/c", "user.e2b.kind"): b"last",
+    }
+
+    def _run(fail_get, fail_list=frozenset()):
+        def listxattr(path, *, follow_symlinks=True):
+            if path in fail_list:
+                raise OSError(5, f"listxattr failed on {path}")
+            return list(names_by_path[path])
+
+        def getxattr(path, name, *, follow_symlinks=True):
+            if (path, name) in fail_get:
+                raise OSError(61, f"attribute {name} of {path} not found")
+            return values[(path, name)]
+
+        buf = io.StringIO()
+        argv = sys.argv
+        stdout = sys.stdout
+        sys.argv = ["script", "/d/a", "/d/b", "/d/c"]
+        sys.stdout = buf
+        try:
+            with (
+                mock.patch.object(os, "listxattr", listxattr, create=True),
+                mock.patch.object(os, "getxattr", getxattr, create=True),
+            ):
+                exec(  # noqa: S102
+                    compile(_LIST_METADATA_SCRIPT, "<list_metadata>", "exec"),
+                    {"__name__": "__main__"},
+                )
+        finally:
+            sys.argv = argv
+            sys.stdout = stdout
+        return json.loads(buf.getvalue())
+
+    assert _run(set()) == {
+        "/d/a": {"kind": "in", "owner": "me"},
+        "/d/b": {"kind": "out"},
+        "/d/c": {"kind": "last"},
+    }
+    # One racy getxattr on /d/a drops only that attribute, not every `user.e2b.*`
+    # attribute of the file; /d/b and /d/c are untouched.
+    assert _run({("/d/a", "user.e2b.owner")}) == {
+        "/d/a": {"kind": "in"},
+        "/d/b": {"kind": "out"},
+        "/d/c": {"kind": "last"},
+    }
+    # Every user.e2b attribute of /d/a racing out leaves the file absent from
+    # the result (no metadata to report) without touching the other paths.
+    assert _run({("/d/a", "user.e2b.kind"), ("/d/a", "user.e2b.owner")}) == {
+        "/d/b": {"kind": "out"},
+        "/d/c": {"kind": "last"},
+    }
+    # A listxattr failure still skips the whole path (nothing to iterate
+    # over), as it did before, matching the single-file script.
+    assert _run(set(), fail_list={"/d/b"}) == {
+        "/d/a": {"kind": "in", "owner": "me"},
+        "/d/c": {"kind": "last"},
+    }
+
+
 async def test_metadata_round_trips_on_both_agents(backend, agent):
     sb = await _sb(backend)
     m = backend.machines[sb.sandbox_id]
@@ -906,3 +1042,143 @@ async def test_a_link_to_nothing_has_info_and_can_be_renamed(backend):
     assert (await sb.files.get_info("/tmp/ln")).type == FileType.SYMLINK
     assert (await sb.files.rename("/tmp/ln", "/tmp/moved")).path == "/tmp/moved"
     assert list(m.files) == ["/tmp/moved"]
+
+
+# ── request_timeout and the lookups around a call ──────────────────────────
+
+
+async def _stalled(*_, **__):
+    await asyncio.sleep(3600)
+
+
+_T = {"request_timeout": 0.05}
+_FILE_CALLS = {
+    "read": lambda f, p, **k: f.read(p, **k),
+    "read-stream": lambda f, p, **k: f.read(p, format="stream", **k),
+    "write": lambda f, p, **k: f.write(p, "new", **k),
+    "write_files": lambda f, p, **k: f.write_files([{"path": p, "data": "new"}], **k),
+    "list": lambda f, p, **k: f.list(p, **k),
+    "exists": lambda f, p, **k: f.exists(p, **k),
+    "get_info": lambda f, p, **k: f.get_info(p, **k),
+    "remove": lambda f, p, **k: f.remove(p, **k),
+    "rename": lambda f, p, **k: f.rename(p, p + ".new", **k),
+    "make_dir": lambda f, p, **k: f.make_dir(p, **k),
+    "watch_dir": lambda f, p, **k: f.watch_dir(p, lambda _: None, **k),
+}
+
+
+async def _times_out(call):
+    """`call` ends at its own request_timeout: the outer limit, which only
+    keeps a hang from blocking the suite, raises a different error."""
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(call, 2)
+
+
+@pytest.mark.parametrize("call", _FILE_CALLS)
+async def test_request_timeout_bounds_the_lookup_of_the_home(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/home/cua/a"] = b"old"
+    m.spawn = _stalled  # the home directory is asked of a shell in the sandbox
+    await _times_out(_FILE_CALLS[call](sb.files, "a", **_T))
+    assert m.files == {"/home/cua/a": b"old"}
+
+
+@pytest.mark.parametrize("call", [c for c in _FILE_CALLS if c != "watch_dir"])
+async def test_request_timeout_bounds_the_lookup_of_the_user(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/a"] = b"old"
+    m.has_user = _stalled
+    await _times_out(_FILE_CALLS[call](sb.files, "/a", user="root", **_T))
+    assert m.files == {"/a": b"old"}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda f: f.get_info("/d/a", **_T),
+        lambda f: f.list("/d", **_T),
+        lambda f: f.rename("/d/a", "/d/b", **_T),
+        lambda f: f.rename("/d/a", "/d/a", **_T),
+        lambda f: f.write("/d/b", "x", metadata={"k": "v"}, **_T),
+    ],
+    ids=["get_info", "list", "rename", "rename-to-itself", "write"],
+)
+async def test_request_timeout_bounds_the_metadata_of_an_older_agent(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/d/a"] = b"old"
+    m.spawn = _stalled  # the metadata is read and set by a script in the sandbox
+    await _times_out(call(sb.files))
+
+
+async def test_request_timeout_bounds_the_metadata_of_a_current_agent(backend):
+    backend.features = frozenset({"fs.xattr"})
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/d/a"] = b"old"
+    stat, entries = m.stat, await m.list_dir("/d", 1)
+
+    async def stat_of_the_link_only(path, user=None, *, follow=False):
+        return await (_stalled() if follow else stat(path, user))
+
+    async def list_dir(*_):
+        return entries
+
+    m.stat, m.list_dir = stat_of_the_link_only, list_dir
+    await _times_out(sb.files.get_info("/d/a", **_T))
+    m.xattr_native = _stalled
+    await _times_out(sb.files.list("/d", **_T))
+    await _times_out(sb.files.write("/d/b", "x", metadata={"k": "v"}, **_T))
+    assert "/d/b" not in m.files
+
+
+@pytest.mark.parametrize("call", ["read", "write", "list"])
+async def test_a_stalled_look_at_a_failed_path_reports_the_failure(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+
+    class Internal(CuaError):
+        pass
+
+    async def fails(*_, **__):
+        raise Internal("open /d/a: not a directory")
+
+    m.download = m.upload = m.list_dir = fails
+    m.stat = _stalled
+    with pytest.raises(SandboxException, match="Internal: open /d/a: not a directory"):
+        await asyncio.wait_for(_FILE_CALLS[call](sb.files, "/d/a", **_T), 2)
+
+
+async def test_request_timeout_zero_does_not_limit_the_lookups(backend, monkeypatch):
+    monkeypatch.setattr("e2b.sandbox_async.utils.DEFAULT_REQUEST_TIMEOUT", 0.05)
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/a"] = b"old"
+
+    async def slow(_):
+        await asyncio.sleep(0.2)
+        return True
+
+    m.has_user = slow
+    await _times_out(sb.files.read("/a", user="root"))  # the default applies
+    assert await sb.files.read("/a", user="root", request_timeout=0) == "old"
+
+
+def test_sync_watch_dir_ends_at_its_request_timeout(backend):
+    sb = Sandbox.create()
+    backend.machines[sb.sandbox_id].spawn = _stalled
+    raised = []
+
+    def work():
+        try:
+            sb.files.watch_dir("rel", **_T)
+        except Exception as e:  # noqa: BLE001
+            raised.append(e)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(3)
+    assert not t.is_alive(), "the call ignored request_timeout"
+    assert isinstance(raised[0], TimeoutException)

@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.4.89](https://github.com/trycua/cua/compare/bench-v0.4.88...bench-v0.4.89) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** reject candidates that are not a KiCad netlist or schematic ([#11956](https://github.com/trycua/cua/issues/11956)) ([c6da41a](https://github.com/trycua/cua/commit/c6da41a8cb3ee728d561af85de184da6c9fd7dc7))
+
+## [0.4.88](https://github.com/trycua/cua/compare/bench-v0.4.87...bench-v0.4.88) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** score a malformed KiCad reference netlist as 0.0 ([#11930](https://github.com/trycua/cua/issues/11930)) ([ea95d24](https://github.com/trycua/cua/commit/ea95d24ea12d9ff5050a6f5351c5344c85364bf3))
+
+## [0.4.87](https://github.com/trycua/cua/compare/bench-v0.4.86...bench-v0.4.87) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop only the run that was named, not a later one in its directory ([#11883](https://github.com/trycua/cua/issues/11883)) ([ddc3812](https://github.com/trycua/cua/commit/ddc3812efb5ef1e5c64be8af87f2522921af7c28))
+
+## [0.4.86](https://github.com/trycua/cua/compare/bench-v0.4.85...bench-v0.4.86) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** report runs cb prune could not delete ([#11862](https://github.com/trycua/cua/issues/11862)) ([7b3da43](https://github.com/trycua/cua/commit/7b3da43f52dc920bb560d431350ce942da710af2))
+
 ## [0.4.85](https://github.com/trycua/cua/compare/bench-v0.4.84...bench-v0.4.85) (2027-01-01)
 
 

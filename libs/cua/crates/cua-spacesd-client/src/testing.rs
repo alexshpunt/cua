@@ -311,7 +311,9 @@ impl Proc {
 pub type AgentRunsPage = fn(&str) -> pb::ListAgentRunsResponse;
 
 /// What a test answers for a `sh -c` line: exit code, stdout and stderr, or
-/// `None` to leave the line to the mock.
+/// `None` to leave the line to the mock. On a multi-thread runtime it may block
+/// while the mock serves other calls; on a current-thread one nothing else runs
+/// until it returns.
 pub type ScriptHandler =
     Arc<dyn Fn(&MockState, &str) -> Option<(i32, Vec<u8>, Vec<u8>)> + Send + Sync>;
 
@@ -325,6 +327,9 @@ pub struct MockState {
     /// The bulk lane is Unix only.
     #[cfg_attr(not(unix), allow(dead_code))]
     bulk: Mutex<Option<std::path::PathBuf>>,
+    /// Files the kernel makes up ([`MockState::put_kernel_file`]), and
+    /// whether each refuses to seek.
+    kernel_files: Mutex<HashMap<String, bool>>,
     /// Owner and extended attributes of written files (`run_as`, `metadata`).
     file_attrs: Mutex<HashMap<String, FileAttrs>>,
     uploads: Mutex<HashMap<String, Upload>>,
@@ -721,6 +726,17 @@ impl MockState {
     pub fn put_file(&self, path: &str, data: Vec<u8>) {
         self.files.lock().unwrap().insert(path.into(), data);
         self.file_attrs.lock().unwrap().remove(path);
+        self.kernel_files.lock().unwrap().remove(path);
+    }
+
+    /// Puts a file like those of `/proc`: its size reads as 0 and a read
+    /// from an offset finds nothing, or fails when `refuses_seek`.
+    pub fn put_kernel_file(&self, path: &str, data: Vec<u8>, refuses_seek: bool) {
+        self.put_file(path, data);
+        self.kernel_files
+            .lock()
+            .unwrap()
+            .insert(path.into(), refuses_seek);
     }
 
     /// Owner the mock recorded for a file (`None` for one put with
@@ -784,7 +800,8 @@ impl MockState {
 
     /// An entry for `path` with the owner and attributes the mock recorded.
     fn entry_for(&self, path: &str, size: u64, namespace: &str) -> pb::EntryInfo {
-        let mut e = entry(path, size);
+        let made_up = self.kernel_files.lock().unwrap().contains_key(path);
+        let mut e = entry(path, if made_up { 0 } else { size });
         if let Some(attrs) = self.file_attrs.lock().unwrap().get(path) {
             e.owner = attrs.owner.clone();
             e.metadata = attrs.metadata.get(namespace).cloned().unwrap_or_default();
@@ -1524,6 +1541,18 @@ enum Script {
     Unknown(String),
 }
 
+/// Runs a test's code that may block. A blocked worker keeps the task it was to
+/// run next from the other workers: when that is the connection's, every call
+/// on the connection waits for the one that blocks.
+fn may_block<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        // There is no other worker to take over, and `block_in_place` panics.
+        RuntimeFlavor::CurrentThread => f(),
+        _ => tokio::task::block_in_place(f),
+    }
+}
+
 /// `whoami`, `id -un` and `id -u` answer for `user`.
 fn parse_script(cfg: &pb::ProcessConfig, user: &str) -> Script {
     let shell = cfg.command.ends_with("sh") || cfg.command.ends_with("bash");
@@ -1825,7 +1854,7 @@ impl ProcessService for Svc {
         let handler = self.0.script_handler.lock().unwrap().clone();
         let handled = handler.and_then(|answer| {
             let line = run.args.iter().find(|a| !a.starts_with('-'))?;
-            let (code, stdout, stderr) = answer(&self.0, line)?;
+            let (code, stdout, stderr) = may_block(|| answer(&self.0, line))?;
             Some(Script::Answered(code, stdout, stderr))
         });
         let script = handled
@@ -2482,11 +2511,28 @@ impl FilesystemService for Svc {
         } else {
             req.chunk_size as usize
         };
-        let start = (req.offset as usize).min(data.len());
+        let kernel_file = self.0.kernel_files.lock().unwrap().get(&req.path).copied();
+        // Like the real server, whose seek fails past the largest file of its
+        // filesystem (16 TiB on ext4).
+        if req.offset > 1 << 44 {
+            return Err(Status::invalid_argument("Invalid argument (os error 22)"));
+        }
+        if req.offset > 0 && kernel_file == Some(true) {
+            return Err(fs_err(
+                pb::ErrorReason::Internal,
+                tonic::Code::Internal,
+                "Illegal seek (os error 29)",
+                &[("path", req.path.clone())],
+            ));
+        }
+        let start = match kernel_file {
+            Some(_) if req.offset > 0 => data.len(),
+            _ => (req.offset as usize).min(data.len()),
+        };
         let end = if req.length == 0 {
             data.len()
         } else {
-            (start + req.length as usize).min(data.len())
+            start.saturating_add(req.length as usize).min(data.len())
         };
         let path = req.path.clone();
         let first = self.0.entry_for(&path, data.len() as u64, &namespace);
